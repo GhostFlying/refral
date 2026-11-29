@@ -1,5 +1,6 @@
 node_modules/
 artifacts/
+__pycache__/
 third_party/
 dist/
 target/

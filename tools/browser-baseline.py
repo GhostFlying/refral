@@ -1,5 +1,5 @@
 """Run the frozen browser suite once, under the shared Mini GPU lock."""
-import fcntl
+from mini_gpu import gpu_slot
 import json
 import os
 from datetime import datetime, timezone
@@ -9,10 +9,7 @@ import subprocess
 root = Path(__file__).resolve().parents[1]
 os.chdir(root)
 suite = json.loads(Path('benchmarks/browser-baseline-v1.json').read_text())
-lock_path = Path('artifacts/conformance/campaign/gpu.lock')
-lock_path.parent.mkdir(parents=True, exist_ok=True)
-with lock_path.open('a+') as lock:
-    fcntl.flock(lock, fcntl.LOCK_EX)
+with gpu_slot(root):
     inputs = ['packages', 'crates', 'examples', 'benchmarks', 'tools/external-benchmarks.mjs',
               'tests/performance', 'pnpm-lock.yaml', 'Cargo.lock', 'fixtures.lock.json']
     if subprocess.check_output(['git', 'status', '--porcelain', '--', *inputs]):

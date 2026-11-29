@@ -67,6 +67,44 @@ function version(texture: TextureHandle, imageTarget: number, storageGeneration 
 }
 
 describe("JS CubeMap image and sampling semantics", () => {
+  it("preserves earlier 2D mip snapshots across updates, filter changes and framebuffer writes", () => {
+    const { core, host } = createContext([GL.SAMPLER_2D]);
+    const texture = bindTexture(core, GL.TEXTURE_2D);
+    const draw = () => {
+      core.invoke("drawArrays", [GL.TRIANGLES, 0, 3]);
+      return host.draw.mock.calls.at(-1)![0].textures[0]!;
+    };
+    define(core, GL.TEXTURE_2D, 2);
+    expect(draw().storage).toBeNull();
+    core.invoke("generateMipmap", [GL.TEXTURE_2D]);
+    const original = draw().mipImages!;
+    expect(original).toHaveLength(2);
+    expect(draw().mipImages).toBe(original);
+    core.invoke("texSubImage2D", [GL.TEXTURE_2D, 1, 0, 0, 1, 1, GL.RGBA, GL.UNSIGNED_BYTE,
+      { bytes: new Uint8Array([4, 3, 2, 1]), viewType: "Uint8Array" }]);
+    const updated = draw().mipImages!;
+    expect(updated[0]).toBe(original[0]);
+    expect(updated[1]).not.toBe(original[1]);
+    core.invoke("texParameteri", [GL.TEXTURE_2D, GL.TEXTURE_MIN_FILTER, GL.LINEAR]);
+    expect(draw().mipImages).toBeUndefined();
+    core.invoke("texParameteri", [GL.TEXTURE_2D, GL.TEXTURE_MIN_FILTER, GL.LINEAR_MIPMAP_LINEAR]);
+    const beforeWrite = draw().mipImages!;
+    expect(beforeWrite[0]).toBe(original[0]);
+    const framebuffer = core.invoke("createFramebuffer", []);
+    core.invoke("bindFramebuffer", [GL.FRAMEBUFFER, framebuffer]);
+    core.invoke("framebufferTexture2D", [GL.FRAMEBUFFER, GL.COLOR_ATTACHMENT0, GL.TEXTURE_2D, texture, 0]);
+    core.invoke("drawArrays", [GL.TRIANGLES, 0, 3]);
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    core.invoke("clear", [GL.COLOR_BUFFER_BIT]);
+    core.invoke("bindFramebuffer", [GL.FRAMEBUFFER, null]);
+    const afterWrite = draw().mipImages!;
+    expect(afterWrite).not.toBe(beforeWrite);
+    expect(afterWrite[0]).toBe(original[0]);
+    define(core, GL.TEXTURE_2D, 4);
+    expect(draw().mipImages).toBeUndefined();
+    expect(core.getError()).toBe(GL.NO_ERROR);
+  });
+
   it("fixes target at first successful binding and keeps each unit's target bindings independent", () => {
     const { core } = createContext();
     const texture2D = bindTexture(core, GL.TEXTURE_2D);

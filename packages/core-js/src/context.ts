@@ -266,6 +266,7 @@ export class SemanticContext {
     const version = this.textureVersion(texture, framebuffer.colorTarget, framebuffer.colorLevel);
     this.resources.apply({ kind: "write-texture", version, previous });
     image.storage = this.resources.texture(version);
+    texture.sampledMips2D = undefined;
   }
 
   private retireRenderbufferStorage(renderbuffer: RenderbufferObject): void {
@@ -798,8 +799,10 @@ export class SemanticContext {
         const cube = sampler.type === GL.SAMPLER_CUBE;
         if (!cube && sampler.type !== GL.SAMPLER_2D) return unsupported("sampler type");
         const texture = cube ? binding.cubeMap : binding.texture2D;
-        const mipImages: TextureStorage[] = [];
-        const levels = texture ? textureSamplingLevelCount(texture, this.floatLinearTextures, mipImages) : 0;
+        const cached = texture?.sampledMips2D;
+        const mipImages: TextureStorage[] = cached ?? [];
+        const levels = cached ? cached.length : texture ? textureSamplingLevelCount(texture, this.floatLinearTextures, mipImages) : 0;
+        if (!cached && levels > 1 && !cube && this.resources && texture) texture.sampledMips2D = mipImages;
         if (this.framebuffer?.color === texture && levels > this.framebuffer.colorLevel) return this.error(GL.INVALID_OPERATION);
         const parameters = texture ? { ...texture.parameters } :
           { minFilter: GL.NEAREST, magFilter: GL.NEAREST, wrapS: GL.CLAMP_TO_EDGE, wrapT: GL.CLAMP_TO_EDGE };
@@ -849,7 +852,8 @@ export class SemanticContext {
     else if ((parameter === GL.TEXTURE_WRAP_S || parameter === GL.TEXTURE_WRAP_T) &&
       [GL.REPEAT, GL.CLAMP_TO_EDGE, GL.MIRRORED_REPEAT].includes(value as 0x2901)) {
       if (parameter === GL.TEXTURE_WRAP_S) texture.parameters.wrapS = value; else texture.parameters.wrapT = value;
-    } else this.error(GL.INVALID_ENUM);
+    } else return this.error(GL.INVALID_ENUM);
+    texture.sampledMips2D = undefined;
   }
   texParameterf(target: number, parameter: number, value: number): void { this.texParameteri(target, parameter, value); }
   getTexParameter(target: number, parameter: number): unknown {
@@ -1117,6 +1121,7 @@ export class SemanticContext {
       this.resources.apply({ kind: "copy-texture", version, previous: previousVersion,
         width: imageWidth, height: imageHeight, copy });
       image.storage = this.resources.texture(version);
+      texture.sampledMips2D = undefined;
     } else {
       image.storage = { width: imageWidth, height: imageHeight, generation: image.generation, copy,
         ...(parent ? { parent: previous! } : {}) };
@@ -1149,6 +1154,7 @@ export class SemanticContext {
       const version = this.textureVersion(texture, target!, level!);
       this.resources.apply({ kind: "define-texture", version, width, height, data, texelFormat });
       image.storage = this.resources.texture(version);
+      texture.sampledMips2D = undefined;
     } else {
       image.storage = { width, height, generation: image.generation, data, texelFormat };
       this.host.replaceStorage(previous, image.storage);
@@ -1187,6 +1193,7 @@ export class SemanticContext {
         update: { x: x!, y: y!, width, height, data } };
       this.host.replaceStorage(previous, image.storage);
     }
+    texture.sampledMips2D = undefined;
     this.schedule();
   }
   generateMipmap(target: number): void {
@@ -1222,6 +1229,7 @@ export class SemanticContext {
           this.resources.apply({ kind: "generate-texture-mip", version,
             source: this.textureVersion(texture, face, level - 1), width: mipWidth, height: mipHeight });
           image.storage = this.resources.texture(version);
+          texture.sampledMips2D = undefined;
         } else {
           image.storage = { width: mipWidth, height: mipHeight, generation: image.generation,
             texelFormat: base.storage!.texelFormat, mipSource: texture.image(face, level - 1)!.storage! };
@@ -1247,6 +1255,7 @@ export class SemanticContext {
     const retained = [...this.objects].some(object => object instanceof FramebufferObject && object.color === texture);
     if (!retained) {
       texture.retired = true;
+      texture.sampledMips2D = undefined;
       const retire = (imageTarget: number, level: number, image: TextureImage) => {
         if (!image.storage) return;
         if (this.resources) this.resources.apply({ kind: "retire-texture",
@@ -1738,6 +1747,7 @@ export class SemanticContext {
         object.fragmentUniforms = new Uint8Array(0);
       } else if (object instanceof BufferObject) object.data = new Uint8Array(0);
       else if (object instanceof TextureObject) {
+        object.sampledMips2D = undefined;
         object.storage = null;
         object.imageLevels.clear();
       }

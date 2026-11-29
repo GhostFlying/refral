@@ -8,6 +8,7 @@ const baseNumericCommands = new Map([
   ['viewport', [24, 4]], ['scissor', [25, 4]], ['enable', [26, 1]], ['disable', [27, 1]],
 ]);
 const frontFaceOpcode = 28;
+const uniform1fOpcode = 29;
 const extendedNumericCommands = new Map(baseNumericCommands).set('frontFace', [frontFaceOpcode, 1]);
 
 export const rasterReference = 1;
@@ -49,6 +50,8 @@ export function createCommandBatch(exports: WebAssembly.Exports,
     : run;
 
   const numericMax = exports.rf_batch_numeric_opcode_max;
+  const scalarOpcode = exports.rf_batch_uniform1f_opcode;
+  const narrowScalar = typeof scalarOpcode === 'function' && scalarOpcode() === uniform1fOpcode;
   const numericCommands = typeof numericMax === 'function' && numericMax() >= frontFaceOpcode
     ? extendedNumericCommands : baseNumericCommands;
   const pointer = open() as number;
@@ -175,6 +178,14 @@ export function createCommandBatch(exports: WebAssembly.Exports,
       const scalar = scalars.get(operation);
       if (scalar !== undefined) {
         const object = handle(args[0], 'uniform-location');
+        if (scalar === 0 && narrowScalar) {
+          const value = args[1];
+          if (!object || args.length !== 2 || typeof value !== 'number') return false;
+          const start = begin(24, uniform1fOpcode);
+          writeHandle(start, object);
+          view.setFloat64(start + 12, value, true);
+          return true;
+        }
         if (!object || !scalarArgs(args, 1, scalar % 4 + 1)) return false;
         const start = begin(48, scalar);
         writeHandle(start, object);

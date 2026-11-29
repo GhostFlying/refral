@@ -6,6 +6,7 @@ const INVALID_BATCH: u32 = u32::MAX;
 const VAO: u32 = 19;
 const USE_PROGRAM: u32 = 20;
 const DRAW_ARRAYS: u32 = 21;
+const UNIFORM_1F: u32 = 29;
 const NUMERIC: [&str; 8] = [
     "drawArrays",
     "drawElements",
@@ -59,6 +60,11 @@ pub extern "C" fn rf_batch_protocol_version() -> u32 {
 #[no_mangle]
 pub extern "C" fn rf_batch_numeric_opcode_max() -> u32 {
     DRAW_ARRAYS + NUMERIC.len() as u32 - 1
+}
+
+#[no_mangle]
+pub extern "C" fn rf_batch_uniform1f_opcode() -> u32 {
+    UNIFORM_1F
 }
 
 #[no_mangle]
@@ -136,6 +142,11 @@ pub extern "C" fn rf_batch_run_compact(
 
 fn dispatch(core: &mut BufferCore, input: &mut Input<'_>, opcode: u32) -> Option<Reply> {
     match opcode {
+        UNIFORM_1F => {
+            let location = input.handle(ObjectKind::UniformLocation)?;
+            let value = f64::from_le_bytes(input.take(8)?.try_into().ok()?);
+            Some(core.render_invoke("uniform1f", &[location, Argument::Number(value)]))
+        }
         0..=7 => {
             let location = input.handle(ObjectKind::UniformLocation)?;
             let [x, y, z, w] = input.numbers()?;

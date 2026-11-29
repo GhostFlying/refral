@@ -55,6 +55,8 @@ export function createCommandBatch(exports: WebAssembly.Exports,
   if (!pointer) return null;
   let bytes = memory(pointer, capacity);
   let view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const floatView = () => bytes.byteOffset % 4 === 0 ? new Float32Array(bytes.buffer, bytes.byteOffset, capacity / 4) : undefined;
+  let floats = floatView();
   let cursor = 0;
   let width = surface.width;
   let height = surface.height;
@@ -110,6 +112,7 @@ export function createCommandBatch(exports: WebAssembly.Exports,
     if (bytes.byteLength === 0) {
       bytes = memory(pointer, capacity);
       view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      floats = floatView();
     }
     view.setUint32(cursor, opcode, true);
     const start = cursor + 4;
@@ -191,7 +194,8 @@ export function createCommandBatch(exports: WebAssembly.Exports,
       writeHandle(start, object);
       view.setUint32(start + 12, Number(transpose), true);
       view.setUint32(start + 16, values.length, true);
-      bytes.set(new Uint8Array(values.buffer, values.byteOffset, values.byteLength), start + 20);
+      if (list === 2 && values.length === 3 && floats) floats.set(values, (start + 20) / 4);
+      else bytes.set(new Uint8Array(values.buffer, values.byteOffset, values.byteLength), start + 20);
       return true;
     },
   };

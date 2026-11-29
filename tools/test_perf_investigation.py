@@ -138,6 +138,9 @@ class CampaignTest(unittest.TestCase):
             self.assertEqual(probe.call_count, 1)
         state = json.loads((queue.parent / 'checkpoint.json').read_text())
         self.assertEqual(len(state['steps']), 8)
+        for key, out in state['steps'].items():
+            env = json.loads((Path(out) / 'command.json').read_text())['env']
+            self.assertEqual(env['REFRAL_BENCHMARK'], '1' if '/screen-' in key else '0')
         self.assertIn('rejected', (queue.parent / 'review.md').read_text())
 
     def test_screen_requires_matching_work_images_and_build(self):

@@ -85,7 +85,7 @@ def run_candidate(config, deadline, plan, item, state, checkpoint):
         raise ValueError('Declare memory scope and a CTS selector or exclusion reason')
     if name in state['results']:
         return
-    env = dict(os.environ, CI='1', REFRAL_TEST='1', REFRAL_BENCHMARK='1', REFRAL_HEADLESS='1')
+    env = dict(os.environ, CI='1', REFRAL_TEST='1', REFRAL_BENCHMARK='0', REFRAL_HEADLESS='1')
     def step(key, tree, command, settings=None, comparison=False):
         key = name + '/' + key
         if key in state['steps']:
@@ -99,6 +99,8 @@ def run_candidate(config, deadline, plan, item, state, checkpoint):
             raise ValueError(f'{key}: measurement worktree changed; start a new campaign')
         out.mkdir(parents=True)
         settings = {key: str(value).replace('{out}', str(out)) for key, value in (settings or {}).items()}
+        if 'REFRAL_EXTERNAL_OUTPUT' in settings or 'REFRAL_HEAVY_OUTPUT' in settings:
+            settings['REFRAL_BENCHMARK'] = '1'
         args = [arg.replace('{out}', str(out)) for arg in command]
         save(out / 'command.json', {'cwd': str(tree), 'revision': revision, 'argv': args,
              'env': {**{key: env[key] for key in ('CI', 'REFRAL_TEST', 'REFRAL_BENCHMARK', 'REFRAL_HEADLESS')}, **settings}})

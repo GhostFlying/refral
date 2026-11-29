@@ -50,6 +50,7 @@ export class TextureObject extends LogicalObject implements TextureImage {
   retired = false;
   target: number | null = null;
   readonly imageLevels = new Map<number, Map<number, TextureImage>>();
+  sampledMips2D?: TextureStorage[];
   // These fields retain the existing level-zero 2D image and direct CPU callers.
   storage: TextureStorage | null = null;
   generation = 0;
@@ -68,6 +69,7 @@ export class TextureObject extends LogicalObject implements TextureImage {
   }
 
   setImage(imageTarget: number, level: number, image: TextureImage): void {
+    this.sampledMips2D = undefined;
     if (image === this) return;
     let images = this.imageLevels.get(level);
     if (!images) this.imageLevels.set(level, images = new Map());

@@ -1,0 +1,7 @@
+# 141 Rust batch vec3 copy experiment
+
+Dependent on tasks 137, 139 and 140. Start on Mini main `8fff29f`, independently of the parked JS dispatch patch. Own only the Rust adapter's batch writer and its actual-Wasm regression. No semantic core, ABI, benchmark, native or ANGLE changes.
+
+The previous two Rust Aquarium 20K audits counted 40,042 three-element uniform3fv calls per frame. Batch enqueue self time was 8.96% and 10.26% of non-idle renderer samples; it includes other commands. Hypothesis: copying an exact vec3 through a reusable Float32Array of batch input instead of allocating a temporary source byte view saves CPU. Keep one fixed-size view over existing staging memory per adapter, never retain caller views. Use same-element-type bulk copy for raw bit preservation, handle memory growth after a possible drain, and preserve the general byte path on unsupported alignment or shape.
+
+Before timing verify the byte-level contract using the actual module with offset input, signed zero, NaN payloads, caller mutation, growth, capacity drain and reentry. Run `pnpm check`, `pnpm rust:test:wasm`, and original `^conformance/uniforms/` headless on three routes. Screen Aquarium 20K Rust with three unprofiled paired runs in both orders under the Mini lock; if above the frozen gate, run the full task 140 validation. Small Aquarium and scalar-only Animometer are controls. Retain all measurements under `artifacts/perf-investigation/rust-vec3`; a failed screen ends this candidate, not a reason to change thresholds.

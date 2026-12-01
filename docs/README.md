@@ -28,6 +28,7 @@ Current direction is parallel JS/TypeScript and Rust/Wasm semantic cores sharing
 | [CTS readback dependencies](references/cts-readback-dependencies.md) | Pinned original pixel helper, context-brand, texture/input and state/query prerequisites |
 | [Mini browser performance candidate review](validation/2026-11-29-mini-performance-candidates.md) | Eight-scene native/JS/Rust controls, candidate trade-offs, fixed-draw costs and measured uniform staging opportunities |
 | [Scalar delivery and Aquarium cache attribution](tasks/146-scalar-delivery-mip-attribution.md) | Accepted Rust dispatch and same-build JS cache on/off crossover; previous guard and memory trade-off retained |
+| [Shared uniform stage offset investigation](tasks/147-stage-uniform-offsets.md) | Mini full-suite comparisons, measured arena traffic, frame tails and actual-Wasm/CTS validation; review only |
 
 ADR 003 records the current [parallel-core direction](adr/003-parallel-cores.md). ADR 001 records the earlier [small-core experiment and initial JS implementation choice](adr/001-runtime-core.md). ADR 002 documents the [ANGLE Wasm compiler](adr/002-compiler.md).
 

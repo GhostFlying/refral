@@ -1,0 +1,7 @@
+# 149 — Key concrete samplers by validated GL state
+
+Independent shared-host experiment against `68ab6b9`; depends on tasks 131, 139 and 140. The immutable contract supplies four validated WebGL1 texture parameters (six minification filters, two magnification filters, three wraps per axis). This is a compatible internal host lookup; neither core, texture state, generated sampler descriptor nor browser binding changes. The frozen 20K Aquarium profiles put `sampler()`/its JSON serialization on both hot paths; do not equate profile sample share with realizable wall-time gain.
+
+Own the host sampler map key and a focused deterministic test. Use an injective numeric key for all 108 valid tuples. Preserve the existing sampler creation and per-device lifetime; semantically equal tuples with different JS insertion order must retrieve the same GPU sampler. Avoid cross-context sharing, last-value ownership or a new texture cache. Predict lower shared-host CPU in `aquarium-20k/rust` (primary) and JS. Use Cube Map and small Aquarium to test lower lookup volume and untextured scenes as negative controls. No change to ANGLE, native or frozen inputs.
+
+Verify all tuples, `pnpm check`, `pnpm ci:check`, actual Wasm, single-worker headless hardware Chrome, frozen crossovers and original filtering/wrapping CTS. Count actual sampler calls, distinct tuples, observed draws and bytes separately from scored timings. Record results under the primary worktree's `artifacts/perf-investigation/mini-149/`; no integration before the six-hour review.

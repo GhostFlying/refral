@@ -145,12 +145,12 @@ fn dispatch(core: &mut BufferCore, input: &mut Input<'_>, opcode: u32) -> Option
         UNIFORM_1F => {
             let location = input.handle(ObjectKind::UniformLocation)?;
             let value = f64::from_le_bytes(input.take(8)?.try_into().ok()?);
-            Some(core.render_invoke("uniform1f", &[location, Argument::Number(value)]))
+            Some(core.set_uniform("uniform1f", &[location, Argument::Number(value)]))
         }
         0..=7 => {
             let location = input.handle(ObjectKind::UniformLocation)?;
             let [x, y, z, w] = input.numbers()?;
-            Some(core.render_invoke(direct::SCALARS[opcode as usize], &[location, x, y, z, w]))
+            Some(core.set_uniform(direct::SCALARS[opcode as usize], &[location, x, y, z, w]))
         }
         8..=18 => {
             let location = input.handle(ObjectKind::UniformLocation)?;
@@ -169,11 +169,9 @@ fn dispatch(core: &mut BufferCore, input: &mut Input<'_>, opcode: u32) -> Option
             };
             let operation = direct::LISTS[index];
             if index >= 8 {
-                Some(
-                    core.render_invoke(operation, &[location, Argument::Boolean(transpose), value]),
-                )
+                Some(core.set_uniform(operation, &[location, Argument::Boolean(transpose), value]))
             } else {
-                Some(core.render_invoke(operation, &[location, value]))
+                Some(core.set_uniform(operation, &[location, value]))
             }
         }
         VAO => Some(core.render_invoke(

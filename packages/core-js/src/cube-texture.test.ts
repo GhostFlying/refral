@@ -67,6 +67,42 @@ function version(texture: TextureHandle, imageTarget: number, storageGeneration 
 }
 
 describe("JS CubeMap image and sampling semantics", () => {
+  it("reuses complete cube lists, not stale face versions or face counts as mip levels", () => {
+    const { core, host } = createContext();
+    const texture = defineCube(core, 2);
+    const draw = () => {
+      core.invoke("drawArrays", [GL.TRIANGLES, 0, 3]);
+      return host.draw.mock.calls.at(-1)![0].textures[0]!;
+    };
+    expect(draw().cubeFaces).toBeUndefined();
+    core.invoke("generateMipmap", [GL.TEXTURE_CUBE_MAP]);
+    const chain = draw().mipImages!;
+    expect(chain).toHaveLength(12);
+    expect(draw().mipImages).toBe(chain);
+    core.invoke("texSubImage2D", [CUBE_FACES[3], 1, 0, 0, 1, 1, GL.RGBA, GL.UNSIGNED_BYTE,
+      { bytes: new Uint8Array([3, 2, 1, 255]), viewType: "Uint8Array" }]);
+    const updated = draw().mipImages!;
+    expect(updated[9]).not.toBe(chain[9]);
+    expect(updated.filter((image, index) => image === chain[index])).toHaveLength(11);
+    core.invoke("texParameteri", [GL.TEXTURE_CUBE_MAP, GL.TEXTURE_MIN_FILTER, GL.LINEAR]);
+    const faces = draw().cubeFaces!;
+    expect(faces).toHaveLength(6);
+    expect(draw().cubeFaces).toBe(faces);
+    const framebuffer = core.invoke("createFramebuffer", []);
+    core.invoke("bindFramebuffer", [GL.FRAMEBUFFER, framebuffer]);
+    core.invoke("framebufferTexture2D", [GL.FRAMEBUFFER, GL.COLOR_ATTACHMENT0, CUBE_FACES[2], texture, 0]);
+    const calls = host.draw.mock.calls.length;
+    core.invoke("drawArrays", [GL.TRIANGLES, 0, 3]);
+    expect(host.draw).toHaveBeenCalledTimes(calls);
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    core.invoke("clear", [GL.COLOR_BUFFER_BIT]);
+    core.invoke("bindFramebuffer", [GL.FRAMEBUFFER, null]);
+    expect(draw().cubeFaces).not.toBe(faces);
+    define(core, CUBE_FACES[5], 1);
+    expect(draw().cubeFaces).toBeUndefined();
+    expect(core.getError()).toBe(GL.NO_ERROR);
+  });
+
   it("preserves earlier 2D mip snapshots across updates, filter changes and framebuffer writes", () => {
     const { core, host } = createContext([GL.SAMPLER_2D]);
     const texture = bindTexture(core, GL.TEXTURE_2D);

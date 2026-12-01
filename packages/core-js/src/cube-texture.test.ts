@@ -1,12 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { allocateContextId, CUBE_FACES, ExecutionResources, GL } from "@refral/core-api";
 import type {
-  Compiler, DrawingCore, PixelUpload, ProgramHandle, SemanticHost, TextureHandle,
+  Compiler, DrawingCore, PixelUpload, ProgramHandle, SemanticHost, ShaderHandle, TextureHandle,
 } from "@refral/core-api";
 import { createCompilerRegistry } from "@refral/compiler";
 import { createJsDrawingCore } from "./drawing.js";
 
-function createContext(samplerTypes: number[] = [GL.SAMPLER_CUBE]) {
+function createContext(samplerTypes: number[] = [GL.SAMPLER_CUBE], samplerSizes: number[] = []) {
   const host = {
     limits: { maxTextureDimension2D: 4096, maxBufferSize: 4096 },
     draw: vi.fn<SemanticHost["draw"]>(), clear: vi.fn<SemanticHost["clear"]>(),
@@ -21,7 +21,7 @@ function createContext(samplerTypes: number[] = [GL.SAMPLER_CUBE]) {
     link() {
       return { success: true, log: "", vertexWGSL: "", fragmentWGSL: "", vertexEntryPoint: "main",
         fragmentEntryPoint: "main", attributes: [], uniforms: [],
-        samplers: samplerTypes.map((type, index) => ({ name: `u_sampler${index}`, type, size: 1,
+        samplers: samplerTypes.map((type, index) => ({ name: `u_sampler${index}`, type, size: samplerSizes[index] ?? 1,
           samplerBinding: index * 2, textureBinding: index * 2 + 1 })),
         vertexUniformBufferSize: 16, fragmentUniformBufferSize: 16, driverUniformBufferSize: 32 };
     },
@@ -356,9 +356,19 @@ describe("JS CubeMap image and sampling semantics", () => {
     core.invoke("uniform1i", [cubeLocation, 4]);
     expect(core.getError()).toBe(GL.INVALID_VALUE);
     expect(core.invoke("getUniform", [program, cubeLocation])).toBe(1);
+    core.invoke("drawArrays", [GL.TRIANGLES, 0, 0]);
+    expect(core.getError()).toBe(GL.NO_ERROR);
+    core.invoke("uniform1i", [cubeLocation, 0]);
+    core.invoke("drawArrays", [GL.TRIANGLES, 0, 0]);
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    core.invoke("uniform1iv", [cubeLocation, new Int32Array([2])]);
+    core.invoke("validateProgram", [program]);
+    expect(core.invoke("getProgramParameter", [program, GL.VALIDATE_STATUS])).toBe(true);
     core.invoke("linkProgram", [program]);
     const fresh = core.invoke("getUniformLocation", [program, "u_sampler1"]);
     expect(core.invoke("getUniform", [program, fresh])).toBe(0);
+    core.invoke("validateProgram", [program]);
+    expect(core.invoke("getProgramParameter", [program, GL.VALIDATE_STATUS])).toBe(false);
     expect(core.getError()).toBe(GL.NO_ERROR);
   });
 
@@ -370,6 +380,36 @@ describe("JS CubeMap image and sampling semantics", () => {
     core.invoke("drawArrays", [GL.TRIANGLES, 0, 3]);
     const bindings = host.draw.mock.calls[0]![0].textures;
     expect(bindings[0]!.cubeFaces).toEqual(bindings[1]!.cubeFaces);
+    expect(core.getError()).toBe(GL.NO_ERROR);
+  });
+
+  it("validates sampler array elements atomically and keeps program conflict results independent", () => {
+    const { core, program } = createContext([GL.SAMPLER_2D, GL.SAMPLER_CUBE], [1, 2]);
+    const peer = core.invoke("createProgram", []) as ProgramHandle;
+    for (const shader of core.invoke("getAttachedShaders", [program]) as ShaderHandle[]) core.invoke("attachShader", [peer, shader]);
+    core.invoke("linkProgram", [peer]);
+    const valid = (selected: ProgramHandle) => {
+      core.invoke("validateProgram", [selected]);
+      return core.invoke("getProgramParameter", [selected, GL.VALIDATE_STATUS]);
+    };
+    const first = core.invoke("getUniformLocation", [program, "u_sampler1[0]"]);
+    const second = core.invoke("getUniformLocation", [program, "u_sampler1[1]"]);
+    expect(valid(program)).toBe(false);
+    core.invoke("uniform1iv", [first, new Int32Array([1, 2])]);
+    expect(valid(program)).toBe(true);
+    expect(valid(peer)).toBe(false);
+    core.invoke("uniform1iv", [first, new Int32Array([0, 4])]);
+    expect(core.getError()).toBe(GL.INVALID_VALUE);
+    expect(core.invoke("getUniform", [program, first])).toBe(1);
+    expect(core.invoke("getUniform", [program, second])).toBe(2);
+    expect(valid(program)).toBe(true);
+    core.invoke("useProgram", [peer]);
+    core.invoke("uniform1i", [second, 0]);
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    expect(valid(program)).toBe(true);
+    core.invoke("useProgram", [program]);
+    core.invoke("uniform1i", [second, 0]);
+    expect(valid(program)).toBe(false);
     expect(core.getError()).toBe(GL.NO_ERROR);
   });
 

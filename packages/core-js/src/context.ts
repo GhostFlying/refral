@@ -57,6 +57,7 @@ class ProgramObject extends LogicalObject {
   fragmentUniforms = new Uint8Array(16);
   uniforms = new Map<string, UniformState>();
   samplerUnits = new Map<string, Int32Array>();
+  samplerConflict: boolean | undefined;
 }
 
 class UniformLocation {
@@ -467,7 +468,7 @@ export class SemanticContext {
     if (previous) this.compiler.releaseProgram?.(previous);
     program.vertexUniforms = new Uint8Array(Math.max(16, executable.vertexUniformBufferSize));
     program.fragmentUniforms = new Uint8Array(Math.max(16, executable.fragmentUniformBufferSize));
-    program.uniforms.clear(); program.samplerUnits.clear();
+    program.uniforms.clear(); program.samplerUnits.clear(); program.samplerConflict = undefined;
     for (const uniform of executable.uniforms) {
       const integer = [GL.INT, GL.INT_VEC2, GL.INT_VEC3, GL.INT_VEC4,
         GL.BOOL, GL.BOOL_VEC2, GL.BOOL_VEC3, GL.BOOL_VEC4].includes(uniform.type as 0x1404);
@@ -512,14 +513,19 @@ export class SemanticContext {
     else program.log = program.linkStatus ? "" : "A successfully linked program is required for validation.";
   }
   private samplerTypeConflict(program: ProgramObject): boolean {
+    if (program.samplerConflict !== undefined) return program.samplerConflict;
     const types = new Map<number, number>();
     for (const sampler of program.executable?.samplers ?? []) {
       for (const unit of program.samplerUnits.get(baseName(sampler.name))!) {
         const previous = types.get(unit);
-        if (previous !== undefined && previous !== sampler.type) return true;
+        if (previous !== undefined && previous !== sampler.type) {
+          program.samplerConflict = true;
+          return true;
+        }
         types.set(unit, sampler.type);
       }
     }
+    program.samplerConflict = false;
     return false;
   }
   getAttribLocation(program: ProgramObject, name: string): number {
@@ -597,6 +603,7 @@ export class SemanticContext {
         if (!Number.isInteger(unit) || unit < 0 || unit >= this.textureUnits.length) return this.error(GL.INVALID_VALUE);
       }
       for (let i = 0; i < count; ++i) units[location.index + i] = values[i]!;
+      program.samplerConflict = undefined;
       return;
     }
     const state = program.uniforms.get(location.name)!;

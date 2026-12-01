@@ -146,7 +146,10 @@ impl ContextCore {
         }
     }
 
-    pub(super) fn set_uniform(&mut self, operation: &str, args: &[Argument]) -> Reply {
+    pub fn set_uniform(&mut self, operation: &str, args: &[Argument]) -> Reply {
+        if self.is_context_lost() {
+            return Reply::Null;
+        }
         let handle = args.first().and_then(Argument::handle);
         if handle.is_none() {
             return Reply::Null;

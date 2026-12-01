@@ -611,6 +611,22 @@ fn typed_uniforms_preserve_i32_bool_matrix_array_values_and_padding() {
 }
 
 #[test]
+fn known_uniform_commands_preserve_location_errors_and_lost_context_noops() {
+    let (mut core, program, _, _, _, _) = scene();
+    core.set_uniform("uniform1f", &[Argument::Null, n(1.0)]);
+    assert_eq!(core.get_error(), 0);
+    core.set_uniform("uniform1f", &[h(program), n(1.0)]);
+    assert_eq!(core.get_error(), INVALID_OPERATION);
+    assert!(core.mark_lost());
+    assert_eq!(core.get_error(), CONTEXT_LOST_WEBGL);
+    assert!(matches!(
+        core.set_uniform("uniform1f", &[h(program), n(1.0)]),
+        Reply::Null
+    ));
+    assert_eq!(core.get_error(), 0);
+}
+
+#[test]
 fn scalar_sampler_units_and_scalar_boolean_getters_use_declared_types() {
     let (mut core, program, _, _, _, _) = scene();
     let mut layout = layout();

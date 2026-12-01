@@ -5,6 +5,7 @@ import { QueueCompletion } from './queue-completion.js';
 import { CanvasReadback } from './canvas-readback.js';
 import { GeometryCache } from './geometry-cache.js';
 import { UniformArena } from './uniform-arena.js';
+import { samplerKey } from './sampler-key.js';
 import type {
   AttributeSnapshot, RasterState, StencilFaceState, TargetSnapshot, TextureCopy, TextureParameters, TextureStorage,
   LinkedProgram, DrawOperation, DrawingSurface, SemanticHost, DomTextureCapturePlan, TextureVersion,
@@ -299,7 +300,7 @@ export class BrowserHost implements SemanticHost {
     lastPipeline?: PipelineSelection;
     pipelines: Map<string, GPURenderPipeline>;
   }>>();
-  private samplers = new Map<string, GPUSampler>();
+  private samplers = new Map<number, GPUSampler>();
   private clearPipelines = new Map<string, GPURenderPipeline>();
   private textures = new Set<GPUTexture>();
   private buffers = new Set<GPUBuffer>();
@@ -1022,7 +1023,7 @@ export class BrowserHost implements SemanticHost {
   }
 
   private sampler(parameters: TextureParameters): GPUSampler {
-    const key = JSON.stringify(parameters);
+    const key = samplerKey(parameters);
     let sampler = this.samplers.get(key);
     if (!sampler) {
       const wrap = (mode: number): GPUAddressMode => mode === GL.REPEAT ? "repeat" :

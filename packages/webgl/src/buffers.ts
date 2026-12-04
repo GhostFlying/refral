@@ -1,3 +1,4 @@
+import type { ContextMethods } from "./interfaces.js";
 import { GL, bufferHandleKey } from '@refral/core-api';
 import type { BufferCore, BufferHandle } from '@refral/core-api';
 
@@ -53,7 +54,7 @@ export function toEnum(value: unknown): number {
 export function toSize(value: unknown): number {
   const number = +(value as number);
   if (!Number.isFinite(number) || number === 0) return 0;
-  const integer = Math.trunc(number);
+  const integer = Math.trunc(number) || 0; // IDL integer zero has no sign.
   return Number.isSafeInteger(integer) ? integer : Number(BigInt.asIntN(64, BigInt(integer)));
 }
 
@@ -118,7 +119,7 @@ export function createBufferFacade(core: BufferCore, interfaces = webglInterface
     return wrapper;
   }
 
-  const methods: Record<string, (...args: unknown[]) => unknown> = {
+  const methods: ContextMethods = {
     createBuffer: () => {
       if (core.isContextLost()) {
         // Public WebGL objects created during loss exist in an invalidated state.
@@ -129,33 +130,33 @@ export function createBufferFacade(core: BufferCore, interfaces = webglInterface
       }
       return wrap(core.createBuffer());
     },
-    bindBuffer: (...args) => {
+    bindBuffer: args => {
       requireArguments('bindBuffer', args, 2);
       core.bindBuffer(toEnum(args[0]), unwrap(args[1]));
     },
-    bufferData: (...args) => {
+    bufferData: args => {
       requireArguments('bufferData', args, 3);
       const target = toEnum(args[0]);
       const source = bufferDataSource(args[1]);
       core.bufferData(target, source, toEnum(args[2]));
     },
-    bufferSubData: (...args) => {
+    bufferSubData: args => {
       requireArguments('bufferSubData', args, 3);
       const target = toEnum(args[0]);
       const offset = toSize(args[1]);
       const source = bufferSourceBytes(args[2]);
       core.bufferSubData(target, offset, source);
     },
-    getBufferParameter: (...args) => {
+    getBufferParameter: args => {
       requireArguments('getBufferParameter', args, 2);
       return core.getBufferParameter(toEnum(args[0]), toEnum(args[1]));
     },
-    deleteBuffer: (...args) => {
+    deleteBuffer: args => {
       requireArguments('deleteBuffer', args, 1);
       const handle = unwrap(args[0]);
       core.deleteBuffer(handle);
     },
-    isBuffer: (...args) => {
+    isBuffer: args => {
       requireArguments('isBuffer', args, 1);
       return core.isBuffer(unwrap(args[0]));
     },

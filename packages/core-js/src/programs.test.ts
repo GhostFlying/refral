@@ -165,6 +165,9 @@ describe("JS installed program executable", () => {
     expect(core.getUniform(program, sampler)).toBe(0);
     core.uniform1f(oldLocation, 1);
     expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    core.uniform1iv(oldSampler, new Int32Array([1]));
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    expect(core.getUniform(program, sampler)).toBe(0);
     expect(core.getUniform(program, oldLocation)).toBeNull();
     expect(core.getError()).toBe(GL.INVALID_OPERATION);
     core.drawArrays(GL.TRIANGLES, 0, 3);
@@ -175,6 +178,39 @@ describe("JS installed program executable", () => {
     core.uniform1f(location, 0.25);
     expect(core.getUniform(program, location)).toBe(0.25);
     expect(core.getError()).toBe(GL.NO_ERROR);
+  });
+
+  it("shares immutable texture parameters until valid setters change the draw snapshot", () => {
+    const { core, host } = createContext();
+    const { program } = createLinkedProgram(core);
+    core.useProgram(program);
+    core.bindTexture(GL.TEXTURE_2D, core.createTexture());
+    core.texImage2D(GL.TEXTURE_2D, 0, GL.RGBA, 1, 1, 0, GL.RGBA, GL.UNSIGNED_BYTE, null);
+    const draw = () => {
+      core.drawArrays(GL.TRIANGLES, 0, 3);
+      expect(core.getError()).toBe(GL.NO_ERROR);
+      return host.draw.mock.lastCall![0].textures[0]!;
+    };
+    const original = draw();
+    expect(draw().parameters).toBe(original.parameters);
+    expect(original.storage).not.toBeNull();
+    core.texParameteri(GL.TEXTURE_2D, GL.TEXTURE_MAG_FILTER, GL.LINEAR);
+    expect(draw().parameters).toBe(original.parameters);
+    core.texParameteri(GL.TEXTURE_2D, GL.TEXTURE_MAG_FILTER, GL.REPEAT);
+    expect(core.getError()).toBe(GL.INVALID_ENUM);
+    expect(draw().parameters).toBe(original.parameters);
+
+    core.texParameteri(GL.TEXTURE_2D, GL.TEXTURE_MAG_FILTER, GL.NEAREST);
+    const changed = draw();
+    expect(changed.parameters).not.toBe(original.parameters);
+    expect(changed.parameters.magFilter).toBe(GL.NEAREST);
+    core.texParameterf(GL.TEXTURE_2D, GL.TEXTURE_WRAP_T, GL.CLAMP_TO_EDGE);
+    const wrapped = draw();
+    expect(wrapped.parameters).not.toBe(changed.parameters);
+    expect(wrapped.parameters.wrapT).toBe(GL.CLAMP_TO_EDGE);
+    expect(changed.parameters.wrapT).toBe(GL.REPEAT);
+    expect(original.parameters.magFilter).toBe(GL.LINEAR);
+    expect(Object.isFrozen(original.parameters)).toBe(true);
   });
 
   it("keeps a valid current program after rejecting a failed program selection", () => {

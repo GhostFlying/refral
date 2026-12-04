@@ -4,7 +4,7 @@ import {
 } from "@refral/core-api";
 import type {
   AttributeSnapshot, RasterState, StencilFaceState, TargetSnapshot, TextureBinding, TextureCopy, TextureStorage,
-  Compiler, CompiledShader, LinkedProgram, ProgramUniform, DrawingSurface,
+  Compiler, CompiledShader, LinkedProgram, ProgramUniform, ProgramSampler, DrawingSurface,
   ContextAttributes, RuntimeProfile, SemanticHost, ResourceRegistry, TextureVersion, PixelUpload,
   ReadPixelsPlan, ReadPixelsRequest, DomTextureUploadPlan, DomTextureUploadRequest,
   DrawOperation,
@@ -21,6 +21,10 @@ export type {
 } from "@refral/core-api";
 
 const littleEndian = new Uint8Array(Uint16Array.of(1).buffer)[0] === 1;
+const emptyUniforms = Object.freeze(new Uint8Array(0));
+const fallbackTextureParameters = Object.freeze({
+  minFilter: GL.NEAREST, magFilter: GL.NEAREST, wrapS: GL.CLAMP_TO_EDGE, wrapT: GL.CLAMP_TO_EDGE,
+});
 
 function unsupported(operation: string): never {
   const error = new Error(`${operation} is outside the implemented WebGL1 profile`);
@@ -35,14 +39,26 @@ class ShaderObject extends LogicalObject {
 }
 
 interface UniformState {
+  kind: "numeric";
   uniform: ProgramUniform;
   values: Float32Array | Int32Array;
   components: number;
   dimension: number;
   integer: boolean;
   boolean: boolean;
+  array: boolean;
   stages: DataView[];
 }
+
+interface SamplerState {
+  kind: "sampler";
+  uniform: ProgramSampler;
+  units: Int32Array;
+  cube: boolean;
+  array: boolean;
+}
+
+type LinkedUniform = UniformState | SamplerState;
 
 class ProgramObject extends LogicalObject {
   shaders: ShaderObject[] = [];
@@ -54,15 +70,15 @@ class ProgramObject extends LogicalObject {
   log = "";
   generation = 0;
   vertexUniforms = new Uint8Array(16);
-  fragmentUniforms = new Uint8Array(16);
-  uniforms = new Map<string, UniformState>();
-  samplerUnits = new Map<string, Int32Array>();
+  fragmentUniforms = emptyUniforms;
+  uniforms = new Map<string, LinkedUniform>();
+  samplers: SamplerState[] = [];
   samplerConflict: boolean | undefined;
 }
 
 class UniformLocation {
   constructor(readonly owner: object, readonly program: ProgramObject,
-    readonly generation: number, readonly name: string, readonly index: number) {}
+    readonly generation: number, readonly target: LinkedUniform, readonly index: number) {}
 }
 
 function clamp(value: number): number { return Math.max(0, Math.min(1, Number(value) || 0)); }
@@ -322,8 +338,7 @@ export class SemanticContext {
     const byteLength = typeof data === "number" ? data : data.byteLength;
     if (byteLength > this.maxBufferBytes) return this.error(GL.OUT_OF_MEMORY);
     try {
-      buffer.data = typeof data === "number" ? new Uint8Array(data) : new Uint8Array(bytesOf(data));
-      buffer.usage = usage; buffer.generation++; buffer.version++;
+      buffer.replaceStorage(typeof data === "number" ? new Uint8Array(data) : new Uint8Array(bytesOf(data)), usage);
     } catch { this.error(GL.OUT_OF_MEMORY); }
   }
   bufferSubData(target: number, offset: number, data: ArrayBufferView | ArrayBuffer | null): void {
@@ -338,7 +353,7 @@ export class SemanticContext {
     if (bytes.byteLength === 0) return;
     try {
       const replacement = buffer.data.slice(); replacement.set(bytes, offset);
-      buffer.data = replacement; buffer.version++;
+      buffer.replaceContents(replacement);
     } catch { this.error(GL.OUT_OF_MEMORY); }
   }
   getBufferParameter(target: number, parameter: number): number | null {
@@ -476,8 +491,9 @@ export class SemanticContext {
     });
     if (previous) this.compiler.releaseProgram?.(previous);
     program.vertexUniforms = new Uint8Array(Math.max(16, executable.vertexUniformBufferSize));
-    program.fragmentUniforms = new Uint8Array(Math.max(16, executable.fragmentUniformBufferSize));
-    program.uniforms.clear(); program.samplerUnits.clear(); program.samplerConflict = undefined;
+    program.fragmentUniforms = executable.fragmentUniformBufferSize === 0 ? emptyUniforms
+      : new Uint8Array(Math.max(16, executable.fragmentUniformBufferSize));
+    program.uniforms.clear(); program.samplers = []; program.samplerConflict = undefined;
     for (const uniform of executable.uniforms) {
       const integer = [GL.INT, GL.INT_VEC2, GL.INT_VEC3, GL.INT_VEC4,
         GL.BOOL, GL.BOOL_VEC2, GL.BOOL_VEC3, GL.BOOL_VEC4].includes(uniform.type as 0x1404);
@@ -489,10 +505,15 @@ export class SemanticContext {
       const stages: DataView[] = [];
       if (uniform.vertexOffset !== null) stages.push(new DataView(program.vertexUniforms.buffer, uniform.vertexOffset));
       if (uniform.fragmentOffset !== null) stages.push(new DataView(program.fragmentUniforms.buffer, uniform.fragmentOffset));
-      program.uniforms.set(baseName(uniform.name), { uniform, components, dimension, boolean, integer, stages,
-        values: integer ? new Int32Array(size) : new Float32Array(size) });
+      program.uniforms.set(baseName(uniform.name), { kind: "numeric", uniform, components, dimension, boolean,
+        integer, stages, array: isUniformArray(uniform), values: integer ? new Int32Array(size) : new Float32Array(size) });
     }
-    for (const sampler of executable.samplers) program.samplerUnits.set(baseName(sampler.name), new Int32Array(sampler.size));
+    for (const uniform of executable.samplers) {
+      const state: SamplerState = { kind: "sampler", uniform, units: new Int32Array(uniform.size),
+        cube: uniform.type === GL.SAMPLER_CUBE, array: isUniformArray(uniform) };
+      program.samplers.push(state);
+      program.uniforms.set(baseName(uniform.name), state);
+    }
   }
   useProgram(program: ProgramObject | null): void {
     if (program !== null && !this.valid(program, ProgramObject)) return;
@@ -524,8 +545,8 @@ export class SemanticContext {
   private samplerTypeConflict(program: ProgramObject): boolean {
     if (program.samplerConflict !== undefined) return program.samplerConflict;
     const types = new Map<number, number>();
-    for (const sampler of program.executable?.samplers ?? []) {
-      for (const unit of program.samplerUnits.get(baseName(sampler.name))!) {
+    for (const { uniform: sampler, units } of program.samplers) {
+      for (const unit of units) {
         const previous = types.get(unit);
         if (previous !== undefined && previous !== sampler.type) {
           program.samplerConflict = true;
@@ -563,9 +584,9 @@ export class SemanticContext {
     if (!this.usableLocationName(name)) return null;
     const match = /^(.*?)(?:\[(\d+)\])?$/s.exec(name)!;
     const base = match[1]!; const index = Number(match[2] ?? 0);
-    const uniform = [...program.executable!.uniforms, ...program.executable!.samplers].find(value => baseName(value.name) === base);
-    if (!uniform || index >= uniform.size) return null;
-    return new UniformLocation(this.owner, program, program.generation, base, index);
+    const target = program.uniforms.get(base);
+    if (!target || index >= target.uniform.size) return null;
+    return new UniformLocation(this.owner, program, program.generation, target, index);
   }
   deleteProgram(program: ProgramObject | null): void {
     if (program === null || !this.valid(program, ProgramObject, true)) return;
@@ -579,73 +600,103 @@ export class SemanticContext {
     program.shaders = [];
     if (program.executable) this.compiler.releaseProgram?.(program.executable);
     program.executable = null;
-    program.vertexUniforms = new Uint8Array(0);
-    program.fragmentUniforms = new Uint8Array(0);
+    program.vertexUniforms = emptyUniforms;
+    program.fragmentUniforms = emptyUniforms;
     program.uniforms.clear();
-    program.samplerUnits.clear();
+    program.samplers = [];
     for (const shader of shaders) this.releaseShader(shader);
   }
   isProgram(program: unknown): boolean {
     return !this.lost && program instanceof ProgramObject && program.owner === this.owner && (!program.deleted || this.program === program);
   }
 
-  private uniform(location: UniformLocation | null, values: ArrayLike<number>, integer: boolean,
-    components: number, matrix = 0): void {
-    if (this.lost) return;
-    if (location === null) return;
-    if (!(location instanceof UniformLocation) || location.owner !== this.owner ||
-        location.program !== this.program || !location.program.linkStatus ||
-        location.generation !== location.program.generation) {
-      return this.error(GL.INVALID_OPERATION);
+  private validUniformLocation(location: UniformLocation): boolean {
+    if (location instanceof UniformLocation && location.owner === this.owner &&
+        location.program === this.program && location.program.linkStatus &&
+        location.generation === location.program.generation) return true;
+    this.error(GL.INVALID_OPERATION);
+    return false;
+  }
+
+  private writeUniformComponent(state: UniformState, index: number, position: number, value: number): void {
+    state.values[index] = state.boolean ? Number(value !== 0) : value;
+    const stored = state.values[index]!;
+    for (const view of state.stages) {
+      if (state.integer) view.setInt32(position, stored, true);
+      else view.setFloat32(position, stored, true);
     }
-    if (values.length < components || values.length % components !== 0) return this.error(GL.INVALID_VALUE);
-    const program = location.program;
-    const units = program.samplerUnits.get(location.name);
-    if (units) {
-      const sampler = program.executable!.samplers.find(value => baseName(value.name) === location.name)!;
-      if (!integer || components !== 1 || (values.length > 1 && !isUniformArray(sampler))) {
-        return this.error(GL.INVALID_OPERATION);
-      }
-      const count = Math.min(values.length, units.length - location.index);
-      for (let i = 0; i < count; ++i) {
-        const unit = values[i]!;
-        if (!Number.isInteger(unit) || unit < 0 || unit >= this.textureUnits.length) return this.error(GL.INVALID_VALUE);
-      }
-      for (let i = 0; i < count; ++i) units[location.index + i] = values[i]!;
-      program.samplerConflict = undefined;
+  }
+
+  private validSamplerUnit(unit: number): boolean {
+    return Number.isInteger(unit) && unit >= 0 && unit < this.textureUnits.length;
+  }
+
+  private uniformScalar(location: UniformLocation | null, integer: boolean, components: number,
+    x: number, y?: number, z?: number, w?: number): void {
+    if (this.lost || location === null || !this.validUniformLocation(location)) return;
+    const state = location.target;
+    if (state.kind === "sampler") {
+      if (!integer || components !== 1) return this.error(GL.INVALID_OPERATION);
+      if (!this.validSamplerUnit(x)) return this.error(GL.INVALID_VALUE);
+      state.units[location.index] = x;
+      location.program.samplerConflict = undefined;
       return;
     }
-    const state = program.uniforms.get(location.name)!;
-    const { uniform, values: stored, dimension } = state;
-    if ((!state.boolean && integer !== state.integer) || dimension !== matrix || state.components !== components ||
-        (values.length > components && !isUniformArray(uniform))) {
+    if ((!state.boolean && integer !== state.integer) || state.dimension !== 0 || state.components !== components) {
       return this.error(GL.INVALID_OPERATION);
     }
-    const count = Math.min(values.length / components, uniform.size - location.index);
+    const index = location.index * components;
+    const offset = location.index * (state.uniform.arrayStride || components * 4);
+    this.writeUniformComponent(state, index, offset, Number(x));
+    if (components > 1) this.writeUniformComponent(state, index + 1, offset + 4, Number(y));
+    if (components > 2) this.writeUniformComponent(state, index + 2, offset + 8, Number(z));
+    if (components > 3) this.writeUniformComponent(state, index + 3, offset + 12, Number(w));
+  }
+
+  private uniform(location: UniformLocation | null, values: ArrayLike<number>, integer: boolean,
+    components: number, matrix = 0): void {
+    if (this.lost || location === null || !this.validUniformLocation(location)) return;
+    const length = values.length;
+    if (length < components || length % components !== 0) return this.error(GL.INVALID_VALUE);
+    const state = location.target;
+    if (state.kind === "sampler") {
+      if (!integer || components !== 1 || (length > 1 && !state.array)) {
+        return this.error(GL.INVALID_OPERATION);
+      }
+      const count = Math.min(length, state.units.length - location.index);
+      for (let i = 0; i < count; ++i) {
+        if (!this.validSamplerUnit(values[i]!)) return this.error(GL.INVALID_VALUE);
+      }
+      for (let i = 0; i < count; ++i) state.units[location.index + i] = values[i]!;
+      location.program.samplerConflict = undefined;
+      return;
+    }
+    const { uniform, dimension } = state;
+    if ((!state.boolean && integer !== state.integer) || dimension !== matrix || state.components !== components ||
+        (length > components && !state.array)) {
+      return this.error(GL.INVALID_OPERATION);
+    }
+    const count = Math.min(length / components, uniform.size - location.index);
     for (let i = 0; i < count; i++) {
       const element = location.index + i;
       const offset = element * (uniform.arrayStride || components * 4);
       for (let component = 0; component < components; component++) {
         const value = Number(values[i * components + component]);
         const index = element * components + component;
-        stored[index] = state.boolean ? Number(value !== 0) : value;
         const position = dimension ? offset + Math.floor(component / dimension) * (uniform.matrixStride || 16)
           + component % dimension * 4 : offset + component * 4;
-        for (const view of state.stages) {
-          if (state.integer) view.setInt32(position, stored[index]!, true);
-          else view.setFloat32(position, stored[index]!, true);
-        }
+        this.writeUniformComponent(state, index, position, value);
       }
     }
   }
-  uniform1f(location: UniformLocation | null, x: number): void { this.uniform(location, [x], false, 1); }
-  uniform2f(location: UniformLocation | null, x: number, y: number): void { this.uniform(location, [x, y], false, 2); }
-  uniform3f(location: UniformLocation | null, x: number, y: number, z: number): void { this.uniform(location, [x, y, z], false, 3); }
-  uniform4f(location: UniformLocation | null, x: number, y: number, z: number, w: number): void { this.uniform(location, [x, y, z, w], false, 4); }
-  uniform1i(location: UniformLocation | null, x: number): void { this.uniform(location, [x], true, 1); }
-  uniform2i(location: UniformLocation | null, x: number, y: number): void { this.uniform(location, [x, y], true, 2); }
-  uniform3i(location: UniformLocation | null, x: number, y: number, z: number): void { this.uniform(location, [x, y, z], true, 3); }
-  uniform4i(location: UniformLocation | null, x: number, y: number, z: number, w: number): void { this.uniform(location, [x, y, z, w], true, 4); }
+  uniform1f(location: UniformLocation | null, x: number): void { this.uniformScalar(location, false, 1, x); }
+  uniform2f(location: UniformLocation | null, x: number, y: number): void { this.uniformScalar(location, false, 2, x, y); }
+  uniform3f(location: UniformLocation | null, x: number, y: number, z: number): void { this.uniformScalar(location, false, 3, x, y, z); }
+  uniform4f(location: UniformLocation | null, x: number, y: number, z: number, w: number): void { this.uniformScalar(location, false, 4, x, y, z, w); }
+  uniform1i(location: UniformLocation | null, x: number): void { this.uniformScalar(location, true, 1, x); }
+  uniform2i(location: UniformLocation | null, x: number, y: number): void { this.uniformScalar(location, true, 2, x, y); }
+  uniform3i(location: UniformLocation | null, x: number, y: number, z: number): void { this.uniformScalar(location, true, 3, x, y, z); }
+  uniform4i(location: UniformLocation | null, x: number, y: number, z: number, w: number): void { this.uniformScalar(location, true, 4, x, y, z, w); }
   uniform1fv(location: UniformLocation | null, values: ArrayLike<number>): void { this.uniform(location, values, false, 1); }
   uniform2fv(location: UniformLocation | null, values: ArrayLike<number>): void { this.uniform(location, values, false, 2); }
   uniform3fv(location: UniformLocation | null, values: ArrayLike<number>): void { this.uniform(location, values, false, 3); }
@@ -671,8 +722,9 @@ export class SemanticContext {
         location.program !== program || location.owner !== this.owner || location.generation !== program.generation) {
       this.error(GL.INVALID_OPERATION); return null;
     }
-    if (program.samplerUnits.has(location.name)) return program.samplerUnits.get(location.name)![location.index];
-    const { values, components, boolean } = program.uniforms.get(location.name)!;
+    const target = location.target;
+    if (target.kind === "sampler") return target.units[location.index];
+    const { values, components, boolean } = target;
     if (components === 1) return boolean ? !!values[location.index] : values[location.index];
     const result = values.slice(location.index * components, (location.index + 1) * components);
     return boolean ? [...result].map(value => !!value) : result;
@@ -768,9 +820,11 @@ export class SemanticContext {
       }
       indices = { data: this.elementBuffer.data, bufferVersion: this.elementBuffer.executionVersion, type, offset };
     }
-    if (!this.program?.linkStatus || !this.program.executable) return this.error(GL.INVALID_OPERATION);
+    const program = this.program;
+    if (!program?.linkStatus || !program.executable) return this.error(GL.INVALID_OPERATION);
+    const executable = program.executable;
     if (this.attributes.some(attribute => attribute.enabled && !attribute.buffer)) return this.error(GL.INVALID_OPERATION);
-    if (this.samplerTypeConflict(this.program)) return this.error(GL.INVALID_OPERATION);
+    if (this.samplerTypeConflict(program)) return this.error(GL.INVALID_OPERATION);
     const target = this.target(); if (!target) return;
     if (this.state.stencilTest && (target.isDefault ? this.contextAttributes.stencil : isStencilRenderbufferFormat(target.depthFormat))) {
       const { stencilFront: front, stencilBack: back } = this.state;
@@ -783,7 +837,7 @@ export class SemanticContext {
       const end = indices.offset + count * bytes;
       if (end > indices.data.byteLength) return this.error(GL.INVALID_OPERATION);
       if (indices.type === GL.UNSIGNED_INT
-        && !this.program.vertexInputs.some(input => this.attributes[input.location]!.enabled)) {
+        && !program.vertexInputs.some(input => this.attributes[input.location]!.enabled)) {
         // WebGL1 shaders cannot observe an index without an enabled vertex input.
         indices = null;
         vertices = count;
@@ -792,7 +846,7 @@ export class SemanticContext {
       }
     }
     const attributes: AttributeSnapshot[] = [];
-    for (const active of this.program.vertexInputs) {
+    for (const active of program.vertexInputs) {
       const attribute = this.attributes[active.location]!;
       if (attribute.enabled) {
         if (!attribute.buffer) return this.error(GL.INVALID_OPERATION);
@@ -809,10 +863,9 @@ export class SemanticContext {
         constant: [...this.constants[active.location]!] });
     }
     const textures: TextureBinding[] = [];
-    for (const sampler of this.program.executable.samplers) {
-      for (const unit of this.program.samplerUnits.get(baseName(sampler.name))!) {
+    for (const { uniform: sampler, units, cube } of program.samplers) {
+      for (const unit of units) {
         const binding = this.textureUnits[unit]!;
-        const cube = sampler.type === GL.SAMPLER_CUBE;
         if (!cube && sampler.type !== GL.SAMPLER_2D) return unsupported("sampler type");
         const texture = cube ? binding.cubeMap : binding.texture2D;
         const cached = texture?.sampledImages;
@@ -824,8 +877,7 @@ export class SemanticContext {
         }
         if (!cached && (levels > 1 || (levels === 1 && cube)) && this.resources && texture) texture.sampledImages = mipImages;
         if (this.framebuffer?.color === texture && levels > this.framebuffer.colorLevel) return this.error(GL.INVALID_OPERATION);
-        const parameters = texture ? { ...texture.parameters } :
-          { minFilter: GL.NEAREST, magFilter: GL.NEAREST, wrapS: GL.CLAMP_TO_EDGE, wrapT: GL.CLAMP_TO_EDGE };
+        const parameters = texture?.parameters ?? fallbackTextureParameters;
         if (levels > 1 && texture) {
           textures.push({ dimension: cube ? "cube" : "2d", storage: null, parameters, mipImages });
         } else if (cube) {
@@ -837,10 +889,11 @@ export class SemanticContext {
     }
     if (!count || !target.width || !target.height ||
         (mode >= GL.TRIANGLES && this.state.cull && this.state.cullFace === GL.FRONT_AND_BACK)) return;
-    this.host.draw({ program: this.program.executable, mode, target, state: this.captureRaster(),
+    this.host.draw({ program: executable, mode, target, state: this.captureRaster(),
       attributes, vertexCount: vertices, first, count, indices,
-      vertexUniforms: this.uniformSnapshots.copy(this.program.vertexUniforms),
-      fragmentUniforms: this.uniformSnapshots.copy(this.program.fragmentUniforms),
+      vertexUniforms: this.uniformSnapshots.copy(program.vertexUniforms),
+      fragmentUniforms: executable.fragmentUniformBufferSize === 0 ? emptyUniforms
+        : this.uniformSnapshots.copy(program.fragmentUniforms),
       textures });
     this.wroteColorTarget();
     this.schedule();
@@ -866,14 +919,13 @@ export class SemanticContext {
   texParameteri(target: number, parameter: number, value: number): void {
     const texture = this.boundTexture(target); if (texture === undefined) return;
     if (!texture) return this.error(GL.INVALID_OPERATION);
-    if (parameter === GL.TEXTURE_MAG_FILTER && (value === GL.NEAREST || value === GL.LINEAR)) texture.parameters.magFilter = value;
+    if (parameter === GL.TEXTURE_MAG_FILTER && (value === GL.NEAREST || value === GL.LINEAR)) texture.setParameter("magFilter", value);
     else if (parameter === GL.TEXTURE_MIN_FILTER && [GL.NEAREST, GL.LINEAR, GL.NEAREST_MIPMAP_NEAREST,
-      GL.LINEAR_MIPMAP_NEAREST, GL.NEAREST_MIPMAP_LINEAR, GL.LINEAR_MIPMAP_LINEAR].includes(value as 0x2600)) texture.parameters.minFilter = value;
+      GL.LINEAR_MIPMAP_NEAREST, GL.NEAREST_MIPMAP_LINEAR, GL.LINEAR_MIPMAP_LINEAR].includes(value as 0x2600)) texture.setParameter("minFilter", value);
     else if ((parameter === GL.TEXTURE_WRAP_S || parameter === GL.TEXTURE_WRAP_T) &&
       [GL.REPEAT, GL.CLAMP_TO_EDGE, GL.MIRRORED_REPEAT].includes(value as 0x2901)) {
-      if (parameter === GL.TEXTURE_WRAP_S) texture.parameters.wrapS = value; else texture.parameters.wrapT = value;
+      if (parameter === GL.TEXTURE_WRAP_S) texture.setParameter("wrapS", value); else texture.setParameter("wrapT", value);
     } else return this.error(GL.INVALID_ENUM);
-    texture.sampledImages = undefined;
   }
   texParameterf(target: number, parameter: number, value: number): void { this.texParameteri(target, parameter, value); }
   getTexParameter(target: number, parameter: number): unknown {
@@ -1765,7 +1817,7 @@ export class SemanticContext {
         object.executable = null;
         object.shaders = [];
         object.uniforms.clear();
-        object.samplerUnits.clear();
+        object.samplers = [];
         object.vertexUniforms = new Uint8Array(0);
         object.fragmentUniforms = new Uint8Array(0);
       } else if (object instanceof BufferObject) object.data = new Uint8Array(0);

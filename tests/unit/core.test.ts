@@ -45,10 +45,10 @@ describe('WebGL1 level-zero texture completeness', () => {
   it('requires clamp-to-edge for non-power-of-two storage', () => {
     const texture = new TextureObject({});
     texture.storage = { width: 3, height: 2, generation: 1 };
-    texture.parameters.minFilter = GL.NEAREST;
+    texture.setParameter("minFilter", GL.NEAREST);
     expect(isTextureComplete(texture)).toBe(false);
-    texture.parameters.wrapS = GL.CLAMP_TO_EDGE;
-    texture.parameters.wrapT = GL.CLAMP_TO_EDGE;
+    texture.setParameter("wrapS", GL.CLAMP_TO_EDGE);
+    texture.setParameter("wrapT", GL.CLAMP_TO_EDGE);
     expect(isTextureComplete(texture)).toBe(true);
   });
 
@@ -57,7 +57,7 @@ describe('WebGL1 level-zero texture completeness', () => {
     expect(isTextureComplete(texture)).toBe(false);
     texture.storage = { width: 2, height: 2, generation: 1 };
     expect(isTextureComplete(texture)).toBe(false);
-    texture.parameters.minFilter = GL.LINEAR;
+    texture.setParameter("minFilter", GL.LINEAR);
     expect(isTextureComplete(texture)).toBe(true);
     texture.storage = { width: 0, height: 2, generation: 2 };
     expect(isTextureComplete(texture)).toBe(false);

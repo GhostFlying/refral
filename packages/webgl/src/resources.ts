@@ -1,3 +1,4 @@
+import type { ContextMethods } from "./interfaces.js";
 import { webglInterfaces } from './interfaces.js';
 import { GL } from '@refral/core-api';
 import type {
@@ -76,13 +77,16 @@ export function createResourceFacade(core: DrawingCore, captureCanvas: CanvasCap
     return wrapper;
   }
 
-  const methods: Record<string, (...args: unknown[]) => unknown> = {};
+  const methods: ContextMethods = {};
   function method(name: string, minimum: number, normalize: (args: unknown[]) => unknown[],
-    result: (value: unknown, args: unknown[]) => unknown = value => value) {
-    methods[name] = (...args) => {
+    result?: (value: unknown, args: unknown[]) => unknown) {
+    methods[name] = result ? args => {
       requireArguments(name, args, minimum, ErrorType);
       const normalized = normalize(args);
       return result(core.invoke(name, normalized), normalized);
+    } : args => {
+      requireArguments(name, args, minimum, ErrorType);
+      return core.invoke(name, normalize(args));
     };
   }
   for (const [suffix, kind] of [['Texture', 'texture'], ['Renderbuffer', 'renderbuffer'],
@@ -109,7 +113,7 @@ export function createResourceFacade(core: DrawingCore, captureCanvas: CanvasCap
     integer(args[3]), integer(args[4]), integer(args[5]), compressedByteLength(args[6], ErrorType)]);
   method('compressedTexSubImage2D', 8, args => [toEnum(args[0]), integer(args[1]), integer(args[2]),
     integer(args[3]), integer(args[4]), integer(args[5]), toEnum(args[6]), compressedByteLength(args[7], ErrorType)]);
-  methods.texImage2D = (...args) => {
+  methods.texImage2D = args => {
     requireArguments('texImage2D', args, 6);
     if (args.length === 6) return domUploads.upload({
       operation: 'texImage2D', target: toEnum(args[0]), level: integer(args[1]), internalFormat: integer(args[2]),
@@ -119,7 +123,7 @@ export function createResourceFacade(core: DrawingCore, captureCanvas: CanvasCap
     return core.invoke('texImage2D', [toEnum(args[0]), integer(args[1]), integer(args[2]), integer(args[3]), integer(args[4]),
       integer(args[5]), toEnum(args[6]), toEnum(args[7]), pixels(args[8])]);
   };
-  methods.texSubImage2D = (...args) => {
+  methods.texSubImage2D = args => {
     requireArguments('texSubImage2D', args, 7);
     if (args.length === 7) {
       const target = toEnum(args[0]);

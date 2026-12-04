@@ -1,7 +1,8 @@
+import type { ContextMethods } from "./interfaces.js";
 import { interfaceRecord, webglInterfaces } from './interfaces.js';
 import { GL } from '@refral/core-api';
-import type { DrawingCore, LogicalHandle } from '@refral/core-api';
-import { requireArguments, toEnum } from './buffers.js';
+import type { BufferHandle, DrawingCore, LogicalHandle } from '@refral/core-api';
+import { requireArguments, toEnum, toSize } from './buffers.js';
 
 type ObjectKind = 'shader' | 'program' | 'uniform-location';
 const objects = new WeakMap<object, LogicalHandle>();
@@ -12,8 +13,15 @@ const typedArrayOffset = Object.getOwnPropertyDescriptor(typedArrayPrototype, 'b
 const typedArrayLength = Object.getOwnPropertyDescriptor(typedArrayPrototype, 'length')!.get!;
 
 const resizable = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'resizable')?.get;
-const growable = typeof SharedArrayBuffer === 'undefined' ? undefined
+let growable = typeof SharedArrayBuffer === 'undefined' ? undefined
   : Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'growable')?.get;
+function isGrowable(buffer: ArrayBufferLike): boolean {
+  if (!growable && typeof SharedArrayBuffer === 'undefined') {
+    const shared = new WebAssembly.Memory({ initial: 0, maximum: 0, shared: true }).buffer;
+    growable = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(shared), 'growable')?.get;
+  }
+  return growable?.call(buffer) ?? false;
+}
 const matrixViews = new WeakMap<object, Float32Array>();
 
 function unwrap(value: unknown, kind: ObjectKind, nullable = false): LogicalHandle | null {
@@ -50,19 +58,24 @@ function list(value: unknown, integral: boolean, matrix = false): Float32Array |
     let ordinary = true;
     let variable: boolean;
     try { variable = resizable?.call(buffer) ?? false; }
-    catch { ordinary = false; variable = growable?.call(buffer) ?? false; }
-    if (variable) throw new TypeError('WebGL value lists require fixed-length storage.');
-    const offset = typedArrayOffset.call(value) as number;
-    const length = typedArrayLength.call(value) as number;
-    if (integral) return new Int32Array(buffer, offset, length).slice();
-    const floats = new Float32Array(buffer, offset, length);
-    // Both cores consume matrix values synchronously. Normalize the view so caller
-    // properties and foreign prototypes cannot affect reads or command encoding.
-    if (matrix && ordinary && resizable) {
-      if (length > 0) matrixViews.set(value, floats);
-      return floats;
+    catch {
+      ordinary = false;
+      // Non-isolated pages may receive shared storage through Wasm even when
+      // the SharedArrayBuffer constructor is not exposed.
+      variable = isGrowable(buffer);
     }
-    return floats.slice();
+    if (variable) throw new TypeError('WebGL value lists require fixed-length storage.');
+    // The typed-array constructor reads internal slots, not a user iterator,
+    // constructor/species or shadowed metadata. Vectors keep their owned snapshot,
+    // including for shared backing storage, with one allocation.
+    if (!matrix || !ordinary || !resizable) {
+      return integral ? new Int32Array(value as Int32Array) : new Float32Array(value as Float32Array);
+    }
+    const length = typedArrayLength.call(value) as number;
+    const view = new Float32Array(buffer, typedArrayOffset.call(value) as number, length);
+    // Preserve the existing synchronous matrix view path.
+    if (length > 0) matrixViews.set(value, view);
+    return view;
   }
   if (typeof (value as Iterable<unknown>)[Symbol.iterator] !== 'function') {
     throw new TypeError('Expected an iterable uniform or attribute value list.');
@@ -72,7 +85,8 @@ function list(value: unknown, integral: boolean, matrix = false): Float32Array |
 }
 
 /** Facade-owned wrapper identity and WebIDL conversion for program operations. */
-export function createProgramFacade(core: DrawingCore, interfaces = webglInterfaces()) {
+export function createProgramFacade(core: DrawingCore, interfaces = webglInterfaces(),
+  wrapBuffer: (handle: BufferHandle | null) => unknown = handle => handle) {
   const wrappers = new Map<string, object>();
   function wrap(handle: LogicalHandle | null): object | null {
     if (!handle) return null;
@@ -89,12 +103,16 @@ export function createProgramFacade(core: DrawingCore, interfaces = webglInterfa
     return wrapper;
   }
 
-  const methods: Record<string, (...args: unknown[]) => unknown> = {};
+  const methods: ContextMethods = {};
   function method(name: string, minimum: number,
-    normalize: (args: unknown[]) => unknown[], result: (value: unknown) => unknown = value => value) {
-    methods[name] = (...args) => {
+    normalize: (args: unknown[]) => unknown[], result?: (value: unknown, args: unknown[]) => unknown) {
+    methods[name] = result ? args => {
       requireArguments(name, args, minimum);
-      return result(core.invoke(name, normalize(args)));
+      const normalized = normalize(args);
+      return result(core.invoke(name, normalized), normalized);
+    } : args => {
+      requireArguments(name, args, minimum);
+      return core.invoke(name, normalize(args));
     };
   }
   const shader = (value: unknown, nullable = false) => unwrap(value, 'shader', nullable);
@@ -107,7 +125,7 @@ export function createProgramFacade(core: DrawingCore, interfaces = webglInterfa
     objects.set(wrapper, { kind, contextId: core.contextId, slot: 0, generation: 0 });
     return wrapper;
   }
-  methods.createShader = (...args) => {
+  methods.createShader = args => {
     requireArguments('createShader', args, 1);
     const type = toEnum(args[0]);
     if (core.isContextLost()) return type === GL.VERTEX_SHADER || type === GL.FRAGMENT_SHADER ? invalidated('shader') : null;
@@ -145,15 +163,21 @@ export function createProgramFacade(core: DrawingCore, interfaces = webglInterfa
   method('getShaderPrecisionFormat', 2, args => [toEnum(args[0]), toEnum(args[1])],
     value => interfaceRecord(interfaces.precisionFormat, value));
 
-  for (let width = 1; width <= 4; width++) {
-    for (const type of ['f', 'i']) {
-      const integral = type === 'i';
-      const convert = integral ? integer : float;
-      method(`uniform${width}${type}`, width + 1, width === 1
-        ? args => [location(args[0]), convert(args[1])]
-        : args => [location(args[0]), ...args.slice(1, width + 1).map(convert)]);
+  for (const type of ['f', 'i']) {
+    const integral = type === 'i';
+    const convert = integral ? integer : float;
+    const scalars = [
+      (args: unknown[]) => [location(args[0]), convert(args[1])],
+      (args: unknown[]) => [location(args[0]), convert(args[1]), convert(args[2])],
+      (args: unknown[]) => [location(args[0]), convert(args[1]), convert(args[2]), convert(args[3])],
+      (args: unknown[]) => [location(args[0]), convert(args[1]), convert(args[2]), convert(args[3]), convert(args[4])],
+    ];
+    for (let width = 1; width <= 4; width++) {
+      method(`uniform${width}${type}`, width + 1, scalars[width - 1]!);
       method(`uniform${width}${type}v`, 2, args => [location(args[0]), list(args[1], integral)]);
     }
+  }
+  for (let width = 1; width <= 4; width++) {
     if (width >= 2) method(`uniformMatrix${width}fv`, 3, args => [
       location(args[0]), Boolean(args[1]), list(args[2], false, true),
     ]);
@@ -163,27 +187,22 @@ export function createProgramFacade(core: DrawingCore, interfaces = webglInterfa
     method(`vertexAttrib${width}fv`, 2, args => [toEnum(args[0]), list(args[1], false)]);
   }
   method('vertexAttribPointer', 6, args => [toEnum(args[0]), integer(args[1]), toEnum(args[2]),
-    Boolean(args[3]), integer(args[4]), toOffset(args[5])]);
+    Boolean(args[3]), integer(args[4]), toSize(args[5])]);
   for (const name of ['enableVertexAttribArray', 'disableVertexAttribArray']) {
     method(name, 1, args => [toEnum(args[0])]);
   }
   method('drawArrays', 3, args => [toEnum(args[0]), integer(args[1]), integer(args[2])]);
-  method('drawElements', 4, args => [toEnum(args[0]), integer(args[1]), toEnum(args[2]), toOffset(args[3])]);
+  method('drawElements', 4, args => [toEnum(args[0]), integer(args[1]), toEnum(args[2]), toSize(args[3])]);
   method('viewport', 4, args => args.slice(0, 4).map(integer));
   method('clear', 1, args => [toEnum(args[0])]);
   method('clearColor', 4, args => args.slice(0, 4).map(float));
   method('clearDepth', 1, args => [float(args[0])]);
-  method('getVertexAttrib', 2, args => [toEnum(args[0]), toEnum(args[1])]);
+  method('getVertexAttrib', 2, args => [toEnum(args[0]), toEnum(args[1])],
+    (value, args) => args[1] === GL.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING ? wrapBuffer(value as BufferHandle | null) : value);
   method('getVertexAttribOffset', 2, args => [toEnum(args[0]), toEnum(args[1])]);
   return {
     methods,
     current: () => wrap(core.invoke('getParameter', [GL.CURRENT_PROGRAM]) as LogicalHandle | null),
     dispose: () => wrappers.clear(),
   };
-}
-
-function toOffset(value: unknown): number {
-  const number = +(value as number);
-  if (!Number.isFinite(number) || number === 0) return 0;
-  return Number(BigInt.asIntN(64, BigInt(Math.trunc(number))));
 }

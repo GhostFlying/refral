@@ -843,7 +843,8 @@ export class BrowserHost implements SemanticHost {
     if (resources) return resources;
     const uniformLayout = this.device.createBindGroupLayout({ entries: [
       { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform", hasDynamicOffset: true } },
-      { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform", hasDynamicOffset: true } },
+      ...(program.fragmentUniformBufferSize === 0 ? [] : [{ binding: 1, visibility: GPUShaderStage.FRAGMENT,
+        buffer: { type: 'uniform' as const, hasDynamicOffset: true } }]),
     ] });
     const textureEntries: GPUBindGroupLayoutEntry[] = [];
     const sampledElements = program.samplers.flatMap(sampler => Array.from({ length: sampler.size }, (_, i) => ({
@@ -1140,7 +1141,8 @@ export class BrowserHost implements SemanticHost {
         depthBias, slope: depthBiasSlopeScale, clamp: depthBiasClamp, state };
     }
     const { vertexBuffers, indexBuffer } = this.drawGeometry(operation, points, wideIndices, needsIndexExpansion);
-    const uniforms = this.uniforms.stage(resources.groups[0], operation.vertexUniforms, operation.fragmentUniforms);
+    const uniforms = this.uniforms.stage(resources.groups[0], operation.vertexUniforms,
+      program.fragmentUniformBufferSize === 0 ? null : operation.fragmentUniforms);
     const textureGroup = this.sampledGroup(resources, operation.textures);
     const driverKey = JSON.stringify([target.width, target.height, state.depthRange, points ? [width, height] : null]);
     let driverCache = this.driverGroups.get(resources.groups[2]);

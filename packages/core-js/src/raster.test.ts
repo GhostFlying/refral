@@ -81,4 +81,26 @@ describe("JS raster state semantics", () => {
       depthMask: false, depthRange: [0.25, 0.75] });
     expect(core.getError()).toBe(GL.NO_ERROR);
   });
+
+  it('isolates context snapshots and invalidates extension and clear-stencil writes', () => {
+    const context = createContext();
+    const other = createContext();
+    const capture = (fixture: ReturnType<typeof createContext>) => {
+      fixture.core.clear(GL.COLOR_BUFFER_BIT);
+      return fixture.host.clear.mock.calls.at(-1)![1];
+    };
+    const initial = capture(context);
+    expect(capture(other)).not.toBe(initial);
+    context.core.enablePolygonOffsetClamp();
+    context.core.polygonOffsetClampEXT(2, 3, 4);
+    const offset = capture(context);
+    expect(offset).toMatchObject({ polygonOffsetFactor: 2, polygonOffsetUnits: 3, polygonOffsetClamp: 4 });
+    context.core.enableDepthClamp();
+    context.core.enable(0x864f);
+    expect(capture(context).depthClamp).toBe(true);
+    context.core.clearStencil(7);
+    expect(capture(context).stencilClear).toBe(7);
+    expect(offset).toMatchObject({ depthClamp: false, stencilClear: 0 });
+    expect(capture(other)).toEqual(initial);
+  });
 });

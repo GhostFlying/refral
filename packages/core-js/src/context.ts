@@ -92,6 +92,15 @@ export class SemanticContext {
   private readonly errors = new ErrorState();
   private readonly objects = new Set<LogicalObject>();
   private readonly state: RasterState;
+  // Draws and clears may retain this detached snapshot. Only writableRaster can expose live state for writes.
+  private lastRasterSnapshot?: RasterState;
+  private get writableRaster(): RasterState {
+    this.lastRasterSnapshot = undefined;
+    return this.state;
+  }
+  private captureRaster(): RasterState {
+    return this.lastRasterSnapshot ??= snapshotRaster(this.state);
+  }
   private arrayBuffer: BufferObject | null = null;
   private readonly defaultArray: VertexArrayObject;
   private currentArray: VertexArrayObject;
@@ -828,7 +837,7 @@ export class SemanticContext {
     }
     if (!count || !target.width || !target.height ||
         (mode >= GL.TRIANGLES && this.state.cull && this.state.cullFace === GL.FRONT_AND_BACK)) return;
-    this.host.draw({ program: this.program.executable, mode, target, state: snapshotRaster(this.state),
+    this.host.draw({ program: this.program.executable, mode, target, state: this.captureRaster(),
       attributes, vertexCount: vertices, first, count, indices,
       vertexUniforms: this.uniformSnapshots.copy(this.program.vertexUniforms),
       fragmentUniforms: this.uniformSnapshots.copy(this.program.fragmentUniforms),
@@ -1476,9 +1485,10 @@ export class SemanticContext {
     if (this.polygonOffsetClampEnabled) this.setPolygonOffset(factor, units, clamp);
   }
   private setPolygonOffset(factor: number, units: number, clamp: number): void {
-    this.state.polygonOffsetFactor = factor;
-    this.state.polygonOffsetUnits = units;
-    this.state.polygonOffsetClamp = clamp;
+    const state = this.writableRaster;
+    state.polygonOffsetFactor = factor;
+    state.polygonOffsetUnits = units;
+    state.polygonOffsetClamp = clamp;
   }
   sampleCoverage(value: number, invert: boolean): void {
     this.sampleCoverageValue = clamp(value);
@@ -1497,14 +1507,14 @@ export class SemanticContext {
   enable(capability: number): void { this.setCapability(capability, true); }
   disable(capability: number): void { this.setCapability(capability, false); }
   private setCapability(capability: number, enabled: boolean): void {
-    if (capability === GL.BLEND) this.state.blend = enabled;
-    else if (capability === GL.DEPTH_TEST) this.state.depthTest = enabled;
-    else if (capability === 0x864f && this.depthClampEnabled) this.state.depthClamp = enabled;
-    else if (capability === GL.CULL_FACE) this.state.cull = enabled;
-    else if (capability === GL.SCISSOR_TEST) this.state.scissorTest = enabled;
+    if (capability === GL.BLEND) this.writableRaster.blend = enabled;
+    else if (capability === GL.DEPTH_TEST) this.writableRaster.depthTest = enabled;
+    else if (capability === 0x864f && this.depthClampEnabled) this.writableRaster.depthClamp = enabled;
+    else if (capability === GL.CULL_FACE) this.writableRaster.cull = enabled;
+    else if (capability === GL.SCISSOR_TEST) this.writableRaster.scissorTest = enabled;
     else if (capability === GL.DITHER) this.dither = enabled;
-    else if (capability === GL.STENCIL_TEST) this.state.stencilTest = enabled;
-    else if (capability === GL.POLYGON_OFFSET_FILL) this.state.polygonOffsetFill = enabled;
+    else if (capability === GL.STENCIL_TEST) this.writableRaster.stencilTest = enabled;
+    else if (capability === GL.POLYGON_OFFSET_FILL) this.writableRaster.polygonOffsetFill = enabled;
     else if (capability === GL.SAMPLE_COVERAGE) this.sampleCoverageEnabled = enabled;
     else if (capability === GL.SAMPLE_ALPHA_TO_COVERAGE) this.sampleAlphaToCoverage = enabled;
     else this.error(GL.INVALID_ENUM);
@@ -1525,19 +1535,20 @@ export class SemanticContext {
   viewport(x: number, y: number, width: number, height: number): void {
     if (width < 0 || height < 0) return this.error(GL.INVALID_VALUE);
     const maximum = this.host.limits.maxTextureDimension2D;
-    this.state.viewport = [x, y, Math.min(width, maximum), Math.min(height, maximum)];
+    this.writableRaster.viewport = [x, y, Math.min(width, maximum), Math.min(height, maximum)];
   }
   scissor(x: number, y: number, width: number, height: number): void {
     if (width < 0 || height < 0) return this.error(GL.INVALID_VALUE);
-    this.state.scissor = [x, y, width, height];
+    this.writableRaster.scissor = [x, y, width, height];
   }
   clearColor(r: number, g: number, b: number, a: number): void { this.clearColorValue = [clamp(r), clamp(g), clamp(b), clamp(a)]; }
   clearDepth(depth: number): void { this.clearDepthValue = clamp(depth); }
-  clearStencil(stencil: number): void { this.state.stencilClear = stencil; }
+  clearStencil(stencil: number): void { this.writableRaster.stencilClear = stencil; }
   private updateStencilFaces(face: number, values: Partial<StencilFaceState>): void {
     if (face !== GL.FRONT && face !== GL.BACK && face !== GL.FRONT_AND_BACK) return this.error(GL.INVALID_ENUM);
-    if (face !== GL.BACK) Object.assign(this.state.stencilFront, values);
-    if (face !== GL.FRONT) Object.assign(this.state.stencilBack, values);
+    const state = this.writableRaster;
+    if (face !== GL.BACK) Object.assign(state.stencilFront, values);
+    if (face !== GL.FRONT) Object.assign(state.stencilBack, values);
   }
   stencilMask(mask: number): void { this.stencilMaskSeparate(GL.FRONT_AND_BACK, mask); }
   stencilMaskSeparate(face: number, mask: number): void { this.updateStencilFaces(face, { writeMask: mask }); }
@@ -1556,27 +1567,28 @@ export class SemanticContext {
     if (![fail, depthFail, pass].every(operation => operations.includes(operation))) return this.error(GL.INVALID_ENUM);
     this.updateStencilFaces(face, { fail, depthFail, pass });
   }
-  colorMask(r: boolean, g: boolean, b: boolean, a: boolean): void { this.state.colorMask = [!!r, !!g, !!b, !!a]; }
-  depthMask(enabled: boolean): void { this.state.depthMask = !!enabled; }
+  colorMask(r: boolean, g: boolean, b: boolean, a: boolean): void { this.writableRaster.colorMask = [!!r, !!g, !!b, !!a]; }
+  depthMask(enabled: boolean): void { this.writableRaster.depthMask = !!enabled; }
   depthFunc(func: number): void {
-    if (func < GL.NEVER || func > GL.ALWAYS) return this.error(GL.INVALID_ENUM); this.state.depthFunc = func;
+    if (func < GL.NEVER || func > GL.ALWAYS) return this.error(GL.INVALID_ENUM); this.writableRaster.depthFunc = func;
   }
   depthRange(near: number, far: number): void {
-    if (near > far) return this.error(GL.INVALID_OPERATION); this.state.depthRange = [clamp(near), clamp(far)];
+    if (near > far) return this.error(GL.INVALID_OPERATION); this.writableRaster.depthRange = [clamp(near), clamp(far)];
   }
   frontFace(mode: number): void {
-    if (mode !== GL.CW && mode !== GL.CCW) return this.error(GL.INVALID_ENUM); this.state.frontFace = mode;
+    if (mode !== GL.CW && mode !== GL.CCW) return this.error(GL.INVALID_ENUM); this.writableRaster.frontFace = mode;
   }
   cullFace(mode: number): void {
-    if (mode !== GL.FRONT && mode !== GL.BACK && mode !== GL.FRONT_AND_BACK) return this.error(GL.INVALID_ENUM); this.state.cullFace = mode;
+    if (mode !== GL.FRONT && mode !== GL.BACK && mode !== GL.FRONT_AND_BACK) return this.error(GL.INVALID_ENUM); this.writableRaster.cullFace = mode;
   }
-  blendColor(r: number, g: number, b: number, a: number): void { this.state.blendColor = [clamp(r), clamp(g), clamp(b), clamp(a)]; }
+  blendColor(r: number, g: number, b: number, a: number): void { this.writableRaster.blendColor = [clamp(r), clamp(g), clamp(b), clamp(a)]; }
   blendEquation(mode: number): void { this.blendEquationSeparate(mode, mode); }
   blendEquationSeparate(rgb: number, alpha: number): void {
     const valid = [GL.FUNC_ADD, GL.FUNC_SUBTRACT, GL.FUNC_REVERSE_SUBTRACT] as number[];
     if (this.blendMinmax) valid.push(BLEND_MINMAX.MIN_EXT, BLEND_MINMAX.MAX_EXT);
     if (!valid.includes(rgb) || !valid.includes(alpha)) return this.error(GL.INVALID_ENUM);
-    this.state.blendEquationRGB = rgb; this.state.blendEquationAlpha = alpha;
+    const state = this.writableRaster;
+    state.blendEquationRGB = rgb; state.blendEquationAlpha = alpha;
   }
   blendFunc(source: number, destination: number): void { this.blendFuncSeparate(source, destination, source, destination); }
   blendFuncSeparate(srcRGB: number, dstRGB: number, srcAlpha: number, dstAlpha: number): void {
@@ -1590,12 +1602,12 @@ export class SemanticContext {
     const alphaFactors = [GL.CONSTANT_ALPHA, GL.ONE_MINUS_CONSTANT_ALPHA] as number[];
     if ((colorFactors.includes(srcRGB) && alphaFactors.includes(dstRGB)) ||
         (alphaFactors.includes(srcRGB) && colorFactors.includes(dstRGB))) return this.error(GL.INVALID_OPERATION);
-    Object.assign(this.state, { blendSrcRGB: srcRGB, blendDstRGB: dstRGB, blendSrcAlpha: srcAlpha, blendDstAlpha: dstAlpha });
+    Object.assign(this.writableRaster, { blendSrcRGB: srcRGB, blendDstRGB: dstRGB, blendSrcAlpha: srcAlpha, blendDstAlpha: dstAlpha });
   }
   clear(mask: number): void {
     if (mask & ~(GL.COLOR_BUFFER_BIT | GL.DEPTH_BUFFER_BIT | GL.STENCIL_BUFFER_BIT)) return this.error(GL.INVALID_VALUE);
     const target = this.target(); if (!target || this.lost || !target.width || !target.height) return;
-    this.host.clear(target, snapshotRaster(this.state), mask, this.clearColorValue, this.clearDepthValue);
+    this.host.clear(target, this.captureRaster(), mask, this.clearColorValue, this.clearDepthValue);
     if (mask & GL.COLOR_BUFFER_BIT) this.wroteColorTarget();
     this.schedule();
   }
@@ -1780,6 +1792,7 @@ export class SemanticContext {
   markLost(): boolean {
     if (this.lost) return false;
     this.lost = true;
+    this.lastRasterSnapshot = undefined;
     this.uniformSnapshots.clear();
     this.errors.clear();
     this.errors.set(GL.CONTEXT_LOST_WEBGL);

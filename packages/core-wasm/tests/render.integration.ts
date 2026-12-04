@@ -255,6 +255,253 @@ function scene(core: DrawingCore) {
   core.invoke('enableVertexAttribArray', [0]);
   return { vertex, fragment, program, location, buffer };
 }
+function stateBatchAvailable() {
+  return WebAssembly.Module.exports(module).some(entry => entry.name === 'rf_batch_state_opcodes');
+}
+
+function batchStats(core: DrawingCore) {
+  return core.invoke('commandBatchStatsForTesting', []) as { commands: number; batches: number };
+}
+
+describe('actual Rust FIFO state setup', () => {
+  it('replays every raster setter, preserving signed values, masks, clamps and errors', () => {
+    const { core } = setup();
+    const invoke = (op: string, ...args: unknown[]) => core.invoke(op, args);
+    const param = (pname: number) => invoke('getParameter', pname);
+    const invalidEnum = 0xffff_ffff;
+    const cases = [
+      ['colorMask', [false, true, false, true], GL.COLOR_WRITEMASK, [false, true, false, true]],
+      ['depthMask', [false], GL.DEPTH_WRITEMASK, false],
+      ['depthFunc', [GL.GEQUAL], GL.DEPTH_FUNC, GL.GEQUAL, [invalidEnum]],
+      ['blendFunc', [GL.SRC_ALPHA, GL.ONE_MINUS_SRC_ALPHA], GL.BLEND_DST_ALPHA, GL.ONE_MINUS_SRC_ALPHA, [invalidEnum, GL.ZERO]],
+      ['blendFuncSeparate', [GL.SRC_ALPHA, GL.ONE, GL.ZERO, GL.ONE], GL.BLEND_SRC_ALPHA, GL.ZERO, [GL.ONE, invalidEnum, GL.ONE, GL.ZERO]],
+      ['blendEquation', [GL.FUNC_SUBTRACT], GL.BLEND_EQUATION_ALPHA, GL.FUNC_SUBTRACT, [invalidEnum]],
+      ['blendEquationSeparate', [GL.FUNC_REVERSE_SUBTRACT, GL.FUNC_ADD], GL.BLEND_EQUATION_RGB, GL.FUNC_REVERSE_SUBTRACT, [GL.FUNC_ADD, invalidEnum]],
+      ['cullFace', [GL.FRONT], GL.CULL_FACE_MODE, GL.FRONT, [invalidEnum]],
+      ['clearColor', [-1, 0.25, 0.5, 2], GL.COLOR_CLEAR_VALUE, new Float32Array([0, 0.25, 0.5, 1])],
+      ['clearDepth', [-2], GL.DEPTH_CLEAR_VALUE, 0],
+      ['clearStencil', [-13], GL.STENCIL_CLEAR_VALUE, -13],
+      ['blendColor', [0.25, 0.5, 0.75, 2], GL.BLEND_COLOR, new Float32Array([0.25, 0.5, 0.75, 1])],
+      ['polygonOffset', [0.5, -2], GL.POLYGON_OFFSET_UNITS, -2],
+      ['stencilFunc', [GL.EQUAL, -7, 0x8000_0001], GL.STENCIL_REF, -7, [invalidEnum, 0, 0]],
+      ['stencilFuncSeparate', [GL.BACK, GL.LESS, 17, 0x8000_0002], GL.STENCIL_BACK_VALUE_MASK, 0x8000_0002, [invalidEnum, GL.LESS, 0, 0]],
+      ['stencilMask', [0xf000_000f], GL.STENCIL_BACK_WRITEMASK, 0xf000_000f],
+      ['stencilMaskSeparate', [GL.FRONT, 7], GL.STENCIL_WRITEMASK, 7, [invalidEnum, 0]],
+      ['stencilOp', [GL.REPLACE, GL.INVERT, GL.INCR], GL.STENCIL_PASS_DEPTH_FAIL, GL.INVERT, [invalidEnum, GL.KEEP, GL.KEEP]],
+      ['stencilOpSeparate', [GL.BACK, GL.DECR, GL.INCR_WRAP, GL.DECR_WRAP], GL.STENCIL_BACK_PASS_DEPTH_PASS, GL.DECR_WRAP, [GL.BACK, GL.KEEP, GL.KEEP, invalidEnum]],
+    ] as const;
+    try {
+      for (const [op, args, pname, expected, invalid] of cases) {
+        const before = batchStats(core);
+        invoke(op, ...args);
+        if (invalid) invoke(op, ...invalid);
+        if (stateBatchAvailable()) {
+          expect(batchStats(core)).toMatchObject({ commands: before.commands + (invalid ? 2 : 1), batches: before.batches });
+        }
+        expect(param(pname), op).toEqual(expected);
+        expect(core.getError(), op).toBe(invalid ? GL.INVALID_ENUM : GL.NO_ERROR);
+        expect(core.getError()).toBe(GL.NO_ERROR);
+      }
+      expect(param(GL.STENCIL_BACK_REF)).toBe(17);
+      expect(param(GL.STENCIL_VALUE_MASK)).toBe(0x8000_0001);
+      expect(param(GL.STENCIL_BACK_WRITEMASK)).toBe(0xf000_000f);
+      invoke('depthRange', 0.25, 0.75);
+      invoke('depthRange', 0.75, 0.25);
+      expect(param(GL.DEPTH_RANGE)).toEqual(new Float32Array([0.25, 0.75]));
+      expect(core.getError()).toBe(GL.INVALID_OPERATION);
+      invoke('blendFunc', GL.CONSTANT_COLOR, GL.CONSTANT_ALPHA);
+      expect(core.getError()).toBe(GL.INVALID_OPERATION);
+      expect(core.getError()).toBe(GL.NO_ERROR);
+    } finally { core.dispose(); }
+  });
+
+  it('drains before binding observations, uploads, object operations and context loss', () => {
+    const { core, draws } = setup();
+    const first = core.createBuffer()!;
+    const second = core.createBuffer()!;
+    const other = setup(2);
+    try {
+      core.bindBuffer(GL.ARRAY_BUFFER, first);
+      expect(core.getBinding(GL.ARRAY_BUFFER_BINDING)).toEqual(first);
+      core.bindBuffer(GL.ARRAY_BUFFER, second);
+      expect(core.isBuffer(second)).toBe(true);
+      core.bindBuffer(GL.ARRAY_BUFFER, first);
+      core.bufferData(GL.ARRAY_BUFFER, new Uint8Array([1, 2, 3, 4]), GL.STATIC_DRAW);
+      core.bindBuffer(GL.ARRAY_BUFFER, second);
+      core.bufferData(GL.ARRAY_BUFFER, 8, GL.DYNAMIC_DRAW);
+      core.bindBuffer(GL.ARRAY_BUFFER, first);
+      expect(core.getBufferParameter(GL.ARRAY_BUFFER, GL.BUFFER_SIZE)).toBe(4);
+      core.bindBuffer(GL.ARRAY_BUFFER, second);
+      const caller = new Uint8Array([5, 6]);
+      core.bufferSubData(GL.ARRAY_BUFFER, 2, caller);
+      caller.fill(0);
+      core.bindBuffer(GL.ARRAY_BUFFER, null);
+      expect(core.inspectBuffer(second)?.data).toEqual(new Uint8Array([0, 0, 5, 6, 0, 0, 0, 0]));
+      expect(core.getBinding(GL.ARRAY_BUFFER_BINDING)).toBeNull();
+      core.bindBuffer(GL.ARRAY_BUFFER, first);
+      expect(core.invoke('getParameter', [GL.MAX_VERTEX_ATTRIBS])).toBeGreaterThan(0);
+      expect(core.getBinding(GL.ARRAY_BUFFER_BINDING)).toEqual(first);
+      core.bindBuffer(GL.ARRAY_BUFFER, second);
+      core.deleteBuffer(second);
+      core.bindBuffer(0, second);
+      expect(core.getError()).toBe(GL.INVALID_OPERATION);
+      core.bindBuffer(0, null);
+      core.bindBuffer(0, other.core.createBuffer()!);
+      expect(core.getError()).toBe(GL.INVALID_ENUM);
+      expect(core.getError()).toBe(GL.INVALID_OPERATION);
+      for (const bad of [{ ...first, slot: first.slot + 0x1_0000_0000 }, { ...first, kind: 'texture' }]) {
+        core.bindBuffer(GL.ARRAY_BUFFER, bad as BufferHandle);
+        expect(core.getError()).toBe(GL.INVALID_OPERATION);
+      }
+      expect(core.getError()).toBe(GL.NO_ERROR);
+      scene(core);
+      core.invoke('drawArrays', [GL.TRIANGLES, 0, 3]);
+      core.invoke('depthFunc', [0xffff_ffff]);
+      expect(core.markLost()).toBe(true);
+      expect(draws).toHaveLength(1);
+      expect(core.isContextLost()).toBe(true);
+      core.bindBuffer(GL.ARRAY_BUFFER, first);
+      core.invoke('activeTexture', [0]);
+      expect(core.getError()).toBe(GL.CONTEXT_LOST_WEBGL);
+      expect(core.getError()).toBe(GL.NO_ERROR);
+      expect(core.getBinding(GL.ARRAY_BUFFER_BINDING)).toBeNull();
+    } finally { core.dispose(); other.core.dispose(); }
+  });
+
+  it('retains attribute descriptor values and exact validation order without narrowing offsets', () => {
+    const { core } = setup();
+    const buffer = core.createBuffer()!;
+    const set = (...args: unknown[]) => core.invoke('vertexAttribPointer', args);
+    const attrib = (parameter: number) => core.invoke('getVertexAttrib', [0, parameter]);
+    const offset = () => core.invoke('getVertexAttribOffset', [0, GL.VERTEX_ATTRIB_ARRAY_POINTER]);
+    try {
+      core.bindBuffer(GL.ARRAY_BUFFER, buffer);
+      set(0, 2, GL.SHORT, true, 8, 2);
+      core.invoke('enableVertexAttribArray', [0]);
+      expect(attrib(GL.VERTEX_ATTRIB_ARRAY_ENABLED)).toBe(true);
+      expect(attrib(GL.VERTEX_ATTRIB_ARRAY_NORMALIZED)).toBe(true);
+      expect(attrib(GL.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING)).toEqual(buffer);
+      expect(attrib(GL.VERTEX_ATTRIB_ARRAY_STRIDE)).toBe(8);
+      expect(offset()).toBe(2);
+      core.invoke('disableVertexAttribArray', [0]);
+      expect(attrib(GL.VERTEX_ATTRIB_ARRAY_ENABLED)).toBe(false);
+      core.invoke('enableVertexAttribArray', [0xffff_ffff]);
+      core.invoke('disableVertexAttribArray', [0xffff_ffff]);
+      set(0, 2, 0xffff_ffff, false, -1, -1);
+      set(0, 2, 0xffff_ffff, false, 16, 0);
+      set(0, 2, GL.FLOAT, false, 16, 0x1_0000_0002);
+      expect(core.getError()).toBe(GL.INVALID_VALUE);
+      expect(core.getError()).toBe(GL.INVALID_ENUM);
+      expect(core.getError()).toBe(GL.INVALID_OPERATION);
+      expect(core.getError()).toBe(GL.NO_ERROR);
+      expect(offset()).toBe(2);
+      core.bindBuffer(GL.ARRAY_BUFFER, null);
+      set(0, 2, GL.FLOAT, false, 0, 0x1_0000_0000);
+      expect(core.getError()).toBe(GL.INVALID_OPERATION);
+      expect(offset()).toBe(2);
+    } finally { core.dispose(); }
+  });
+
+  it('validates texture and framebuffer targets, active units, and full object identity', () => {
+    const { core } = setup();
+    const { core: foreign } = setup(2);
+    const bind = (op: string, target: number, value: unknown) => core.invoke(op, [target, value]);
+    const query = (pname: number) => core.invoke('getParameter', [pname]);
+    try {
+      const tex = core.invoke('createTexture', []);
+      core.invoke('activeTexture', [GL.TEXTURE0 + 1]);
+      bind('bindTexture', GL.TEXTURE_2D, tex);
+      expect(query(GL.ACTIVE_TEXTURE)).toBe(GL.TEXTURE0 + 1);
+      expect(query(GL.TEXTURE_BINDING_2D)).toEqual(tex);
+      core.invoke('activeTexture', [GL.TEXTURE0]);
+      core.invoke('activeTexture', [0xffff_ffff]);
+      expect(query(GL.TEXTURE_BINDING_2D)).toBeNull();
+      expect(core.getError()).toBe(GL.INVALID_ENUM);
+      bind('bindTexture', GL.TEXTURE_CUBE_MAP, tex);
+      expect(core.getError()).toBe(GL.INVALID_OPERATION);
+      for (const [kind, target, pname] of [
+        ['Texture', GL.TEXTURE_2D, GL.TEXTURE_BINDING_2D],
+        ['Framebuffer', GL.FRAMEBUFFER, GL.FRAMEBUFFER_BINDING],
+      ] as const) {
+        const op = 'bind' + kind;
+        const handle = core.invoke('create' + kind, []) as LogicalHandle;
+        const outside = foreign.invoke('create' + kind, []);
+        bind(op, 0, null);
+        expect(core.getError()).toBe(GL.INVALID_ENUM);
+        bind(op, target, handle);
+        expect(query(pname)).toEqual(handle);
+        for (const invalid of [outside, { ...handle, kind: 'buffer' }]) {
+          bind(op, 0, invalid);
+          expect(core.getError()).toBe(GL.INVALID_OPERATION);
+          expect(query(pname)).toEqual(handle);
+        }
+        bind(op, target, null);
+        expect(query(pname)).toBeNull();
+        bind(op, target, handle);
+        core.invoke('delete' + kind, [handle]);
+        const replacement = core.invoke('create' + kind, []);
+        bind(op, target, handle);
+        expect(core.getError()).toBe(GL.INVALID_OPERATION);
+        expect(query(pname)).toBeNull();
+        bind(op, target, replacement);
+        expect(query(pname)).toEqual(replacement);
+      }
+      expect(core.getError()).toBe(GL.NO_ERROR);
+    } finally { core.dispose(); foreign.dispose(); }
+  });
+
+  it('keeps retired VAO buffer bytes through reply consumption and nested drains', () => {
+    const { core, draws, host } = setup();
+    try {
+      scene(core);
+      core.invoke('enableVertexArrayObjects', []);
+      const vao = core.invoke('createVertexArrayOES', []);
+      const old = core.createBuffer()!;
+      const replacement = core.createBuffer()!;
+      const indices = core.createBuffer()!;
+      const nextIndices = core.createBuffer()!;
+      const pointer = () => core.invoke('vertexAttribPointer', [0, 2, GL.FLOAT, false, 0, 0]);
+      const bindData = (buffer: BufferHandle, bytes: Uint8Array, target: number = GL.ARRAY_BUFFER) => {
+        core.bindBuffer(target, buffer);
+        core.bufferData(target, bytes, GL.STATIC_DRAW);
+      };
+      bindData(old, new Uint8Array(24).fill(23));
+      bindData(replacement, new Uint8Array(24).fill(42));
+      core.invoke('bindVertexArrayOES', [vao]);
+      core.bindBuffer(GL.ARRAY_BUFFER, old);
+      pointer();
+      core.invoke('enableVertexAttribArray', [0]);
+      bindData(indices, new Uint8Array([0, 1, 2]), GL.ELEMENT_ARRAY_BUFFER);
+      bindData(nextIndices, new Uint8Array([2, 1, 0]), GL.ELEMENT_ARRAY_BUFFER);
+      core.bindBuffer(GL.ELEMENT_ARRAY_BUFFER, indices);
+      core.invoke('bindVertexArrayOES', [null]);
+      core.deleteBuffer(old);
+      core.deleteBuffer(indices);
+      const record = vi.mocked(host.draw).getMockImplementation()!;
+      vi.mocked(host.draw).mockImplementationOnce(op => {
+        record(op);
+        core.invoke('depthMask', [false]);
+        expect(core.getError()).toBe(GL.NO_ERROR);
+      });
+      const draw = () => core.invoke('drawElements', [GL.TRIANGLES, 3, GL.UNSIGNED_BYTE, 0]);
+      // First draw uses the default VAO and does not resolve either retired buffer.
+      core.bindBuffer(GL.ELEMENT_ARRAY_BUFFER, nextIndices);
+      draw();
+      core.invoke('bindVertexArrayOES', [vao]);
+      draw();
+      core.bindBuffer(GL.ARRAY_BUFFER, replacement);
+      pointer();
+      core.bindBuffer(GL.ELEMENT_ARRAY_BUFFER, nextIndices);
+      draw();
+      expect(core.getError()).toBe(GL.NO_ERROR);
+      expect(draws.map(d => d.attributes[0].data?.[0])).toEqual([0, 23, 42]);
+      expect(draws.map(d => [...d.indices!.data])).toEqual([[2, 1, 0], [0, 1, 2], [2, 1, 0]]);
+      expect(core.createBuffer()).toMatchObject({ slot: old.slot, generation: old.generation + 1 });
+      expect(core.createBuffer()).toMatchObject({ slot: indices.slot, generation: indices.generation + 1 });
+    } finally { core.dispose(); }
+  });
+});
+
 describe('actual Rust drawing Wasm', () => {
   it.each([false, true])('retains exact raster snapshots through batch changes and drains (legacy=%s)', (legacy) => {
     const { state: { core, draws }, batches } = observeBatchDraws(() => setup(), { legacy });
@@ -1284,6 +1531,55 @@ describe('framebuffer targets and ordered GPU writes', () => {
     expect(core.invoke('checkFramebufferStatus', [GL.FRAMEBUFFER])).toBe(GL.FRAMEBUFFER_COMPLETE);
     return { texture, depth, framebuffer };
   }
+  it('batches alternating materials and passes while keeping draw, clear and copy work', () => {
+    const state = setup();
+    const { core, draws, events } = state;
+    try {
+      const first = offscreen(core);
+      const second = offscreen(core);
+      state.setLayout({ samplers: [
+        { name: 'u_texture', type: GL.SAMPLER_2D, size: 1, samplerBinding: 0, textureBinding: 1 },
+      ] });
+      const { buffer, program, location } = scene(core);
+      const alternate = core.createBuffer()!;
+      core.bindBuffer(GL.ARRAY_BUFFER, alternate);
+      core.bufferData(GL.ARRAY_BUFFER, new Uint8Array(24).fill(2), GL.STATIC_DRAW);
+      core.invoke('bindFramebuffer', [GL.FRAMEBUFFER, null]);
+      const copyTarget = core.invoke('createTexture', []);
+      core.invoke('bindTexture', [GL.TEXTURE_2D, copyTarget]);
+      core.invoke('texImage2D', [GL.TEXTURE_2D, 0, GL.RGBA, 2, 2, 0, GL.RGBA, GL.UNSIGNED_BYTE, null]);
+      expect(core.getError()).toBe(GL.NO_ERROR);
+      const start = batchStats(core).batches;
+      const firstEvent = events.length;
+      for (let i = 0; i < 20; i++) {
+        const odd = i % 2 !== 0;
+        core.invoke('bindFramebuffer', [GL.FRAMEBUFFER, odd ? first.framebuffer : second.framebuffer]);
+        core.invoke('colorMask', [true, !odd, true, true]);
+        core.invoke('clearColor', [0, 0, 0, 1]);
+        core.invoke('clear', [GL.COLOR_BUFFER_BIT]);
+        core.invoke('useProgram', [program]);
+        core.bindBuffer(GL.ARRAY_BUFFER, odd ? alternate : buffer);
+        core.invoke('vertexAttribPointer', [0, 2, GL.FLOAT, false, 0, 0]);
+        core.invoke('enableVertexAttribArray', [0]);
+        core.invoke('activeTexture', [GL.TEXTURE0]);
+        core.invoke('bindTexture', [GL.TEXTURE_2D, odd ? second.texture : first.texture]);
+        core.invoke('uniform4f', [location, 1, 0, 0, 1]);
+        core.invoke('drawArrays', [GL.TRIANGLES, 0, 3]);
+      }
+      core.invoke('bindFramebuffer', [GL.FRAMEBUFFER, null]);
+      core.invoke('bindTexture', [GL.TEXTURE_2D, copyTarget]);
+      core.invoke('copyTexSubImage2D', [GL.TEXTURE_2D, 0, 0, 0, 0, 0, 1, 1]);
+      expect(core.getError()).toBe(GL.NO_ERROR);
+      expect(batchStats(core).batches - start).toBe(stateBatchAvailable() ? 1 : 40);
+      expect(draws.map(draw => draw.attributes[0].data?.[0])).toEqual(Array.from({ length: 20 }, (_, i) => i % 2 * 2));
+      expect(draws.map(draw => draw.state.colorMask[1])).toEqual(Array.from({ length: 20 }, (_, i) => i % 2 === 0));
+      expect(events.slice(firstEvent)).toEqual([
+        ...Array.from({ length: 20 }, () => ['clear', 'write-texture', 'draw', 'write-texture']).flat(),
+        'copy-texture',
+      ]);
+    } finally { core.dispose(); }
+  });
+
   it('rejects the sampled texture after a framebuffer switch and preserves draw/write order', () => {
     const { state, batches } = observeBatchDraws(() => setup());
     const { core, draws, events } = state;

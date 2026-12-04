@@ -291,7 +291,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     return new Uint8Array(buffer, start, length);
   }
   const direct = createDirectCommands(exports, memory);
-  let batch = createCommandBatch(exports, memory, applyBatch, surface);
+  let batch = createCommandBatch(exports, memory, applyBatch, surface, contextId);
   function drain(): void { batch?.drain(); }
   function enqueueVertexArrayBind(handle: VertexArrayHandle | null, acknowledged: (accepted: boolean) => void): boolean {
     if (!batch?.bindVertexArray(handle, acknowledged)) return false;
@@ -832,6 +832,10 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     },
     createBuffer() { drain(); return bufferHandle(abi.rf_create_buffer()); },
     bindBuffer(target: number, buffer: BufferHandle | null) {
+      if (batch?.bindBuffer(target, buffer)) {
+        schedule();
+        return;
+      }
       drain();
       handle(buffer, (context, slot, generation) => abi.rf_bind_buffer(target, context, slot, generation));
     },
@@ -892,6 +896,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     },
     getError() { drain(); return abi.rf_get_error() >>> 0; },
     markLost() {
+      drain();
       const changed = abi.rf_mark_lost() === 1;
       if (changed) {
         batch?.discard();
@@ -902,7 +907,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
       }
       return changed;
     },
-    isContextLost: () => abi.rf_is_context_lost() === 1,
+    isContextLost() { drain(); return abi.rf_is_context_lost() === 1; },
     dispose() {
       batch?.discard();
       batch = null;

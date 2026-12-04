@@ -10,6 +10,25 @@ const baseNumericCommands = new Map([
 const frontFaceOpcode = 28;
 const uniform1fOpcode = 29;
 const extendedNumericCommands = new Map(baseNumericCommands).set('frontFace', [frontFaceOpcode, 1]);
+const bindBufferOpcode = 30;
+const bindTextureOpcode = 31;
+const bindFramebufferOpcode = 32;
+// Opcodes 33 onward, in wire order. u/i/b are u32/i32/Boolean words; d is f64.
+const stateCommands = new Map([
+  ['enableVertexAttribArray', 'u'], ['disableVertexAttribArray', 'u'], ['vertexAttribPointer', 'uiubid'],
+  ['activeTexture', 'u'], ['colorMask', 'bbbb'], ['depthMask', 'b'], ['depthFunc', 'u'],
+  ['blendFunc', 'uu'], ['blendFuncSeparate', 'uuuu'], ['blendEquation', 'u'], ['blendEquationSeparate', 'uu'],
+  ['cullFace', 'u'], ['clearColor', 'dddd'], ['clearDepth', 'd'], ['clearStencil', 'i'], ['blendColor', 'dddd'],
+  ['polygonOffset', 'dd'], ['stencilFunc', 'uiu'], ['stencilFuncSeparate', 'uuiu'], ['stencilMask', 'u'],
+  ['stencilMaskSeparate', 'uu'], ['stencilOp', 'uuu'], ['stencilOpSeparate', 'uuuu'], ['depthRange', 'dd'],
+].map(([operation, signature], index) => [operation!, {
+  opcode: 33 + index, signature: signature!,
+  length: Array.from(signature!).reduce((size, kind) => size + (kind === 'd' ? 8 : 4), 4),
+}]));
+
+function isU32(value: unknown): value is number {
+  return typeof value === 'number' && value === (value >>> 0);
+}
 
 export const rasterReference = 1;
 export const geometryReference = 2;
@@ -96,7 +115,8 @@ export interface RustCommandBatchStats {
 
 export function createCommandBatch(exports: WebAssembly.Exports,
   memory: (pointer: number, length: number) => Uint8Array,
-  apply: (kind: number, reader: Reader, previous: BatchDrawReferences) => void, surface: DrawingSurface) {
+  apply: (kind: number, reader: Reader, previous: BatchDrawReferences) => void,
+  surface: DrawingSurface, contextId: number) {
   const version = exports.rf_batch_protocol_version;
   const open = exports.rf_batch_input_pointer;
   const run = exports.rf_batch_run;
@@ -105,10 +125,14 @@ export function createCommandBatch(exports: WebAssembly.Exports,
       typeof open !== 'function' || typeof run !== 'function' || typeof output !== 'function') return null;
 
   const compact = exports.rf_batch_run_compact;
-  const supported = typeof compact === 'function' ? rasterReference | geometryReference | textureReference : 0;
-  const runBatch = typeof compact === 'function'
-    ? (length: number, width: number, height: number) => compact(length, width, height, supported)
-    : run;
+  const stateVersion = exports.rf_batch_state_opcodes;
+  const stateRun = exports.rf_batch_run_state;
+  const stateFinish = exports.rf_batch_finish_state_reply;
+  const hasState = typeof stateVersion === 'function' && stateVersion() === 1 &&
+    typeof stateRun === 'function' && typeof stateFinish === 'function';
+  const supported = hasState || typeof compact === 'function' ? rasterReference | geometryReference | textureReference : 0;
+  const runBatch = hasState ? stateRun : typeof compact === 'function' ? compact : run;
+  const finish = hasState ? stateFinish : undefined;
 
   const numericMax = exports.rf_batch_numeric_opcode_max;
   const scalarOpcode = exports.rf_batch_uniform1f_opcode;
@@ -138,32 +162,37 @@ export function createCommandBatch(exports: WebAssembly.Exports,
 
   function replay(): void {
     if (!cursor) return;
-    const length = (runBatch as (length: number, width: number, height: number) => number)(cursor, width, height) >>> 0;
-    stats.batches++;
-    stats.inputBytes += cursor;
-    cursor = 0;
-    const acknowledgments = pendingAcknowledgments;
-    pendingAcknowledgments = undefined;
-    let acknowledged = 0;
-    if (length === 0xffff_ffff) throw new Error('Rust rejected a command batch.');
-    stats.outputBytes += length;
-    if (length) {
-      // Own one copy for the whole drain. Host-side consumers can use Wasm
-      // exports while resolving the Buffer versions in these records.
-      const reply = memory((output as () => number)(), length).slice();
-      const reader = new Reader(reply, true);
-      const previous: BatchDrawReferences = { supported };
-      for (let kind; (kind = reader.nextRecord()) !== undefined;) {
-        if (kind === 5) {
-          const callback = acknowledgments?.[acknowledged++];
-          if (!callback || reader.remaining !== 4) throw new Error('Invalid Rust VAO acknowledgment.');
-          callback(reader.u32() === 1);
-        } else {
-          apply(kind, reader, previous);
+    try {
+      const length = (runBatch as (length: number, width: number, height: number, supported: number) => number)
+        (cursor, width, height, supported) >>> 0;
+      stats.batches++;
+      stats.inputBytes += cursor;
+      cursor = 0;
+      const acknowledgments = pendingAcknowledgments;
+      pendingAcknowledgments = undefined;
+      let acknowledged = 0;
+      if (length === 0xffff_ffff) throw new Error('Rust rejected a command batch.');
+      stats.outputBytes += length;
+      if (length) {
+        // Own one copy for the whole drain. Host-side consumers can use Wasm
+        // exports while resolving the Buffer versions in these records.
+        const reply = memory((output as () => number)(), length).slice();
+        const reader = new Reader(reply, true);
+        const previous: BatchDrawReferences = { supported };
+        for (let kind; (kind = reader.nextRecord()) !== undefined;) {
+          if (kind === 5) {
+            const callback = acknowledgments?.[acknowledged++];
+            if (!callback || reader.remaining !== 4) throw new Error('Invalid Rust VAO acknowledgment.');
+            callback(reader.u32() === 1);
+          } else {
+            apply(kind, reader, previous);
+          }
         }
       }
+      if (acknowledged !== (acknowledgments?.length ?? 0)) throw new Error('Missing Rust VAO acknowledgment.');
+    } finally {
+      finish?.();
     }
-    if (acknowledged !== (acknowledgments?.length ?? 0)) throw new Error('Missing Rust VAO acknowledgment.');
   }
 
   function begin(length: number, opcode: number): number {
@@ -196,6 +225,49 @@ export function createCommandBatch(exports: WebAssembly.Exports,
     return true;
   }
 
+  function bindState(opcode: number, kind: 'buffer' | 'texture' | 'framebuffer',
+    target: unknown, value: unknown): boolean {
+    if (!isU32(target)) return false;
+    const object = handle(value, kind);
+    // The opcode identifies the kind. Foreign or malformed inputs use the
+    // immediate path, including its original error and validation order.
+    if (!object || (value !== null && (object.contextId !== contextId || !object.slot || !object.generation))) return false;
+    const start = begin(20, opcode);
+    view.setUint32(start, target, true);
+    writeHandle(start + 4, object);
+    return true;
+  }
+
+  function enqueueState(operation: string, args: unknown[]): boolean {
+    if (operation === 'bindTexture' || operation === 'bindFramebuffer') {
+      return args.length === 2 && (operation === 'bindTexture'
+        ? bindState(bindTextureOpcode, 'texture', args[0], args[1])
+        : bindState(bindFramebufferOpcode, 'framebuffer', args[0], args[1]));
+    }
+    const state = stateCommands.get(operation);
+    if (!state || args.length !== state.signature.length) return false;
+    for (let index = 0; index < args.length; index++) {
+      const value = args[index];
+      const kind = state.signature[index];
+      if (kind === 'b' ? typeof value !== 'boolean' :
+          kind === 'u' ? !isU32(value) :
+          typeof value !== 'number' || (kind === 'i' && value !== (value | 0))) return false;
+    }
+    let start = begin(state.length, state.opcode);
+    for (let index = 0; index < args.length; index++) {
+      const value = args[index];
+      const kind = state.signature[index];
+      if (kind === 'd') {
+        view.setFloat64(start, value as number, true);
+        start += 8;
+      } else {
+        view.setUint32(start, kind === 'b' ? Number(value) : value as number, true);
+        start += 4;
+      }
+    }
+    return true;
+  }
+
   return {
     stats,
     drain,
@@ -217,6 +289,9 @@ export function createCommandBatch(exports: WebAssembly.Exports,
       writeHandle(begin(16, 19), object);
       (pendingAcknowledgments ??= []).push(acknowledgment);
       return true;
+    },
+    bindBuffer(target: number, value: unknown): boolean {
+      return hasState && bindState(bindBufferOpcode, 'buffer', target, value);
     },
     enqueue(operation: string, args: unknown[]): boolean {
       const numeric = numericCommands.get(operation);
@@ -249,7 +324,7 @@ export function createCommandBatch(exports: WebAssembly.Exports,
         return true;
       }
       const list = lists.get(operation);
-      if (list === undefined) return false;
+      if (list === undefined) return hasState && enqueueState(operation, args);
       const object = handle(args[0], 'uniform-location');
       const matrix = list >= 8;
       const integer = list >= 4 && list < 8;

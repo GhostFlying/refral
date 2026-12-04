@@ -16,7 +16,7 @@ The module exports `memory` and the following functions, with no host imports. I
 
 | Export | Arguments and result |
 | --- | --- |
-| `rf_abi_version` | No arguments; returns `6`. |
+| `rf_abi_version` | No arguments; returns `7`. |
 | `rf_init` | `(context_id: u32, max_buffer_bytes: f64) -> u32`; one for successful initialization, zero for invalid options. Context ID must be positive; budget is a nonnegative safe integer. |
 | `rf_create_buffer` | Returns the new slot, or zero. |
 | `rf_result_generation` | Returns the generation associated with the latest successful create/binding-query result, or zero. |
@@ -57,6 +57,25 @@ Direct command protocol v1 routes scalar uniform setters, VAO binding and intern
 Rust drawing contexts select batch protocol v1 at initialization when the ABI7 module exports it. Modules that export `rf_batch_numeric_opcode_max() >= 28` also accept `frontFace` as a numeric command. With earlier modules the adapter drains preceding commands and invokes `frontFace` individually. The TypeScript writer places little-endian u32 opcodes and operands directly in a 128 KiB per-context Wasm arena. Handles carry the context, slot and generation. Numeric draw and legacy scalar uniform commands have four f64 argument slots. An optional `rf_batch_uniform1f_opcode() == 29` enables a 24-byte `uniform1f` record: opcode, full location handle, and one f64. Without this export the writer uses the 48-byte opcode 0, which new modules still accept. List and matrix uniforms copy the input view's f32 or i32 words at enqueue. For example, `drawArrays(TRIANGLES, 0, 6)` writes opcode 21 followed by four f64 values (4, 0, 6, 0), totaling 36 bytes.
 
 Rust replays the FIFO through its semantic core and returns records with a u32 kind, u32 payload size and binary payload. The reply contains draw and clear snapshots, resource operations, artifact releases and VAO acknowledgments. The adapter takes one owned copy before resolving resources or calling the shared host. Synchronous state/error queries, resource mutations, readback, explicit flush and the automatic microtask consume the preceding commands. Earlier draws replay before a canvas resize takes effect. Other operations and pre-batch ABI7 modules use their existing per-call routes. The [initial comparison](../../docs/tasks/122-rust-command-buffer.md) and [default rollout](../../docs/tasks/125-default-rust-command-buffer.md) record verification and measurement.
+
+### Optional batch state opcodes v1
+
+The adapter requires all three exports: `rf_batch_state_opcodes() == 1`, `rf_batch_run_state(length, width, height, supported)`, and `rf_batch_finish_state_reply()`. The new run export accepts the existing FIFO, plus the following little-endian records. Reply framing and compact draw flags are unchanged. Older ABI7 modules retain the existing per-call setters after draining. The original run exports still accept the original record set.
+
+| Opcodes (in wire order) | Operations | Operands |
+| --- | --- | --- |
+| 30–32 | `bindBuffer`, `bindTexture`, `bindFramebuffer` | u32 target then context, slot, generation as u32 |
+| 33–34 | `enableVertexAttribArray`, `disableVertexAttribArray` | u32 index |
+| 35 | `vertexAttribPointer` | u32 index, i32 size, u32 type, u32 Boolean, i32 stride, f64 offset |
+| 36–39 | `activeTexture`, `colorMask`, `depthMask`, `depthFunc` | One u32, four u32 Booleans, one u32 Boolean, one u32, respectively |
+| 40–44 | `blendFunc`, `blendFuncSeparate`, `blendEquation`, `blendEquationSeparate`, `cullFace` | 2, 4, 1, 2, 1 u32 values, respectively |
+| 45–49 | `clearColor`, `clearDepth`, `clearStencil`, `blendColor`, `polygonOffset` | 4 f64, 1 f64, 1 i32, 4 f64, 2 f64, respectively |
+| 50–55 | `stencilFunc`, `stencilFuncSeparate`, `stencilMask`, `stencilMaskSeparate`, `stencilOp`, `stencilOpSeparate` | 3, 4, 1, 2, 3, 4 u32 words, respectively. Stencil function references are signed i32. |
+| 56 | `depthRange` | 2 f64 |
+
+Each record starts with a u32 opcode. Boolean words are 0 or 1. `frontFace` continues to use opcode 28. Bind opcodes encode the handle kind directly. Null uses the all-zero tuple. Foreign, malformed, or wrong-kind handles and operands that do not fit the wire format take the original path after draining, so neither invalid numbers nor nonnull handles can wrap or become null. Rust still validates the generation, target, and all other GL state at replay, and preserves errors and repeated calls in order.
+
+State setters return no replies of their own. The old barrier rules still apply to synchronous observations and resource creation, deletion, uploads, copies, mip generation, and readback. Context-loss observation and transition also drain. Loss invalidates transport state without submitting new GPU work on its own. `rf_batch_finish_state_reply` pairs with every state run, even on failure, after the adapter has consumed the reply. Through the outermost reply, the core retains any already-deleted buffer whose last VAO reference was removed. This keeps earlier draw descriptors resolvable without copying or holding each buffer on every draw. The Buffer-only adapter has no FIFO.
 
 Shader/program requests and commits include a request identifier and typed generational object handle. Core validation rejects a commit after the relevant source, link, object lifetime or context has changed. The common compiler registry keeps artifacts under numeric IDs. Reply metadata drains retired artifact IDs to the registry.
 

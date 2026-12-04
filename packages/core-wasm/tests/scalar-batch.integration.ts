@@ -13,7 +13,7 @@ it.each([false, true])('writes scalar records supported by the actual module (ma
   const memory = raw.memory as WebAssembly.Memory;
   const pointer = (raw.rf_batch_input_pointer as Function)() as number;
   const batch = createCommandBatch(wrapped, (start, length) => new Uint8Array(memory.buffer, start, length),
-    () => {}, { width: 1, height: 1 })!;
+    () => {}, { width: 1, height: 1 }, 1)!;
   const stride = narrow ? 24 : 48;
   const values = [-0, NaN, 1.0000000000000002];
   expect(batch.enqueue('uniform1f', [null, '0'])).toBe(false);
@@ -42,7 +42,7 @@ it.each([false, true])('writes scalar records supported by the actual module (ma
   expect((raw.rf_get_error as Function)()).toBe(0x9242);
   // Loss resets the Rust transport and invalidates the old arena pointer.
   const lost = createCommandBatch(wrapped, (start, length) => new Uint8Array(memory.buffer, start, length),
-    () => {}, { width: 1, height: 1 })!;
+    () => {}, { width: 1, height: 1 }, 1)!;
   expect(lost.enqueue('uniform1f', [handle, 1])).toBe(true);
   expect(lost.enqueue('uniformMatrix2fv', [handle, true, new Float32Array([1, 2, 3])])).toBe(true);
   lost.drain();

@@ -11,7 +11,8 @@ it('preserves vec3 wire bits across caller mutation, memory growth and a reentra
   const pointer = (raw.rf_batch_input_pointer as Function)() as number;
   const observed: number[][] = [];
   const wrapped = { ...raw };
-  const name = typeof raw.rf_batch_run_compact === 'function' ? 'rf_batch_run_compact' : 'rf_batch_run';
+  const name = typeof raw.rf_batch_run_state === 'function' ? 'rf_batch_run_state' :
+    typeof raw.rf_batch_run_compact === 'function' ? 'rf_batch_run_compact' : 'rf_batch_run';
   const run = raw[name] as (...args: number[]) => number;
   wrapped[name] = (...args: number[]) => {
     const packet = new DataView(memory.buffer, pointer, args[0]);
@@ -26,7 +27,7 @@ it('preserves vec3 wire bits across caller mutation, memory growth and a reentra
     return run(...args);
   };
   const batch = createCommandBatch(wrapped, (start, length) => new Uint8Array(memory.buffer, start, length),
-    () => {}, { width: 1, height: 1 })!;
+    () => {}, { width: 1, height: 1 }, 1)!;
   const bits = [0x7fa12345, 0x80000000, 0xffc01234];
   const words = new Uint32Array([0, ...bits, 0]);
   const values = new Float32Array(words.buffer, 4, 3);

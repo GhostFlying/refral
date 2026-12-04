@@ -137,6 +137,8 @@ pub struct ContextCore {
     lost: bool,
     lost_error_pending: bool,
     render: RenderState,
+    draw_reply_depth: usize,
+    reclaim_draw_buffers: bool,
 }
 
 pub type BufferCore = ContextCore;
@@ -159,6 +161,8 @@ impl ContextCore {
             lost: false,
             lost_error_pending: false,
             render: RenderState::default(),
+            draw_reply_depth: 0,
+            reclaim_draw_buffers: false,
         })
     }
 
@@ -221,6 +225,8 @@ impl ContextCore {
         self.error_count = 0;
         self.array_binding = None;
         self.render = RenderState::default();
+        self.draw_reply_depth = 0;
+        self.reclaim_draw_buffers = false;
         for slot in &mut self.slots {
             slot.buffer = None;
         }
@@ -414,7 +420,11 @@ impl ContextCore {
             let buffer = slot.buffer.as_mut().unwrap();
             buffer.vertex_references -= 1;
             if buffer.deleted && buffer.vertex_references == 0 {
-                slot.buffer = None;
+                if self.draw_reply_depth == 0 {
+                    slot.buffer = None;
+                } else {
+                    self.reclaim_draw_buffers = true;
+                }
             }
         }
         if let Some(handle) = next {
@@ -423,6 +433,29 @@ impl ContextCore {
                 .as_mut()
                 .unwrap()
                 .vertex_references += 1;
+        }
+    }
+
+    /// A batch can publish a draw and then remove a deleted buffer's last
+    /// VAO reference before the host has read that draw's buffer descriptors.
+    pub fn begin_draw_reply(&mut self) {
+        self.draw_reply_depth += 1;
+    }
+
+    /// Keep those bytes through nested drains. Scan only when a reply actually
+    /// delayed reclamation. Lost/disposed contexts have already freed them.
+    pub fn finish_draw_reply(&mut self) {
+        self.draw_reply_depth = self.draw_reply_depth.saturating_sub(1);
+        if self.draw_reply_depth == 0 && std::mem::take(&mut self.reclaim_draw_buffers) {
+            for slot in &mut self.slots {
+                if slot
+                    .buffer
+                    .as_ref()
+                    .is_some_and(|buffer| buffer.deleted && buffer.vertex_references == 0)
+                {
+                    slot.buffer = None;
+                }
+            }
         }
     }
 

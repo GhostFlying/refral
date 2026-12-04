@@ -14,13 +14,16 @@ export function observeBatchDraws<T>(create: () => T, options: {
   const spy = vi.spyOn(prototype, 'exports', 'get').mockImplementationOnce(function (this: WebAssembly.Instance) {
     const raw: WebAssembly.Exports = getExports.call(this);
     const wrapped = { ...raw };
-    if (options.legacy) delete wrapped.rf_batch_run_compact;
+    if (options.legacy) {
+      delete wrapped.rf_batch_run_compact;
+      delete wrapped.rf_batch_state_opcodes;
+    }
     if (options.direct) delete wrapped.rf_batch_protocol_version;
-    for (const name of ['rf_batch_run', 'rf_batch_run_compact']) {
+    for (const name of ['rf_batch_run', 'rf_batch_run_compact', 'rf_batch_run_state']) {
       const run = wrapped[name];
       if (typeof run !== 'function') continue;
       wrapped[name] = (...args: number[]) => {
-        if (name === 'rf_batch_run_compact' && options.supported !== undefined)
+        if (name !== 'rf_batch_run' && options.supported !== undefined)
           args[3] = options.supported;
         const length = run(...args) >>> 0;
         if (!length || length === 0xffff_ffff) return length;
@@ -40,7 +43,7 @@ export function observeBatchDraws<T>(create: () => T, options: {
           if (options.editSize) records.setUint32(offset + 4, options.editSize(size, kind, offset), true);
           offset += 8 + size;
         }
-        if (tags.length) batches.push({ compact: name === 'rf_batch_run_compact', supported: args[3], tags });
+        if (tags.length) batches.push({ compact: name !== 'rf_batch_run', supported: args[3], tags });
         return length;
       };
     }

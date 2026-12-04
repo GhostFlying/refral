@@ -11,6 +11,39 @@ const DRAW_ARRAYS: u32 = 21;
 const DRAW_ELEMENTS: u32 = 22;
 const FIRST_NUMERIC: u32 = 23;
 const UNIFORM_1F: u32 = 29;
+const FIRST_STATE: u32 = 30;
+const STATE_BINDS: [(&str, ObjectKind); 2] = [
+    ("bindTexture", ObjectKind::Texture),
+    ("bindFramebuffer", ObjectKind::Framebuffer),
+];
+// Opcodes 33 onward. 'u' is u32, 'i' is i32, 'b' is a u32 Boolean,
+// and 'd' is f64. Keep this table in sync with the TS writer.
+const STATE: [(&str, &[u8]); 24] = [
+    ("enableVertexAttribArray", b"u"),
+    ("disableVertexAttribArray", b"u"),
+    ("vertexAttribPointer", b"uiubid"),
+    ("activeTexture", b"u"),
+    ("colorMask", b"bbbb"),
+    ("depthMask", b"b"),
+    ("depthFunc", b"u"),
+    ("blendFunc", b"uu"),
+    ("blendFuncSeparate", b"uuuu"),
+    ("blendEquation", b"u"),
+    ("blendEquationSeparate", b"uu"),
+    ("cullFace", b"u"),
+    ("clearColor", b"dddd"),
+    ("clearDepth", b"d"),
+    ("clearStencil", b"i"),
+    ("blendColor", b"dddd"),
+    ("polygonOffset", b"dd"),
+    ("stencilFunc", b"uiu"),
+    ("stencilFuncSeparate", b"uuiu"),
+    ("stencilMask", b"u"),
+    ("stencilMaskSeparate", b"uu"),
+    ("stencilOp", b"uuu"),
+    ("stencilOpSeparate", b"uuuu"),
+    ("depthRange", b"dd"),
+];
 const NUMERIC: [&str; 6] = [
     "clear",
     "viewport",
@@ -65,6 +98,10 @@ impl<'a> Input<'a> {
         Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
     }
 
+    fn f64(&mut self) -> Option<f64> {
+        Some(f64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+
     fn numbers(&mut self) -> Option<[f64; 4]> {
         let bytes = self.take(32)?;
         Some(std::array::from_fn(|idx| {
@@ -105,6 +142,16 @@ pub extern "C" fn rf_batch_uniform1f_opcode() -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn rf_batch_state_opcodes() -> u32 {
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn rf_batch_finish_state_reply() {
+    with_state((), |state| state.core.finish_draw_reply());
+}
+
+#[no_mangle]
 pub extern "C" fn rf_batch_input_pointer() -> usize {
     with_state(0, |state| {
         let input = &mut state.render_transport.batch.input;
@@ -135,7 +182,20 @@ pub extern "C" fn rf_batch_run_compact(
     height: u32,
     supported: u32,
 ) -> u32 {
+    run(length, width, height, supported, false)
+}
+
+#[no_mangle]
+pub extern "C" fn rf_batch_run_state(length: u32, width: u32, height: u32, supported: u32) -> u32 {
+    run(length, width, height, supported, true)
+}
+
+fn run(length: u32, width: u32, height: u32, supported: u32, state_opcodes: bool) -> u32 {
     with_state(INVALID_BATCH, |state| {
+        let core = &mut state.core;
+        if state_opcodes {
+            core.begin_draw_reply();
+        }
         let storage = &mut state.render_transport.batch;
         storage.output.clear();
         storage.resource_owners.clear();
@@ -143,7 +203,6 @@ pub extern "C" fn rf_batch_run_compact(
             return INVALID_BATCH;
         };
         let mut input = Input(data);
-        let core = &mut state.core;
         core.render_invoke(
             "setSurfaceSize",
             &[
@@ -181,6 +240,12 @@ pub extern "C" fn rf_batch_run_compact(
                 }
                 continue;
             }
+            if opcode >= FIRST_STATE {
+                if !state_opcodes || dispatch_state(core, &mut input, opcode).is_none() {
+                    return INVALID_BATCH;
+                }
+                continue;
+            }
             let Some(reply) = dispatch(core, &mut input, opcode) else {
                 return INVALID_BATCH;
             };
@@ -202,7 +267,7 @@ fn uniform(core: &mut BufferCore, input: &mut Input<'_>, opcode: u32) -> Option<
     let location = input.object(ObjectKind::UniformLocation)?;
     match opcode {
         UNIFORM_1F => {
-            let value = f64::from_le_bytes(input.take(8)?.try_into().ok()?);
+            let value = input.f64()?;
             core.set_uniform_typed(
                 location,
                 Float(One),
@@ -234,6 +299,37 @@ fn uniform(core: &mut BufferCore, input: &mut Input<'_>, opcode: u32) -> Option<
         }
         _ => None,
     }
+}
+
+fn dispatch_state(core: &mut BufferCore, input: &mut Input<'_>, opcode: u32) -> Option<()> {
+    match opcode - FIRST_STATE {
+        0 => {
+            let target = input.u32()?;
+            let handle = crate::handle(input.u32()?, input.u32()?, input.u32()?);
+            core.bind_buffer(target, handle);
+        }
+        index @ 1..=2 => {
+            let (operation, kind) = STATE_BINDS[index as usize - 1];
+            let target = Argument::Number(input.u32()?.into());
+            core.render_invoke(operation, &[target, input.handle(kind)?]);
+        }
+        index => {
+            let (operation, signature) = *STATE.get(index as usize - 3)?;
+            let mut args = [const { Argument::Null }; 6];
+            for (argument, kind) in args.iter_mut().zip(signature) {
+                *argument = match kind {
+                    b'u' => Argument::Number(input.u32()?.into()),
+                    b'i' => Argument::Number((input.u32()? as i32).into()),
+                    b'b' => Argument::Boolean(input.u32()? != 0),
+                    b'd' => Argument::Number(input.f64()?),
+                    _ => unreachable!("unknown state operand type"),
+                };
+            }
+            // These setters cannot emit draws, resources, or artifact releases.
+            core.render_invoke(operation, &args[..signature.len()]);
+        }
+    }
+    Some(())
 }
 
 fn dispatch(core: &mut BufferCore, input: &mut Input<'_>, opcode: u32) -> Option<Reply> {

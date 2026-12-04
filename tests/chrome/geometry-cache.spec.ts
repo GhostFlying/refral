@@ -1,5 +1,61 @@
 import { expect, test } from '@playwright/test';
 
+for (const core of ['native', 'js', 'rust'] as const) {
+  test(`only contiguous array ranges grow a bounded vertex prefix on ${core}`, async ({ page }) => {
+    await page.goto('/tests/fixtures/runner.html');
+    const result = await page.evaluate(async core => {
+      const url = '/tests/fixtures/rtt-cases.ts';
+      const { prepareRttContext, rttProgram } = await import(/* @vite-ignore */ url) as typeof import('../fixtures/rtt-cases');
+      const { gl, hooks, dispose } = await prepareRttContext(core, 4, 4);
+      const create = hooks && GPUDevice.prototype.createBuffer;
+      try {
+        const program = rttProgram(gl);
+        gl.uniform4f(gl.getUniformLocation(program, 'u_color'), 1, 0, 0, 1);
+        const bytes = new Int8Array(47); // Exactly twelve complete vertices with this stride and offset.
+        const triangle = new Int8Array([-127, -127, 0, 0, 127, -127, 0, 0, -127, 127]);
+        bytes.set(triangle, 25);
+        gl.bufferData(gl.ARRAY_BUFFER, bytes, gl.STATIC_DRAW);
+        gl.vertexAttribPointer(gl.getAttribLocation(program, 'a_position'), 2, gl.BYTE, true, 4, 1);
+
+        const values: number[] = [];
+        const allocations: number[][] = [];
+        let allocated: number[] = [];
+        if (create) {
+          GPUDevice.prototype.createBuffer = function (descriptor) {
+            if (descriptor.usage & GPUBufferUsage.VERTEX) allocated.push(descriptor.size);
+            return create.call(this, descriptor);
+          };
+        }
+        const sample = (first: number) => {
+          allocated = [];
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          gl.drawArrays(gl.TRIANGLES, first, 3);
+          const pixel = new Uint8Array(4);
+          gl.readPixels(1, 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+          values.push(pixel[0]);
+          allocations.push(allocated);
+        };
+        sample(3); sample(6); sample(9);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 37, triangle);
+        sample(9);
+        const larger = new Int8Array(128);
+        larger.set(bytes);
+        larger.set(triangle, 77);
+        gl.bufferData(gl.ARRAY_BUFFER, larger, gl.STATIC_DRAW);
+        sample(9); sample(19); // Same version, but a gap. Do not round 22 vertices to 32.
+        return { values, allocations, error: gl.getError(), gpuErrors: hooks?.errors ?? [] };
+      } finally {
+        if (create) GPUDevice.prototype.createBuffer = create;
+        await dispose();
+      }
+    }, core);
+    expect(result.values).toEqual([0, 255, 0, 255, 0, 255]);
+    if (core !== 'native') expect(result.allocations).toEqual([[48], [96], [], [96], [96], [176]]);
+    expect(result.error).toBe(0);
+    expect(result.gpuErrors).toEqual([]);
+  });
+}
+
 for (const core of ['js', 'rust'] as const) {
   test(`static vertex and index buffers survive flush on ${core}`, async ({ page }) => {
     await page.goto('/tests/fixtures/runner.html');

@@ -12,7 +12,11 @@ import { createJsDrawingCore } from "./drawing.js";
 
 function createContext(attributes: LinkedProgram['attributes'] = [
   { name: 'a_position', type: GL.FLOAT_VEC2, size: 1, location: 0 },
-]) {
+], uniformLayout: Pick<LinkedProgram, 'uniforms' | 'vertexUniformBufferSize' | 'fragmentUniformBufferSize'> = {
+  uniforms: [{ name: "u_color", type: GL.FLOAT_VEC4, size: 1, vertexOffset: 0, fragmentOffset: 0,
+    arrayStride: 0, matrixStride: 0 }],
+  vertexUniformBufferSize: 16, fragmentUniformBufferSize: 16,
+}) {
   const host = {
     limits: { maxTextureDimension2D: 4096, maxBufferSize: 4096 },
     draw: vi.fn<SemanticHost["draw"]>(), clear: vi.fn<SemanticHost["clear"]>(),
@@ -32,10 +36,7 @@ function createContext(attributes: LinkedProgram['attributes'] = [
         success: vertex.success && fragment.success, log: "",
         vertexWGSL: `vertex-${nextExecutable++}`, fragmentWGSL: "fragment",
         vertexEntryPoint: "main", fragmentEntryPoint: "main",
-        attributes,
-        uniforms: [{ name: "u_color", type: GL.FLOAT_VEC4, size: 1, vertexOffset: 0, fragmentOffset: 0,
-          arrayStride: 0, matrixStride: 0 }], samplers: [],
-        vertexUniformBufferSize: 16, fragmentUniformBufferSize: 16, driverUniformBufferSize: 32,
+        attributes, ...uniformLayout, samplers: [], driverUniformBufferSize: 32,
       };
     },
   };
@@ -68,6 +69,79 @@ function createLinkedProgram(core: DrawingCore) {
 }
 
 describe("JS DrawingCore logical boundary", () => {
+  it("consumes two-argument uniform calls without modifying frozen caller arguments", () => {
+    const { core } = createContext();
+    try {
+      const { program } = createLinkedProgram(core);
+      core.invoke("useProgram", [program]);
+      const location = core.invoke("getUniformLocation", [program, "u_color"]);
+      const input = new Float32Array([1, 2, 3, 4]);
+      const args = [location, input];
+      Object.freeze(args);
+      core.invoke("uniform4fv", args);
+      input.fill(0);
+      expect(core.getError()).toBe(GL.NO_ERROR);
+      expect(core.invoke("getUniform", [program, location])).toEqual(new Float32Array([1, 2, 3, 4]));
+    } finally { core.dispose(); }
+  });
+
+  it("forwards all scalar uniform components in order", () => {
+    const { core } = createContext();
+    try {
+      const { program } = createLinkedProgram(core);
+      core.invoke("useProgram", [program]);
+      const location = core.invoke("getUniformLocation", [program, "u_color"]);
+      core.invoke("uniform4f", [location, 1, 2, 3, 4]);
+      expect(core.getError()).toBe(GL.NO_ERROR);
+      expect(core.invoke("getUniform", [program, location])).toEqual(new Float32Array([1, 2, 3, 4]));
+    } finally { core.dispose(); }
+  });
+
+  it("forwards matrix values and preserves transpose validation", () => {
+    const { core } = createContext(undefined, {
+      uniforms: [{ name: "u_matrix", type: GL.FLOAT_MAT4, size: 1, vertexOffset: 0, fragmentOffset: null,
+        arrayStride: 0, matrixStride: 16 }],
+      vertexUniformBufferSize: 64, fragmentUniformBufferSize: 0,
+    });
+    try {
+      const { program } = createLinkedProgram(core);
+      core.invoke("useProgram", [program]);
+      const location = core.invoke("getUniformLocation", [program, "u_matrix"]);
+      const input = Float32Array.from({ length: 16 }, (_, i) => i + 1);
+      core.invoke("uniformMatrix4fv", [location, false, input]);
+      expect(core.getError()).toBe(GL.NO_ERROR);
+      expect(core.invoke("getUniform", [program, location])).toEqual(input);
+      core.invoke("uniformMatrix4fv", [location, true, new Float32Array(16)]);
+      expect(core.getError()).toBe(GL.INVALID_VALUE);
+      expect(core.invoke("getUniform", [program, location])).toEqual(input);
+    } finally { core.dispose(); }
+  });
+
+  it("ignores null locations and rejects foreign ones before setter validation", () => {
+    const { core } = createContext();
+    const { core: foreign } = createContext();
+    try {
+      const { program } = createLinkedProgram(core);
+      const { program: foreignProgram } = createLinkedProgram(foreign);
+      const foreignLocation = foreign.invoke("getUniformLocation", [foreignProgram, "u_color"]);
+      expect(foreignLocation).not.toBeNull();
+      core.invoke("useProgram", [program]);
+      const invalidInput = new Float32Array(0);
+      core.invoke("uniformMatrix4fv", [null, true, invalidInput]);
+      core.invoke("uniform4fv", [null, invalidInput]);
+      expect(core.getError()).toBe(GL.NO_ERROR);
+      core.invoke("uniformMatrix4fv", [foreignLocation, true, invalidInput]);
+      expect(core.getError()).toBe(GL.INVALID_OPERATION);
+      core.invoke("uniform4fv", [foreignLocation, invalidInput]);
+      expect(core.getError()).toBe(GL.INVALID_OPERATION);
+      expect(core.invoke("getUniform", [program, core.invoke("getUniformLocation", [program, "u_color"])]))
+        .toEqual(new Float32Array(4));
+    } finally {
+      core.dispose();
+      foreign.dispose();
+    }
+  });
+
   it('gates sRGB encodings and preserves upload and attachment state', () => {
     const { core, resources } = createContext();
     try { checkSrgbTextureState(core, resources); } finally { core.dispose(); }

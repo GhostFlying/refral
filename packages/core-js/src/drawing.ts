@@ -30,6 +30,13 @@ const bufferOperations = new Set([
   "createBuffer", "bindBuffer", "bufferData", "bufferSubData", "getBufferParameter",
   "getBinding", "deleteBuffer", "isBuffer", "getError", "isContextLost",
 ]);
+const uniformOperations = new Set([
+  "uniform1f", "uniform2f", "uniform3f", "uniform4f",
+  "uniform1i", "uniform2i", "uniform3i", "uniform4i",
+  "uniform1fv", "uniform2fv", "uniform3fv", "uniform4fv",
+  "uniform1iv", "uniform2iv", "uniform3iv", "uniform4iv",
+  "uniformMatrix2fv", "uniformMatrix3fv", "uniformMatrix4fv",
+]);
 const shaderOperations = new Set([
   "shaderSource", "compileShader", "getShaderParameter", "getShaderInfoLog", "getShaderSource",
   "getTranslatedShaderSource",
@@ -242,6 +249,11 @@ export class JsDrawingCore extends JsBufferCore implements DrawingCore {
       return method.apply(this, args);
     }
     if (this.isContextLost()) return this.context.invoke(operation, args);
+    if (uniformOperations.has(operation)) {
+      const location = args[0] === null ? null : this.resolveObject(args[0], "uniform-location");
+      if (args[0] !== null && !location) return;
+      return this.context.invoke(operation, args.length === 2 ? [location, args[1]] : [location, ...args.slice(1)]);
+    }
     if (operation === 'createVertexArrayOES') return this.wrap(this.context.createVertexArrayOES(), 'vertex-array');
     if (operation === 'isVertexArrayOES') {
       const array = this.resolveObject(args[0], 'vertex-array', false);
@@ -348,11 +360,6 @@ export class JsDrawingCore extends JsBufferCore implements DrawingCore {
       }
       if (operation === "getUniformLocation") return this.wrap(result as object | null, "uniform-location");
       return result;
-    }
-    if (/^uniform(?:[1-4][fi]v?|Matrix[234]fv)$/.test(operation)) {
-      const location = args[0] === null ? null : this.resolveObject(args[0], "uniform-location");
-      if (args[0] !== null && !location) return;
-      return this.context.invoke(operation, [location, ...args.slice(1)]);
     }
     const result = this.context.invoke(operation, args);
     if (operation === "getParameter") {

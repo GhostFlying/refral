@@ -142,6 +142,36 @@ describe("JS DrawingCore logical boundary", () => {
     }
   });
 
+  it('shares raster snapshots across draws and clears only until a successful raster write', () => {
+    const { core, host } = createContext([]);
+    try {
+      core.invoke('useProgram', [createLinkedProgram(core).program]);
+      const draw = () => {
+        core.invoke('drawArrays', [GL.TRIANGLES, 0, 3]);
+        return host.draw.mock.calls.at(-1)![0].state;
+      };
+      const first = draw();
+      const original = structuredClone(first);
+      core.invoke('viewport', [0, 0, -1, 32]);
+      expect(core.getError()).toBe(GL.INVALID_VALUE);
+      core.invoke('clearColor', [1, 0, 0, 1]);
+      core.invoke('clear', [GL.COLOR_BUFFER_BIT]);
+      expect(host.clear.mock.calls[0]![1]).toBe(first);
+      expect(draw()).toBe(first);
+      core.invoke('stencilMaskSeparate', [GL.BACK, 0x52]);
+      const second = draw();
+      expect(second).not.toBe(first);
+      expect(second.stencilBack.writeMask).toBe(0x52);
+      core.invoke('viewport', [1, 2, 3, 4]);
+      const third = draw();
+      expect(third.viewport).toEqual([1, 2, 3, 4]);
+      expect(second.viewport).toEqual(original.viewport);
+      expect(draw()).toBe(third);
+      expect(first).toEqual(original);
+      expect(core.getError()).toBe(GL.NO_ERROR);
+    } finally { core.dispose(); }
+  });
+
   it('gates sRGB encodings and preserves upload and attachment state', () => {
     const { core, resources } = createContext();
     try { checkSrgbTextureState(core, resources); } finally { core.dispose(); }

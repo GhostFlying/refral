@@ -543,7 +543,7 @@ impl ContextCore {
             .is_some_and(|buffer| matches!(buffer.format, STENCIL_INDEX8 | DEPTH_STENCIL))
     }
 
-    pub(super) fn prepare_color_write(&mut self, target: &TargetSnapshot) -> bool {
+    pub fn prepare_color_write(&mut self, target: &TargetSnapshot) -> bool {
         let Some(version) = target.color else {
             return true;
         };
@@ -567,7 +567,7 @@ impl ContextCore {
         true
     }
 
-    pub(super) fn finish_color_write(&mut self, target: &TargetSnapshot) {
+    pub fn finish_color_write(&mut self, target: &TargetSnapshot) {
         let Some(previous) = target.color else {
             return;
         };

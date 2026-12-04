@@ -2,6 +2,7 @@ use crate::render::u32_value;
 use refral_core::{ResourceOperation, TexelFormat, TextureParameters, TextureVersion};
 
 pub(super) const VERSION_BYTES: usize = 36;
+pub(super) const WRITE_TEXTURE_BYTES: usize = 4 + 2 * VERSION_BYTES;
 // One generation command can replace six faces at every nonzero level.
 const GENERATED_MIP_BYTES: usize = 4 + 2 * VERSION_BYTES + 8;
 pub(super) const MAX_OPERATION_HEADERS: usize =
@@ -22,7 +23,7 @@ pub(super) fn capacity(operations: &[ResourceOperation]) -> Option<usize> {
                     + target_capacity(&copy.source)
                     + 32
             }
-            ResourceOperation::WriteTexture { .. } => 76,
+            ResourceOperation::WriteTexture { .. } => WRITE_TEXTURE_BYTES,
             ResourceOperation::RetireTexture { .. } => 40,
             ResourceOperation::RetireRenderbuffer { .. } => 24,
         };

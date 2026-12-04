@@ -22,6 +22,67 @@ export interface BatchDrawReferences {
   textures?: TextureBinding[];
 }
 
+export class Reader {
+  private offset = 0;
+  private limit: number;
+  private readonly view: DataView;
+  constructor(private readonly data: Uint8Array, framed = false) {
+    this.limit = framed ? 0 : data.byteLength;
+    this.view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  }
+  // A drain has one Reader. A payload may not read into the next record.
+  nextRecord(): number | undefined {
+    this.finish();
+    if (this.offset === this.data.byteLength) return undefined;
+    this.limit = this.data.byteLength;
+    const kind = this.u32();
+    const size = this.u32();
+    if (size > this.remaining) throw new Error('Invalid Rust batch record length.');
+    this.limit = this.offset + size;
+    return kind;
+  }
+  get remaining(): number {
+    return this.limit - this.offset;
+  }
+  u32(): number {
+    this.check(4);
+    const value = this.view.getUint32(this.offset, true);
+    this.offset += 4;
+    return value;
+  }
+  i32(): number {
+    return this.u32() | 0;
+  }
+  f32(): number {
+    this.check(4);
+    const value = this.view.getFloat32(this.offset, true);
+    this.offset += 4;
+    return value;
+  }
+  u64(): number {
+    const value = this.u32() + this.u32() * 0x1_0000_0000;
+    if (!Number.isSafeInteger(value)) throw new Error('Unsafe Rust resource version.');
+    return value;
+  }
+  skip(length: number): void {
+    this.check(length);
+    this.offset += length;
+  }
+  bytes(): Uint8Array {
+    const length = this.u32();
+    this.check(length);
+    const value = this.data.subarray(this.offset, this.offset + length);
+    this.offset += length;
+    return value;
+  }
+  finish(): void {
+    if (this.offset !== this.limit) throw new Error('Trailing Rust drawing reply bytes.');
+  }
+  private check(length: number): void {
+    if (length > this.remaining) throw new Error('Truncated Rust drawing reply.');
+  }
+}
+
 type Acknowledge = (accepted: boolean) => void;
 
 export interface RustCommandBatchStats {
@@ -35,7 +96,7 @@ export interface RustCommandBatchStats {
 
 export function createCommandBatch(exports: WebAssembly.Exports,
   memory: (pointer: number, length: number) => Uint8Array,
-  apply: (kind: number, bytes: Uint8Array, previous: BatchDrawReferences) => void, surface: DrawingSurface) {
+  apply: (kind: number, reader: Reader, previous: BatchDrawReferences) => void, surface: DrawingSurface) {
   const version = exports.rf_batch_protocol_version;
   const open = exports.rf_batch_input_pointer;
   const run = exports.rf_batch_run;
@@ -90,21 +151,16 @@ export function createCommandBatch(exports: WebAssembly.Exports,
       // Own one copy for the whole drain. Host-side consumers can use Wasm
       // exports while resolving the Buffer versions in these records.
       const reply = memory((output as () => number)(), length).slice();
-      const records = new DataView(reply.buffer);
+      const reader = new Reader(reply, true);
       const previous: BatchDrawReferences = { supported };
-      for (let offset = 0; offset < length;) {
-        const kind = records.getUint32(offset, true);
-        const size = records.getUint32(offset + 4, true);
-        offset += 8;
-        if (size > length - offset) throw new Error('Invalid Rust batch record length.');
+      for (let kind; (kind = reader.nextRecord()) !== undefined;) {
         if (kind === 5) {
           const callback = acknowledgments?.[acknowledged++];
-          if (!callback || size !== 4) throw new Error('Invalid Rust VAO acknowledgment.');
-          callback(records.getUint32(offset, true) === 1);
+          if (!callback || reader.remaining !== 4) throw new Error('Invalid Rust VAO acknowledgment.');
+          callback(reader.u32() === 1);
         } else {
-          apply(kind, reply.subarray(offset, offset + size), previous);
+          apply(kind, reader, previous);
         }
-        offset += size;
       }
     }
     if (acknowledged !== (acknowledgments?.length ?? 0)) throw new Error('Missing Rust VAO acknowledgment.');

@@ -1,6 +1,6 @@
 import { createRasterState, GL, isDrawMode, vertexComponentBytes } from '@refral/core-api';
 import { createDirectCommands, noDirectCommand } from './direct.js';
-import { createCommandBatch, geometryReference, rasterReference, textureReference, type BatchDrawReferences } from './batch.js';
+import { createCommandBatch, Reader, geometryReference, rasterReference, textureReference, type BatchDrawReferences } from './batch.js';
 import type {
   BufferHandle,
   BufferSnapshot,
@@ -133,51 +133,6 @@ function utf16(bytes: Uint8Array): string {
     result += String.fromCharCode(...units);
   }
   return result;
-}
-
-class Reader {
-  private offset = 0;
-  private readonly view: DataView;
-  constructor(private readonly data: Uint8Array) {
-    this.view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  }
-  u32(): number {
-    this.check(4);
-    const value = this.view.getUint32(this.offset, true);
-    this.offset += 4;
-    return value;
-  }
-  i32(): number {
-    return this.u32() | 0;
-  }
-  f32(): number {
-    this.check(4);
-    const value = this.view.getFloat32(this.offset, true);
-    this.offset += 4;
-    return value;
-  }
-  u64(): number {
-    const value = this.u32() + this.u32() * 0x1_0000_0000;
-    if (!Number.isSafeInteger(value)) throw new Error('Unsafe Rust resource version.');
-    return value;
-  }
-  skip(length: number): void {
-    this.check(length);
-    this.offset += length;
-  }
-  bytes(): Uint8Array {
-    const length = this.u32();
-    this.check(length);
-    const value = this.data.subarray(this.offset, this.offset + length);
-    this.offset += length;
-    return value;
-  }
-  finish(): void {
-    if (this.offset !== this.data.byteLength) throw new Error('Trailing Rust drawing reply bytes.');
-  }
-  private check(length: number): void {
-    if (length > this.data.byteLength - this.offset) throw new Error('Truncated Rust drawing reply.');
-  }
 }
 
 function readRaster(reader: Reader, width: number, height: number): RasterState {
@@ -343,21 +298,20 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     schedule();
     return true;
   }
-  function applyBatch(kind: number, bytes: Uint8Array, previous: BatchDrawReferences): void {
+  function applyBatch(kind: number, reader: Reader, previous: BatchDrawReferences): void {
     switch (kind) {
       case 1:
-        executeDraw(bytes, previous);
+        executeDraw(reader, previous);
         return;
       case 2:
-        decode({ type: 'clear' }, bytes);
+        executeClear(reader);
         return;
       case 3:
-        applyOperations(bytes);
+        if (reader.remaining) readOperations(reader);
         return;
       case 4: {
-        const reader = new Reader(bytes);
         const ids: number[] = [];
-        for (let offset = 0; offset < bytes.byteLength; offset += 4) ids.push(reader.u32());
+        while (reader.remaining) ids.push(reader.u32());
         services.compiler.release(ids);
         return;
       }
@@ -484,8 +438,9 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     return imageTarget === GL.TEXTURE_2D && level === 0 ? version : { ...version, imageTarget, level };
   }
   function applyOperations(bytes: Uint8Array): void {
-    if (!bytes.byteLength) return;
-    const reader = new Reader(bytes);
+    if (bytes.byteLength) readOperations(new Reader(bytes));
+  }
+  function readOperations(reader: Reader): void {
     const count = reader.u32();
     const pixels = () => memory(reader.u32(), reader.u32()).slice();
     for (let index = 0; index < count; index++) {
@@ -705,8 +660,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     }
     return geometry;
   }
-  function executeDraw(bytes: Uint8Array, previous?: BatchDrawReferences): void {
-    const reader = new Reader(bytes);
+  function executeDraw(reader: Reader, previous?: BatchDrawReferences): void {
     const magic = reader.u32();
     const tag = reader.u32();
     const flags = tag >>> 8;
@@ -751,6 +705,16 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     });
     schedule();
   }
+  function executeClear(reader: Reader): void {
+    const clearTarget = readTarget(reader);
+    const state = readRaster(reader, clearTarget.width, clearTarget.height);
+    const mask = reader.u32();
+    const color = [reader.f32(), reader.f32(), reader.f32(), reader.f32()];
+    const depth = reader.f32();
+    reader.finish();
+    services.host.clear(clearTarget, state, mask, color, depth);
+    schedule();
+  }
   function decode(reply: WireReply, binary: Uint8Array): unknown {
     switch (reply.type) {
       case 'null':
@@ -783,7 +747,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
         return result;
       }
       case 'draw':
-        executeDraw(binary);
+        executeDraw(new Reader(binary));
         return undefined;
       case 'target': {
         const reader = new Reader(binary);
@@ -806,18 +770,9 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
         reader.finish();
         return result;
       }
-      case 'clear': {
-        const reader = new Reader(binary);
-        const clearTarget = readTarget(reader);
-        const state = readRaster(reader, clearTarget.width, clearTarget.height);
-        const mask = reader.u32();
-        const color = [reader.f32(), reader.f32(), reader.f32(), reader.f32()];
-        const depth = reader.f32();
-        reader.finish();
-        services.host.clear(clearTarget, state, mask, color, depth);
-        schedule();
+      case 'clear':
+        executeClear(new Reader(binary));
         return undefined;
-      }
       case 'unsupported': {
         const error = new Error(`${reply.operation} is outside the Rust WebGL1 profile`);
         error.name = 'NotSupportedError';

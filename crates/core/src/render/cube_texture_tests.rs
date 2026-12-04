@@ -18,6 +18,13 @@ fn handle(reply: Reply) -> ObjectHandle {
 
 fn context(types: &[u32]) -> (ContextCore, ObjectHandle) {
     let (mut core, program, ..) = crate::render_tests::scene();
+    relink(&mut core, program, types);
+    core.render_invoke("useProgram", &[Argument::Handle(program)]);
+    assert_eq!(core.get_error(), NO_ERROR);
+    (core, program)
+}
+
+fn relink(core: &mut ContextCore, program: ObjectHandle, types: &[u32]) {
     let Reply::Link(request) = core.prepare_link(Some(program)) else {
         panic!("expected link")
     };
@@ -42,9 +49,6 @@ fn context(types: &[u32]) -> (ContextCore, ObjectHandle) {
             },
         }
     ));
-    core.render_invoke("useProgram", &[Argument::Handle(program)]);
-    assert_eq!(core.get_error(), NO_ERROR);
-    (core, program)
 }
 
 fn texture(core: &mut ContextCore, target: u32) -> ObjectHandle {
@@ -511,4 +515,243 @@ fn same_type_samplers_may_share_one_cube_unit() {
     let snapshot = draw(&mut core);
     assert_eq!(snapshot.textures[0].images, snapshot.textures[1].images);
     assert_eq!(core.get_error(), NO_ERROR);
+}
+
+#[test]
+fn sampler_validation_cache_tracks_only_successful_sampler_writes_and_links() {
+    let (mut core, program) = context(&[0x8b5e, 0x8b60]);
+    let cached = |core: &ContextCore| {
+        let executable = core.render.programs[program.slot as usize - 1]
+            .value
+            .as_ref()
+            .unwrap()
+            .executable
+            .as_ref()
+            .unwrap();
+        (
+            executable.sampler_units_valid.get(),
+            executable.sampler_epoch,
+        )
+    };
+    let location = handle(core.render_invoke(
+        "getUniformLocation",
+        &[
+            Argument::Handle(program),
+            Argument::Text("u_tex1".encode_utf16().collect()),
+        ],
+    ));
+    assert_eq!(cached(&core), (None, 0));
+    core.render_invoke("validateProgram", &[Argument::Handle(program)]);
+    assert_eq!(cached(&core), (Some(false), 0));
+    let write = |core: &mut ContextCore, unit: f64| {
+        core.set_uniform_typed(
+            Some(location),
+            UniformSetter::Int(UniformWidth::One),
+            false,
+            UniformInput::Scalar([unit, 0.0, 0.0, 0.0]),
+        );
+    };
+    write(&mut core, 32.0);
+    assert_eq!(core.get_error(), INVALID_VALUE);
+    assert_eq!(cached(&core), (Some(false), 0));
+    write(&mut core, 1.0);
+    assert_eq!(cached(&core), (None, 1));
+    draw(&mut core);
+    assert_eq!(cached(&core), (Some(true), 1));
+    write(&mut core, 1.0);
+    assert_eq!(cached(&core), (None, 2));
+    draw(&mut core);
+    assert_eq!(cached(&core), (Some(true), 2));
+    relink(&mut core, program, &[0x8b5e, 0x8b60]);
+    assert_eq!(cached(&core), (None, 0));
+    write(&mut core, 1.0);
+    assert_eq!(core.get_error(), INVALID_OPERATION);
+    core.render_invoke("validateProgram", &[Argument::Handle(program)]);
+    assert_eq!(cached(&core), (Some(false), 0));
+}
+
+fn plan(
+    core: &mut ContextCore,
+    previous: Option<(&SampledTextureSignature, &[TextureBinding])>,
+) -> Option<(DrawSnapshot<()>, bool)> {
+    core.plan_draw(false, [4.0, 0.0, 3.0, 0.0], previous, &mut Vec::new())
+}
+
+#[test]
+fn texture_signature_checks_live_cube_feedback_and_reachable_levels() {
+    let (mut core, _) = context(&[0x8b60]);
+    let cube = texture(&mut core, CUBE);
+    faces(&mut core, 4, RGBA);
+    core.render_invoke("generateMipmap", &[number(CUBE)]);
+    core.render_invoke(
+        "texParameteri",
+        &[number(CUBE), number(0x2801), number(0x2600)],
+    );
+    core.render_invoke("enableFramebufferMipmaps", &[]);
+    let (draw, false) = plan(&mut core, None).unwrap() else {
+        panic!()
+    };
+    let mut signature = SampledTextureSignature::default();
+    assert!(core.capture_texture_signature(&draw, &mut signature));
+    let previous = Some((&signature, draw.textures.as_slice()));
+    assert!(plan(&mut core, previous).unwrap().1);
+
+    let fbo = handle(core.render_invoke("createFramebuffer", &[]));
+    core.render_invoke("bindFramebuffer", &[number(0x8d40), Argument::Handle(fbo)]);
+    let attach = |core: &mut ContextCore, level| {
+        core.render_invoke(
+            "framebufferTexture2D",
+            &[
+                number(0x8d40),
+                number(0x8ce0),
+                number(FIRST_FACE + 5),
+                Argument::Handle(cube),
+                number(level),
+            ],
+        );
+    };
+    // The attachment identity does not change texture sampling state. Level 1 is
+    // legal with NEAREST, but level 0 produces feedback even on a signature hit.
+    attach(&mut core, 1);
+    assert!(plan(&mut core, previous).unwrap().1);
+    attach(&mut core, 0);
+    assert!(plan(&mut core, previous).is_none());
+    assert_eq!(core.get_error(), INVALID_OPERATION);
+    attach(&mut core, 1);
+    core.render_invoke(
+        "texParameteri",
+        &[number(CUBE), number(0x2801), number(0x2700)],
+    );
+    assert!(plan(&mut core, previous).is_none());
+    assert_eq!(core.get_error(), INVALID_OPERATION);
+}
+
+#[test]
+fn texture_signature_invalidates_on_image_sampler_binding_and_fbo_mutations() {
+    let (mut core, _) = context(&[0x8b5e]);
+    let tex = handle(core.render_invoke("createTexture", &[]));
+    let fbo = handle(core.render_invoke("createFramebuffer", &[]));
+    let mut signature = SampledTextureSignature::default();
+    let mut baseline = plan(&mut core, None).unwrap().0;
+    assert!(core.capture_texture_signature(&baseline, &mut signature));
+    let refresh = |core: &mut ContextCore,
+                   signature: &mut SampledTextureSignature,
+                   baseline: &mut DrawSnapshot<()>| {
+        assert_eq!(core.get_error(), NO_ERROR);
+        let (draw, hit) = plan(core, Some((signature, &baseline.textures))).unwrap();
+        assert!(!hit);
+        assert!(core.capture_texture_signature(&draw, signature));
+        *baseline = draw;
+        let (draw, hit) = plan(core, Some((signature, &baseline.textures))).unwrap();
+        assert!(hit && draw.textures.is_empty());
+    };
+    let bind = |core: &mut ContextCore, texture| {
+        core.render_invoke(
+            "bindTexture",
+            &[number(TEXTURE_2D), Argument::Handle(texture)],
+        );
+    };
+    bind(&mut core, tex);
+    refresh(&mut core, &mut signature, &mut baseline);
+    define(&mut core, TEXTURE_2D, 4, 4, RGBA, Argument::Null);
+    refresh(&mut core, &mut signature, &mut baseline);
+    core.render_invoke(
+        "texSubImage2D",
+        &[
+            number(TEXTURE_2D),
+            number(0),
+            number(1),
+            number(1),
+            number(1),
+            number(1),
+            number(RGBA),
+            number(0x1401),
+            Argument::Pixels {
+                data: vec![7; 4],
+                view: PixelView::U8,
+            },
+        ],
+    );
+    refresh(&mut core, &mut signature, &mut baseline);
+    for (operation, args) in [
+        ("copyTexImage2D", [TEXTURE_2D, 0, RGBA, 0, 0, 4, 4, 0]),
+        ("copyTexSubImage2D", [TEXTURE_2D, 0, 1, 1, 0, 0, 1, 1]),
+    ] {
+        core.render_invoke(operation, &args.map(number));
+        refresh(&mut core, &mut signature, &mut baseline);
+    }
+    core.render_invoke("generateMipmap", &[number(TEXTURE_2D)]);
+    refresh(&mut core, &mut signature, &mut baseline);
+    core.render_invoke(
+        "texParameterf",
+        &[number(TEXTURE_2D), number(0x2801), number(0x2600)],
+    );
+    refresh(&mut core, &mut signature, &mut baseline);
+
+    core.render_invoke("bindFramebuffer", &[number(0x8d40), Argument::Handle(fbo)]);
+    core.render_invoke(
+        "framebufferTexture2D",
+        &[
+            number(0x8d40),
+            number(0x8ce0),
+            number(TEXTURE_2D),
+            Argument::Handle(tex),
+            number(0),
+        ],
+    );
+    let target = core.target_snapshot(true).unwrap();
+    assert!(core.prepare_color_write(&target));
+    // Planning and reserving a write cannot mutate the attachment.
+    assert_eq!(core.target_snapshot(true).unwrap().color, target.color);
+    core.finish_color_write(&target);
+    assert_eq!(
+        core.target_snapshot(true)
+            .unwrap()
+            .color
+            .unwrap()
+            .content_version,
+        target.color.unwrap().content_version + 1
+    );
+    let (_, after) = core.take_resource_operations();
+    core.render_invoke("bindFramebuffer", &[number(0x8d40), Argument::Null]);
+    refresh(&mut core, &mut signature, &mut baseline);
+    core.rollback_resource_writes(&after);
+    refresh(&mut core, &mut signature, &mut baseline);
+
+    core.render_invoke("enableFloatTextures", &[]);
+    core.render_invoke(
+        "texImage2D",
+        &[
+            number(TEXTURE_2D),
+            number(0),
+            number(RGBA),
+            number(1),
+            number(1),
+            number(0),
+            number(RGBA),
+            number(FLOAT),
+            Argument::Null,
+        ],
+    );
+    refresh(&mut core, &mut signature, &mut baseline);
+    assert!(matches!(
+        baseline.textures[0].images,
+        TextureImages::Texture2D(None)
+    ));
+    core.render_invoke("enableFloatLinearTextures", &[]);
+    refresh(&mut core, &mut signature, &mut baseline);
+    assert!(matches!(
+        baseline.textures[0].images,
+        TextureImages::Texture2D(Some(_))
+    ));
+
+    // Deleting while attached retains the object until the framebuffer releases it.
+    // Reusing the numeric slot cannot revive a previous generational signature.
+    core.render_invoke("deleteTexture", &[Argument::Handle(tex)]);
+    refresh(&mut core, &mut signature, &mut baseline);
+    core.render_invoke("deleteFramebuffer", &[Argument::Handle(fbo)]);
+    let recycled = texture(&mut core, TEXTURE_2D);
+    assert_eq!(recycled.slot, tex.slot);
+    assert_ne!(recycled.generation, tex.generation);
+    refresh(&mut core, &mut signature, &mut baseline);
 }

@@ -314,6 +314,19 @@ describe('actual Rust drawing Wasm', () => {
     } finally { core.dispose(); }
   });
 
+  it('bounds the reusable reply reader to each record before any host draw', () => {
+    const { state: { core, draws } } = observeBatchDraws(() => setup(), {
+      editSize: (size, kind, offset) => kind === 1 && offset === 0 ? size - 4 : size,
+    });
+    try {
+      scene(core);
+      core.invoke('drawArrays', [GL.TRIANGLES, 0, 3]);
+      core.invoke('drawArrays', [GL.TRIANGLES, 0, 3]);
+      expect(() => core.getError()).toThrow(/truncated Rust drawing reply/i);
+      expect(draws).toHaveLength(0);
+    } finally { core.dispose(); }
+  });
+
   it('rejects a raster reference before the first draw of a fresh batch', ({ skip }) => {
     if (!WebAssembly.Module.exports(module).some(entry => entry.name === 'rf_batch_run_compact')) skip();
     let corrupt = false;
@@ -868,6 +881,13 @@ describe('typed uniform and raster draw snapshots', () => {
       expect(Array.from(bytes.slice(44, 48))).toEqual([0, 0, 0, 0]);
       core.invoke('uniformMatrix3fv', [location('u_matrix'), true, new Float32Array(9)]);
       expect(core.getError()).toBe(GL.INVALID_VALUE);
+      core.invoke('uniform3fv', [location('u_bool'), new Float32Array(2)]);
+      expect(core.getError()).toBe(GL.INVALID_VALUE);
+      core.invoke('uniformMatrix3fv', [null, true, new Float32Array(0)]);
+      expect(core.getError()).toBe(GL.NO_ERROR);
+      core.invoke('uniformMatrix3fv', [{ ...(location('u_matrix') as LogicalHandle), generation: 0 }, true,
+        new Float32Array(0)]);
+      expect(core.getError()).toBe(GL.INVALID_OPERATION);
       core.invoke('useProgram', [null]);
       expect(Array.from(core.invoke('getUniform', [program, location('u_int')]) as Int32Array)).toEqual(
         Array.from(integers),
@@ -997,7 +1017,7 @@ describe('owned texture resource protocol', () => {
       const { state, batches } = observeBatchDraws(() => setup(), { supported });
       const { core, host, draws } = state;
       try {
-        const { program } = sampled(state);
+        const { program, location: color } = sampled(state);
         const location = core.invoke('getUniformLocation', [program, 'u_texture']);
         for (const unit of [0, 1]) {
           core.invoke('activeTexture', [GL.TEXTURE0 + unit]);
@@ -1009,19 +1029,27 @@ describe('owned texture resource protocol', () => {
         vi.mocked(host.draw).mockImplementationOnce(operation => {
           record(operation);
           core.invoke('uniform1i', [location, 1]);
+          core.invoke('uniform4f', [color, 3, 0, 0, 1]);
           draw();
+          core.invoke('uniform4f', [color, 4, 0, 0, 1]);
           draw();
           core.drainPendingCommands!();
         });
+        core.invoke('uniform4f', [color, 1, 0, 0, 1]);
         draw();
+        core.invoke('uniform4f', [color, 2, 0, 0, 1]);
         draw();
         core.drainPendingCommands!();
+        const values = () => draws.slice(0, 4).map(draw =>
+          new DataView(draw.fragmentUniforms.buffer, draw.fragmentUniforms.byteOffset, 4).getFloat32(0, true));
+        expect(values()).toEqual([1, 3, 4, 2]);
         core.invoke('uniform1i', [location, 0]);
         draw();
         core.invoke('uniform1i', [location, 1]);
         draw();
         draw();
         core.drainPendingCommands!();
+        expect(values()).toEqual([1, 3, 4, 2]);
         expect(draws.map(draw => draw.textures[0].storage!.data![0])).toEqual([0, 1, 1, 0, 0, 1, 1]);
         const hit = supported === 7 && process.env.REFRAL_WASM_TEST_LEGACY_TEXTURES !== '1'
           && WebAssembly.Module.exports(module).some(entry => entry.name === 'rf_batch_run_compact');
@@ -1031,6 +1059,25 @@ describe('owned texture resource protocol', () => {
       } finally { core.dispose(); }
     });
   }
+
+  it('keeps the texture wire reference on an identical validated sampler write', () => {
+    const { state, batches } = observeBatchDraws(() => setup());
+    const { core, draws } = state;
+    try {
+      const { program } = sampled(state);
+      const location = core.invoke('getUniformLocation', [program, 'u_texture']);
+      texture(core);
+      define(core, 1, 1, GL.RGBA, upload(new Uint8Array([7, 0, 0, 255])));
+      core.invoke('drawArrays', [GL.TRIANGLES, 0, 3]);
+      core.invoke('uniform1iv', [location, new Int32Array([0])]);
+      core.invoke('drawArrays', [GL.TRIANGLES, 0, 3]);
+      expect(core.getError()).toBe(GL.NO_ERROR);
+      const hit = process.env.REFRAL_WASM_TEST_LEGACY_TEXTURES !== '1'
+        && WebAssembly.Module.exports(module).some(entry => entry.name === 'rf_batch_run_compact');
+      expect(batches[0].tags.map(tag => Boolean(tag & 0x400))).toEqual([false, hit]);
+      expect(draws[0].textures[0].storage).toBe(draws[1].textures[0].storage);
+    } finally { core.dispose(); }
+  });
 
   it('preserves sampler changes for two incomplete textures in the same drain', () => {
     const { state, batches } = observeBatchDraws(() => setup());
@@ -1237,6 +1284,38 @@ describe('framebuffer targets and ordered GPU writes', () => {
     expect(core.invoke('checkFramebufferStatus', [GL.FRAMEBUFFER])).toBe(GL.FRAMEBUFFER_COMPLETE);
     return { texture, depth, framebuffer };
   }
+  it('rejects the sampled texture after a framebuffer switch and preserves draw/write order', () => {
+    const { state, batches } = observeBatchDraws(() => setup());
+    const { core, draws, events } = state;
+    try {
+      const first = offscreen(core);
+      const second = offscreen(core);
+      core.invoke('bindTexture', [GL.TEXTURE_2D, first.texture]);
+      state.setLayout({ samplers: [
+        { name: 'u_texture', type: GL.SAMPLER_2D, size: 1, samplerBinding: 0, textureBinding: 1 },
+      ] });
+      scene(core);
+      const draw = () => core.invoke('drawArrays', [GL.TRIANGLES, 0, 3]);
+      const priorEvents = events.length;
+      draw(); draw();
+      core.invoke('bindFramebuffer', [GL.FRAMEBUFFER, first.framebuffer]);
+      draw(); draw();
+      expect(core.getError()).toBe(GL.INVALID_OPERATION);
+      expect(core.getError()).toBe(GL.NO_ERROR);
+      expect(draws).toHaveLength(2);
+      expect(events.slice(priorEvents)).toEqual(['draw', 'write-texture', 'draw', 'write-texture']);
+      const hit = process.env.REFRAL_WASM_TEST_LEGACY_TEXTURES !== '1'
+        && WebAssembly.Module.exports(module).some(entry => entry.name === 'rf_batch_run_compact');
+      expect(batches[0].tags.map(tag => Boolean(tag & 0x400))).toEqual([false, hit]);
+      expect(draws[0].target.color).toBe(draws[1].target.color);
+      expect(draws[0].target.color).not.toBe(draws[0].textures[0].storage);
+      core.invoke('bindFramebuffer', [GL.FRAMEBUFFER, second.framebuffer]);
+      draw();
+      expect(core.getError()).toBe(GL.NO_ERROR);
+      expect(draws).toHaveLength(3);
+      expect(batches[1].tags).toEqual([8]);
+    } finally { core.dispose(); }
+  });
   it('prepares reads against the current canonical FBO version without advancing it', () => {
     const state = setup();
     const { core } = state;

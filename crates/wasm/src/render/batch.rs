@@ -1,21 +1,48 @@
-use super::{direct, *};
-use refral_core::ResourceOperation;
+use super::*;
+use refral_core::{ResourceOperation, UniformInput, UniformSetter, UniformWidth};
+use UniformSetter::*;
+use UniformWidth::*;
 
 const INPUT_BYTES: usize = 128 * 1024;
 const INVALID_BATCH: u32 = u32::MAX;
 const VAO: u32 = 19;
 const USE_PROGRAM: u32 = 20;
 const DRAW_ARRAYS: u32 = 21;
+const DRAW_ELEMENTS: u32 = 22;
+const FIRST_NUMERIC: u32 = 23;
 const UNIFORM_1F: u32 = 29;
-const NUMERIC: [&str; 8] = [
-    "drawArrays",
-    "drawElements",
+const NUMERIC: [&str; 6] = [
     "clear",
     "viewport",
     "scissor",
     "enable",
     "disable",
     "frontFace",
+];
+
+// Opcode order is ABI batch v1, including the legacy scalar records.
+const SCALARS: [UniformSetter; 8] = [
+    Float(One),
+    Float(Two),
+    Float(Three),
+    Float(Four),
+    Int(One),
+    Int(Two),
+    Int(Three),
+    Int(Four),
+];
+const LISTS: [UniformSetter; 11] = [
+    FloatList(One),
+    FloatList(Two),
+    FloatList(Three),
+    FloatList(Four),
+    IntList(One),
+    IntList(Two),
+    IntList(Three),
+    IntList(Four),
+    Matrix2,
+    Matrix3,
+    Matrix4,
 ];
 
 #[derive(Default)]
@@ -38,17 +65,27 @@ impl<'a> Input<'a> {
         Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
     }
 
-    fn numbers(&mut self) -> Option<[Argument; 4]> {
+    fn numbers(&mut self) -> Option<[f64; 4]> {
         let bytes = self.take(32)?;
         Some(std::array::from_fn(|idx| {
-            Argument::Number(f64::from_le_bytes(
-                bytes[idx * 8..idx * 8 + 8].try_into().unwrap(),
-            ))
+            f64::from_le_bytes(bytes[idx * 8..idx * 8 + 8].try_into().unwrap())
         }))
     }
 
+    fn object(&mut self, kind: ObjectKind) -> Option<Option<ObjectHandle>> {
+        let (context_id, slot, generation) = (self.u32()?, self.u32()?, self.u32()?);
+        Some(
+            (context_id != 0 || slot != 0 || generation != 0).then_some(ObjectHandle {
+                kind,
+                context_id,
+                slot,
+                generation,
+            }),
+        )
+    }
+
     fn handle(&mut self, kind: ObjectKind) -> Option<Argument> {
-        Some(direct::object(kind, self.u32()?, self.u32()?, self.u32()?))
+        Some(self.object(kind)?.map_or(Argument::Null, Argument::Handle))
     }
 }
 
@@ -59,7 +96,7 @@ pub extern "C" fn rf_batch_protocol_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn rf_batch_numeric_opcode_max() -> u32 {
-    DRAW_ARRAYS + NUMERIC.len() as u32 - 1
+    FIRST_NUMERIC + NUMERIC.len() as u32 - 1
 }
 
 #[no_mangle]
@@ -122,6 +159,28 @@ pub extern "C" fn rf_batch_run_compact(
             let Some(opcode) = input.u32() else {
                 return INVALID_BATCH;
             };
+            if matches!(opcode, DRAW_ARRAYS | DRAW_ELEMENTS) {
+                let Some(numbers) = input.numbers() else {
+                    return INVALID_BATCH;
+                };
+                if !publish_draw(
+                    core,
+                    &mut storage.output,
+                    &mut storage.resource_owners,
+                    opcode == DRAW_ELEMENTS,
+                    numbers,
+                    &mut previous,
+                ) {
+                    return INVALID_BATCH;
+                }
+                continue;
+            }
+            if opcode <= 18 || opcode == UNIFORM_1F {
+                if uniform(core, &mut input, opcode).is_none() {
+                    return INVALID_BATCH;
+                }
+                continue;
+            }
             let Some(reply) = dispatch(core, &mut input, opcode) else {
                 return INVALID_BATCH;
             };
@@ -131,7 +190,6 @@ pub extern "C" fn rf_batch_run_compact(
                 &mut storage.resource_owners,
                 reply,
                 opcode,
-                &mut previous,
             ) {
                 return INVALID_BATCH;
             }
@@ -140,40 +198,46 @@ pub extern "C" fn rf_batch_run_compact(
     })
 }
 
-fn dispatch(core: &mut BufferCore, input: &mut Input<'_>, opcode: u32) -> Option<Reply> {
+fn uniform(core: &mut BufferCore, input: &mut Input<'_>, opcode: u32) -> Option<()> {
+    let location = input.object(ObjectKind::UniformLocation)?;
     match opcode {
         UNIFORM_1F => {
-            let location = input.handle(ObjectKind::UniformLocation)?;
             let value = f64::from_le_bytes(input.take(8)?.try_into().ok()?);
-            Some(core.set_uniform("uniform1f", &[location, Argument::Number(value)]))
+            core.set_uniform_typed(
+                location,
+                Float(One),
+                false,
+                UniformInput::Scalar([value, 0.0, 0.0, 0.0]),
+            );
+            Some(())
         }
         0..=7 => {
-            let location = input.handle(ObjectKind::UniformLocation)?;
-            let [x, y, z, w] = input.numbers()?;
-            Some(core.set_uniform(direct::SCALARS[opcode as usize], &[location, x, y, z, w]))
+            core.set_uniform_typed(
+                location,
+                SCALARS[opcode as usize],
+                false,
+                UniformInput::Scalar(input.numbers()?),
+            );
+            Some(())
         }
         8..=18 => {
-            let location = input.handle(ObjectKind::UniformLocation)?;
             let transpose = input.u32()? != 0;
             let count = input.u32()? as usize;
-            let bytes = input.take(count.checked_mul(4)?)?;
-            let index = (opcode - 8) as usize;
-            let value = if (4..8).contains(&index) {
-                direct::read_list(bytes, i32::from_le_bytes).map(Argument::Ints)
-            } else {
-                direct::read_list(bytes, f32::from_le_bytes).map(Argument::Floats)
-            };
-            let Some(value) = value else {
-                core.record_error(OUT_OF_MEMORY);
-                return Some(Reply::Null);
-            };
-            let operation = direct::LISTS[index];
-            if index >= 8 {
-                Some(core.set_uniform(operation, &[location, Argument::Boolean(transpose), value]))
-            } else {
-                Some(core.set_uniform(operation, &[location, value]))
-            }
+            let (words, _) = input.take(count.checked_mul(4)?)?.as_chunks::<4>();
+            core.set_uniform_typed(
+                location,
+                LISTS[(opcode - 8) as usize],
+                transpose,
+                UniformInput::ListWords(words),
+            );
+            Some(())
         }
+        _ => None,
+    }
+}
+
+fn dispatch(core: &mut BufferCore, input: &mut Input<'_>, opcode: u32) -> Option<Reply> {
+    match opcode {
         VAO => Some(core.render_invoke(
             "bindVertexArrayOES",
             &[input.handle(ObjectKind::VertexArray)?],
@@ -182,10 +246,66 @@ fn dispatch(core: &mut BufferCore, input: &mut Input<'_>, opcode: u32) -> Option
             Some(core.render_invoke("useProgram", &[input.handle(ObjectKind::Program)?]))
         }
         _ => {
-            let index = opcode.checked_sub(DRAW_ARRAYS)? as usize;
-            Some(core.render_invoke(NUMERIC.get(index)?, &input.numbers()?))
+            let index = opcode.checked_sub(FIRST_NUMERIC)? as usize;
+            Some(core.render_invoke(NUMERIC.get(index)?, &input.numbers()?.map(Argument::Number)))
         }
     }
+}
+
+fn publish_draw(
+    core: &mut BufferCore,
+    output: &mut Vec<u8>,
+    owners: &mut Vec<ResourceOperation>,
+    indexed: bool,
+    numbers: [f64; 4],
+    previous: &mut DrawReferences,
+) -> bool {
+    let texture_reference = (!previous.textures.is_empty())
+        .then_some((&previous.texture_signature, previous.textures.as_slice()));
+    let Some((snapshot, texture_hit)) = core.plan_draw(
+        indexed,
+        numbers,
+        texture_reference,
+        &mut previous.attributes,
+    ) else {
+        return true;
+    };
+    let target = snapshot.target;
+    if !core.prepare_color_write(&target) {
+        previous.attributes = snapshot.attributes;
+        return true;
+    }
+    let flags = previous.flags(&snapshot, texture_hit);
+    let (vertex, fragment) = core.draw_uniforms(&snapshot);
+    // A draw emits only the draw record and (for a color texture) a following write
+    // record. Every preceding command has already published its operations.
+    let color_write = usize::from(target.color.is_some());
+    let capacity = draw_capacity(&snapshot, vertex.len(), fragment.len(), flags).and_then(|size| {
+        size.checked_add(8 + color_write * (12 + crate::resources::WRITE_TEXTURE_BYTES))
+    });
+    if capacity.is_none_or(|size| output.try_reserve(size).is_err())
+        || owners.try_reserve(color_write).is_err()
+    {
+        core.record_error(OUT_OF_MEMORY);
+        return false;
+    }
+    if previous.enabled & TEXTURE_REFERENCE != 0 && !snapshot.textures.is_empty() {
+        core.capture_texture_signature(&snapshot, &mut previous.texture_signature);
+    }
+    record(output, 1, |bytes| {
+        encode_draw(bytes, &snapshot, vertex, fragment, flags)
+    });
+    previous.advance(snapshot, flags);
+    if color_write != 0 {
+        // No fallible publication remains. In particular, a transport allocation
+        // failure cannot advance an image version and need a rollback here.
+        core.finish_color_write(&target);
+        let (before, after) = core.take_resource_operations();
+        debug_assert!(before.is_empty() && after.len() == 1);
+        record(output, 3, |bytes| crate::resources::encode(bytes, &after));
+        owners.extend(after);
+    }
+    true
 }
 
 // Reply records are ordered around the GL command. Resource payload pointers
@@ -196,7 +316,6 @@ fn publish(
     owners: &mut Vec<ResourceOperation>,
     reply: Reply,
     opcode: u32,
-    previous: &mut DrawReferences,
 ) -> bool {
     let (before, after) = core.take_resource_operations();
     let releases = core.take_artifact_releases();
@@ -225,7 +344,6 @@ fn publish(
         record(output, 3, |bytes| crate::resources::encode(bytes, &before));
     }
     match reply {
-        Reply::Draw(snapshot) => record(output, 1, |bytes| encode_draw(bytes, snapshot, previous)),
         Reply::Clear(snapshot) => record(output, 2, |bytes| encode_clear(bytes, snapshot)),
         Reply::Boolean(accepted) if opcode == VAO => {
             record(output, 5, |bytes| u32_value(bytes, u32::from(accepted)));

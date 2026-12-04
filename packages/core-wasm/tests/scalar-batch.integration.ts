@@ -38,4 +38,13 @@ it.each([false, true])('writes scalar records supported by the actual module (ma
     packet.setUint32(0, 29, true);
     expect((raw.rf_batch_run as Function)(23, 1, 1) >>> 0).toBe(0xffff_ffff);
   }
+  expect((raw.rf_mark_lost as Function)()).toBe(1);
+  expect((raw.rf_get_error as Function)()).toBe(0x9242);
+  // Loss resets the Rust transport and invalidates the old arena pointer.
+  const lost = createCommandBatch(wrapped, (start, length) => new Uint8Array(memory.buffer, start, length),
+    () => {}, { width: 1, height: 1 })!;
+  expect(lost.enqueue('uniform1f', [handle, 1])).toBe(true);
+  expect(lost.enqueue('uniformMatrix2fv', [handle, true, new Float32Array([1, 2, 3])])).toBe(true);
+  lost.drain();
+  expect((raw.rf_get_error as Function)()).toBe(0);
 });

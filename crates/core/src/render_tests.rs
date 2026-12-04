@@ -712,3 +712,97 @@ fn raster_snapshots_preserve_state_and_failed_calls_are_atomic() {
     ));
     assert_eq!(core.get_error(), NO_ERROR);
 }
+
+#[test]
+fn borrowed_uniform_words_preserve_packing_and_validation_precedence() {
+    use UniformSetter::*;
+    use UniformWidth::*;
+    let (mut core, program, _, _, stale, _) = scene();
+    let mut layout = layout();
+    layout.uniforms = vec![
+        uniform_info("scalar", FLOAT, 1, 0, 0, 0),
+        uniform_info("vector", FLOAT_VEC3, 1, 4, 0, 0),
+        uniform_info("matrix", 0x8b5a, 1, 16, 0, 16),
+    ];
+    layout.vertex_bytes = 48;
+    layout.fragment_bytes = 48;
+    install_layout(&mut core, program, layout);
+    let [scalar, vector, matrix] = ["scalar", "vector", "matrix"]
+        .map(|name| handle(core.render_invoke("getUniformLocation", &[h(program), s(name)])));
+    core.set_uniform_typed(
+        Some(scalar),
+        Float(One),
+        false,
+        UniformInput::Scalar([-0.0, 1.0, 2.0, 3.0]),
+    );
+    let vector_words = [1.25_f32, -2.0, f32::INFINITY].map(f32::to_le_bytes);
+    let matrix_words = [1.0_f32, 2.0, 3.0, 4.0].map(f32::to_le_bytes);
+    core.set_uniform_typed(
+        Some(vector),
+        FloatList(Three),
+        false,
+        UniformInput::ListWords(&vector_words),
+    );
+    core.set_uniform_typed(
+        Some(matrix),
+        Matrix2,
+        false,
+        UniformInput::ListWords(&matrix_words),
+    );
+    assert_eq!(core.get_error(), NO_ERROR);
+
+    for (location, setter, transpose, words, err) in [
+        (
+            Some(vector),
+            FloatList(Three),
+            false,
+            &vector_words[..2],
+            INVALID_VALUE,
+        ),
+        (
+            Some(vector),
+            FloatList(Two),
+            false,
+            &vector_words[..2],
+            INVALID_OPERATION,
+        ),
+        (
+            Some(matrix),
+            Matrix2,
+            true,
+            &matrix_words[..],
+            INVALID_VALUE,
+        ),
+        (
+            Some(matrix),
+            Matrix2,
+            false,
+            &matrix_words[..3],
+            INVALID_VALUE,
+        ),
+        (
+            Some(stale),
+            Matrix2,
+            true,
+            &matrix_words[..0],
+            INVALID_OPERATION,
+        ),
+        (None, Matrix2, true, &matrix_words[..0], NO_ERROR),
+    ] {
+        core.set_uniform_typed(location, setter, transpose, UniformInput::ListWords(words));
+        assert_eq!(core.get_error(), err);
+    }
+
+    let snapshot = draw(&mut core);
+    assert_eq!(snapshot.vertex_uniforms, snapshot.fragment_uniforms);
+    let bytes = snapshot.vertex_uniforms;
+    assert_eq!(&bytes[0..4], &(-0.0_f32).to_le_bytes());
+    assert_eq!(&bytes[4..16], vector_words.as_flattened());
+    assert_eq!(&bytes[16..24], matrix_words[..2].as_flattened());
+    assert_eq!(&bytes[24..32], &[0; 8]);
+    assert_eq!(&bytes[32..40], matrix_words[2..].as_flattened());
+    assert!(core.mark_lost());
+    assert_eq!(core.get_error(), CONTEXT_LOST_WEBGL);
+    core.set_uniform_typed(Some(stale), Matrix2, true, UniformInput::ListWords(&[]));
+    assert_eq!(core.get_error(), NO_ERROR);
+}

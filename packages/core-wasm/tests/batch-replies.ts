@@ -5,6 +5,7 @@ export function observeBatchDraws<T>(create: () => T, options: {
   legacy?: boolean;
   direct?: boolean;
   supported?: number;
+  editSize?: (size: number, kind: number, offset: number) => number;
   editTag?: (tag: number) => number;
 } = {}) {
   const batches: { compact: boolean; supported?: number; tags: number[] }[] = [];
@@ -36,6 +37,7 @@ export function observeBatchDraws<T>(create: () => T, options: {
             tags.push(tag);
             if (options.editTag) records.setUint32(tagOffset, options.editTag(tag), true);
           }
+          if (options.editSize) records.setUint32(offset + 4, options.editSize(size, kind, offset), true);
           offset += 8 + size;
         }
         if (tags.length) batches.push({ compact: name === 'rf_batch_run_compact', supported: args[3], tags });

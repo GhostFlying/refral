@@ -61,41 +61,84 @@ pub(super) fn validate_layout(
     true
 }
 
+#[derive(Clone, Copy)]
+pub enum UniformWidth {
+    One = 1,
+    Two,
+    Three,
+    Four,
+}
+
+#[derive(Clone, Copy)]
+pub enum UniformSetter {
+    Float(UniformWidth),
+    Int(UniformWidth),
+    FloatList(UniformWidth),
+    IntList(UniformWidth),
+    Matrix2,
+    Matrix3,
+    Matrix4,
+}
+
+/// ListWords borrows the batch's exact little-endian input without assuming alignment.
+pub enum UniformInput<'a> {
+    Scalar([f64; 4]),
+    Floats(&'a [f32]),
+    Ints(&'a [i32]),
+    ListWords(&'a [[u8; 4]]),
+}
+
 struct Setter {
     width: usize,
     dimension: usize,
     integer: bool,
     vector: bool,
 }
-fn setter(operation: &str) -> Option<Setter> {
-    if let Some(suffix) = operation.strip_prefix("uniformMatrix") {
-        let dimension = match suffix {
-            "2fv" => 2,
-            "3fv" => 3,
-            "4fv" => 4,
-            _ => return None,
+
+impl UniformSetter {
+    fn shape(self) -> Setter {
+        let (width, dimension, integer, vector) = match self {
+            Self::Float(width) => (width as usize, 0, false, false),
+            Self::Int(width) => (width as usize, 0, true, false),
+            Self::FloatList(width) => (width as usize, 0, false, true),
+            Self::IntList(width) => (width as usize, 0, true, true),
+            Self::Matrix2 => (4, 2, false, true),
+            Self::Matrix3 => (9, 3, false, true),
+            Self::Matrix4 => (16, 4, false, true),
         };
-        return Some(Setter {
-            width: dimension * dimension,
+        Setter {
+            width,
             dimension,
-            integer: false,
-            vector: true,
+            integer,
+            vector,
+        }
+    }
+}
+
+fn setter(operation: &str) -> Option<UniformSetter> {
+    use UniformSetter::*;
+    if let Some(suffix) = operation.strip_prefix("uniformMatrix") {
+        return Some(match suffix {
+            "2fv" => Matrix2,
+            "3fv" => Matrix3,
+            "4fv" => Matrix4,
+            _ => return None,
         });
     }
     let suffix = operation.strip_prefix("uniform")?;
-    let width = suffix.chars().next()?.to_digit(10)? as usize;
-    if !(1..=4).contains(&width) {
-        return None;
-    }
-    let family = suffix.get(1..)?;
-    if !matches!(family, "f" | "fv" | "i" | "iv") {
-        return None;
-    }
-    Some(Setter {
-        width,
-        dimension: 0,
-        integer: family.starts_with('i'),
-        vector: family.ends_with('v'),
+    let width = match suffix.as_bytes().first()? {
+        b'1' => UniformWidth::One,
+        b'2' => UniformWidth::Two,
+        b'3' => UniformWidth::Three,
+        b'4' => UniformWidth::Four,
+        _ => return None,
+    };
+    Some(match suffix.get(1..)? {
+        "f" => Float(width),
+        "i" => Int(width),
+        "fv" => FloatList(width),
+        "iv" => IntList(width),
+        _ => return None,
     })
 }
 
@@ -147,36 +190,69 @@ impl ContextCore {
     }
 
     pub fn set_uniform(&mut self, operation: &str, args: &[Argument]) -> Reply {
-        if self.is_context_lost() {
-            return Reply::Null;
-        }
-        let handle = args.first().and_then(Argument::handle);
-        if handle.is_none() {
-            return Reply::Null;
-        }
-        let Some((program_index, uniform_index, element)) =
-            self.location(handle, self.render.current)
+        let Some(location) = self.uniform_write_location(args.first().and_then(Argument::handle))
         else {
             return Reply::Null;
         };
         let Some(setter) = setter(operation) else {
             return Reply::Unsupported("unknown uniform setter");
         };
-        if setter.dimension != 0 && args.get(1).is_some_and(Argument::boolean) {
+        let setter = setter.shape();
+        let transpose = setter.dimension != 0 && args.get(1).is_some_and(Argument::boolean);
+        let input = if setter.vector {
+            match args.get(if setter.dimension == 0 { 1 } else { 2 }) {
+                Some(Argument::Floats(values)) => UniformInput::Floats(values),
+                Some(Argument::Ints(values)) => UniformInput::Ints(values),
+                _ => UniformInput::Floats(&[]),
+            }
+        } else {
+            UniformInput::Scalar(std::array::from_fn(|index| {
+                args.get(index + 1).map_or(0.0, Argument::number)
+            }))
+        };
+        self.apply_uniform(setter, location, transpose, input)
+    }
+
+    pub fn set_uniform_typed(
+        &mut self,
+        location: Option<ObjectHandle>,
+        setter: UniformSetter,
+        transpose: bool,
+        input: UniformInput<'_>,
+    ) -> Reply {
+        let Some(location) = self.uniform_write_location(location) else {
+            return Reply::Null;
+        };
+        self.apply_uniform(setter.shape(), location, transpose, input)
+    }
+
+    fn uniform_write_location(
+        &mut self,
+        handle: Option<ObjectHandle>,
+    ) -> Option<(usize, usize, usize)> {
+        if self.is_context_lost() || handle.is_none() {
+            return None;
+        }
+        self.location(handle, self.render.current)
+    }
+
+    fn apply_uniform(
+        &mut self,
+        setter: Setter,
+        (program_index, uniform_index, element): (usize, usize, usize),
+        transpose: bool,
+        input: UniformInput<'_>,
+    ) -> Reply {
+        if setter.dimension != 0 && transpose {
             self.record_error(INVALID_VALUE);
             return Reply::Null;
         }
-        let source = args
-            .get(if setter.dimension == 0 { 1 } else { 2 })
-            .unwrap_or(&Argument::Null);
-        let length = if setter.vector {
-            match source {
-                Argument::Floats(values) if !setter.integer => values.len(),
-                Argument::Ints(values) if setter.integer => values.len(),
-                _ => 0,
-            }
-        } else {
-            setter.width
+        let length = match &input {
+            UniformInput::Scalar(_) if !setter.vector => setter.width,
+            UniformInput::Floats(values) if setter.vector && !setter.integer => values.len(),
+            UniformInput::Ints(values) if setter.vector && setter.integer => values.len(),
+            UniformInput::ListWords(values) if setter.vector => values.len(),
+            _ => 0,
         };
         if length < setter.width || length % setter.width != 0 {
             self.record_error(INVALID_VALUE);
@@ -223,14 +299,14 @@ impl ContextCore {
         }
         let consumed = count.min(size - element) * setter.width;
         let word = |index: usize| -> u32 {
-            let numeric = if setter.vector {
-                match source {
-                    Argument::Floats(values) => values[index] as f64,
-                    Argument::Ints(values) => values[index] as f64,
-                    _ => 0.0,
+            let numeric = match &input {
+                UniformInput::Scalar(values) => values[index],
+                UniformInput::Floats(values) => values[index] as f64,
+                UniformInput::Ints(values) => values[index] as f64,
+                UniformInput::ListWords(values) if setter.integer => {
+                    i32::from_le_bytes(values[index]) as f64
                 }
-            } else {
-                args.get(index + 1).map_or(0.0, Argument::number)
+                UniformInput::ListWords(values) => f32::from_le_bytes(values[index]) as f64,
             };
             if is_boolean(ty) {
                 u32::from(numeric != 0.0)
@@ -268,10 +344,15 @@ impl ContextCore {
                                 + component % setter.dimension * 4
                         };
                         let offset = start + (element + index / setter.width) * stride + position;
-                        bytes[offset..offset + 4].copy_from_slice(&word(index).to_le_bytes());
+                        let value =
+                            executable.values[uniform_index][element * setter.width + index];
+                        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
                     }
                 }
             }
+        } else {
+            executable.sampler_units_valid.set(None);
+            executable.sampler_epoch = executable.sampler_epoch.saturating_add(1);
         }
         Reply::Null
     }

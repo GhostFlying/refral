@@ -1,7 +1,8 @@
 use super::*;
 use refral_core::{
-    ActiveInfo, Argument, AttributeInfo, BufferMetadata, CompileOutcome, LinkOutcome, ObjectHandle,
-    ObjectKind, PixelView, ProgramLayout, Reply, TextureBinding, TextureImages, UniformInfo,
+    ActiveInfo, Argument, AttributeDraw, AttributeInfo, BufferMetadata, CompileOutcome,
+    DrawSnapshot, LinkOutcome, ObjectHandle, ObjectKind, PixelView, ProgramLayout, Reply,
+    SampledTextureSignature, TextureBinding, TextureImages, UniformInfo,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -531,40 +532,54 @@ fn reply_capacity(value: &Reply) -> Option<usize> {
         Reply::Target(target) => Some(crate::resources::target_capacity(target)),
         Reply::ReadPixelsPlan(plan) => Some(40 + crate::resources::target_capacity(&plan.target)),
         Reply::Clear(snapshot) => Some(204 + crate::resources::target_capacity(&snapshot.target)),
-        Reply::Draw(snapshot) => {
-            let mut total = 256_usize
-                .checked_add(crate::resources::target_capacity(&snapshot.target))?
-                .checked_add(snapshot.vertex_uniforms.len())?
-                .checked_add(snapshot.fragment_uniforms.len())?;
-            for attribute in &snapshot.attributes {
-                total = total.checked_add(40)?;
-                if attribute.data.is_some() {
-                    total = total.checked_add(32)?;
-                }
-            }
-            if snapshot.indices.is_some() {
-                total = total.checked_add(40)?;
-            }
-            for binding in &snapshot.textures {
-                let versions = match &binding.images {
-                    TextureImages::Texture2D(version) => usize::from(version.is_some()),
-                    TextureImages::Cube(versions) => {
-                        if versions.is_some() {
-                            6
-                        } else {
-                            0
-                        }
-                    }
-                    TextureImages::MipChain { images, .. } => images.len(),
-                };
-                total = total
-                    .checked_add(24)?
-                    .checked_add(versions * crate::resources::VERSION_BYTES)?;
-            }
-            Some(total)
-        }
+        Reply::Draw(snapshot) => draw_capacity(
+            snapshot,
+            snapshot.vertex_uniforms.len(),
+            snapshot.fragment_uniforms.len(),
+            0,
+        ),
         _ => Some(0),
     }
+}
+
+fn draw_capacity<U>(
+    snapshot: &DrawSnapshot<U>,
+    vertex_bytes: usize,
+    fragment_bytes: usize,
+    flags: u32,
+) -> Option<usize> {
+    // Header, mode/counts and two uniform length words. Each following section
+    // accounts for its own sizes, including its count/presence words.
+    let mut total = (32_usize + 16 + 8)
+        .checked_add(crate::resources::target_capacity(&snapshot.target))?
+        .checked_add(vertex_bytes)?
+        .checked_add(fragment_bytes)?;
+    if flags & RASTER_REFERENCE == 0 {
+        total = total.checked_add(196)?;
+    }
+    if flags & GEOMETRY_REFERENCE == 0 {
+        // Upper bound per attribute, including a Buffer reference when enabled.
+        total = total
+            .checked_add(8)?
+            .checked_add(snapshot.attributes.len().checked_mul(76)?)?;
+        if snapshot.indices.is_some() {
+            total = total.checked_add(40)?;
+        }
+    }
+    if flags & TEXTURE_REFERENCE == 0 {
+        total = total.checked_add(4)?;
+        for binding in &snapshot.textures {
+            let versions = match &binding.images {
+                TextureImages::Texture2D(version) => usize::from(version.is_some()),
+                TextureImages::Cube(versions) => 6 * usize::from(versions.is_some()),
+                TextureImages::MipChain { images, .. } => images.len(),
+            };
+            total = total
+                .checked_add(24)?
+                .checked_add(versions.checked_mul(crate::resources::VERSION_BYTES)?)?;
+        }
+    }
+    Some(total)
 }
 fn reply(value: Reply, output: &mut Vec<u8>) -> Value {
     match value {
@@ -641,7 +656,13 @@ fn reply(value: Reply, output: &mut Vec<u8>) -> Value {
             json!({"type":"clear"})
         }
         Reply::Draw(snapshot) => {
-            encode_draw(output, snapshot, &mut DrawReferences::default());
+            encode_draw(
+                output,
+                &snapshot,
+                &snapshot.vertex_uniforms,
+                &snapshot.fragment_uniforms,
+                0,
+            );
             json!({"type":"draw"})
         }
     }
@@ -668,6 +689,46 @@ struct DrawReferences {
     raster: Option<refral_core::RasterState>,
     geometry: Option<DrawGeometry>,
     textures: Vec<TextureBinding>,
+    texture_signature: SampledTextureSignature,
+    attributes: Vec<AttributeDraw>,
+}
+
+impl DrawReferences {
+    fn flags(&self, snapshot: &DrawSnapshot<()>, texture_hit: bool) -> u32 {
+        let reuse_raster = self
+            .raster
+            .as_ref()
+            .is_some_and(|state| same_raster(state, &snapshot.state));
+        let reuse_geometry = self
+            .geometry
+            .as_ref()
+            .is_some_and(|geometry| geometry.matches(snapshot));
+        // Keep the old wire decision on a signature miss as well. A mutation of
+        // an unreachable level, for example, can leave the encoded group identical.
+        let reuse_textures =
+            texture_hit || (!snapshot.textures.is_empty() && self.textures == snapshot.textures);
+        (u32::from(reuse_raster) * RASTER_REFERENCE)
+            | (u32::from(reuse_geometry) * GEOMETRY_REFERENCE)
+            | (u32::from(reuse_textures) * TEXTURE_REFERENCE)
+    }
+
+    fn advance(&mut self, mut snapshot: DrawSnapshot<()>, flags: u32) {
+        if self.enabled & RASTER_REFERENCE != 0 {
+            self.raster = Some(snapshot.state);
+        }
+        if self.enabled & GEOMETRY_REFERENCE != 0 && flags & GEOMETRY_REFERENCE == 0 {
+            let previous = self.geometry.replace(DrawGeometry {
+                attributes: std::mem::take(&mut snapshot.attributes),
+                indices: snapshot.indices,
+            });
+            self.attributes = previous.map_or_else(Vec::new, |draw| draw.attributes);
+        } else {
+            self.attributes = snapshot.attributes;
+        }
+        if self.enabled & TEXTURE_REFERENCE != 0 && flags & TEXTURE_REFERENCE == 0 {
+            self.textures = snapshot.textures;
+        }
+    }
 }
 
 struct DrawGeometry {
@@ -676,7 +737,7 @@ struct DrawGeometry {
 }
 
 impl DrawGeometry {
-    fn matches(&self, snapshot: &refral_core::DrawSnapshot) -> bool {
+    fn matches(&self, snapshot: &DrawSnapshot<()>) -> bool {
         self.indices == snapshot.indices
             && self.attributes.len() == snapshot.attributes.len()
             && self
@@ -716,23 +777,13 @@ fn draw_raster(output: &mut Vec<u8>, state: refral_core::RasterState) {
     f32_value(output, state.polygon_offset_clamp);
 }
 
-fn encode_draw(
+fn encode_draw<U>(
     output: &mut Vec<u8>,
-    snapshot: refral_core::DrawSnapshot,
-    previous: &mut DrawReferences,
+    snapshot: &DrawSnapshot<U>,
+    vertex_uniforms: &[u8],
+    fragment_uniforms: &[u8],
+    flags: u32,
 ) {
-    let reuse_raster = previous
-        .raster
-        .as_ref()
-        .is_some_and(|state| same_raster(state, &snapshot.state));
-    let reuse_geometry = previous
-        .geometry
-        .as_ref()
-        .is_some_and(|geometry| geometry.matches(&snapshot));
-    let reuse_textures = !snapshot.textures.is_empty() && previous.textures == snapshot.textures;
-    let flags = (u32::from(reuse_raster) * RASTER_REFERENCE)
-        | (u32::from(reuse_geometry) * GEOMETRY_REFERENCE)
-        | (u32::from(reuse_textures) * TEXTURE_REFERENCE);
     u32_value(output, 0x38444652);
     u32_value(output, 8 | (flags << 8));
     u32_value(output, snapshot.artifact_id);
@@ -745,11 +796,8 @@ fn encode_draw(
     }
     output.extend_from_slice(&snapshot.link_generation.to_le_bytes());
     crate::resources::target(output, snapshot.target);
-    if !reuse_raster {
+    if flags & RASTER_REFERENCE == 0 {
         draw_raster(output, snapshot.state);
-        if previous.enabled & RASTER_REFERENCE != 0 {
-            previous.raster = Some(snapshot.state);
-        }
     }
     for value in [
         snapshot.mode,
@@ -759,22 +807,13 @@ fn encode_draw(
     ] {
         u32_value(output, value);
     }
-    if !reuse_geometry {
+    if flags & GEOMETRY_REFERENCE == 0 {
         draw_geometry(output, &snapshot.attributes, snapshot.indices);
-        if previous.enabled & GEOMETRY_REFERENCE != 0 {
-            previous.geometry = Some(DrawGeometry {
-                attributes: snapshot.attributes,
-                indices: snapshot.indices,
-            });
-        }
     }
-    bytes(output, &snapshot.vertex_uniforms);
-    bytes(output, &snapshot.fragment_uniforms);
-    if !reuse_textures {
+    bytes(output, vertex_uniforms);
+    bytes(output, fragment_uniforms);
+    if flags & TEXTURE_REFERENCE == 0 {
         draw_textures(output, &snapshot.textures);
-        if previous.enabled & TEXTURE_REFERENCE != 0 {
-            previous.textures = snapshot.textures;
-        }
     }
 }
 
@@ -906,6 +945,74 @@ mod tests {
             assert!(argument(&invalid, &bytes, &mut allocation_failed).is_none());
         }
         assert!(!allocation_failed);
+    }
+
+    #[test]
+    fn draw_capacity_covers_every_compact_group_combination() {
+        use refral_core::{RasterState, TargetSnapshot};
+        let mut snapshot = DrawSnapshot {
+            artifact_id: 3,
+            mode: 4,
+            program: ObjectHandle {
+                kind: ObjectKind::Program,
+                context_id: 1,
+                slot: 1,
+                generation: 1,
+            },
+            link_generation: 1,
+            state: RasterState::default(),
+            target: TargetSnapshot {
+                width: 4,
+                height: 4,
+                is_default: true,
+                color: None,
+                color_texture_opaque: false,
+                color_renderbuffer: None,
+                depth: None,
+            },
+            attributes: vec![],
+            vertex_count: 3,
+            first: 0,
+            count: 3,
+            indices: None,
+            vertex_uniforms: (),
+            fragment_uniforms: (),
+            textures: vec![],
+        };
+        let vertex = [0; 32];
+        let fragment = [0; 16];
+        for flags in 0..8 {
+            let capacity = draw_capacity(&snapshot, vertex.len(), fragment.len(), flags).unwrap();
+            let mut encoded = Vec::new();
+            encode_draw(&mut encoded, &snapshot, &vertex, &fragment, flags);
+            assert_eq!(encoded.len(), capacity, "empty groups, flags: {flags}");
+        }
+        let full = draw_capacity(&snapshot, vertex.len(), fragment.len(), 0).unwrap();
+        snapshot.attributes.push(AttributeDraw {
+            location: 0,
+            shader_type: 0x1406,
+            size: 1,
+            ty: 0x1406,
+            normalized: false,
+            stride: 0,
+            offset: 0,
+            data: None,
+            constant: [0.0; 4],
+        });
+        snapshot.textures.push(TextureBinding {
+            images: TextureImages::Cube(None),
+            parameters: Default::default(),
+        });
+        for flags in 0..8 {
+            let capacity = draw_capacity(&snapshot, vertex.len(), fragment.len(), flags).unwrap();
+            let mut encoded = Vec::new();
+            encode_draw(&mut encoded, &snapshot, &vertex, &fragment, flags);
+            assert!(encoded.len() <= capacity);
+        }
+        assert_eq!(
+            draw_capacity(&snapshot, vertex.len(), fragment.len(), 7),
+            Some(full - 196 - 8 - 4)
+        );
     }
 
     fn command(op: &str, args: Value, binary: &[u8]) -> Value {

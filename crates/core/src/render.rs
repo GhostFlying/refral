@@ -1,4 +1,5 @@
 use super::*;
+use std::cell::Cell;
 
 #[cfg(test)]
 mod cube_texture_tests;
@@ -16,9 +17,10 @@ mod uniforms;
 pub use raster::{RasterState, StencilFace};
 pub use readback::ReadPixelsPlan;
 pub use textures::{
-    ResourceOperation, TexelFormat, TextureBinding, TextureCopy, TextureImages, TextureParameters,
-    TextureVersion,
+    ResourceOperation, SampledTextureSignature, TexelFormat, TextureBinding, TextureCopy,
+    TextureImages, TextureParameters, TextureVersion,
 };
+pub use uniforms::{UniformInput, UniformSetter, UniformWidth};
 
 pub const VERTEX_SHADER: u32 = 0x8b31;
 pub const FRAGMENT_SHADER: u32 = 0x8b30;
@@ -197,7 +199,7 @@ pub struct AttributeDraw {
     pub data: Option<BufferMetadata>,
     pub constant: [f32; 4],
 }
-pub struct DrawSnapshot {
+pub struct DrawSnapshot<U = Vec<u8>> {
     pub artifact_id: u32,
     pub mode: u32,
     pub program: ObjectHandle,
@@ -209,8 +211,8 @@ pub struct DrawSnapshot {
     pub first: u32,
     pub count: u32,
     pub indices: Option<(BufferMetadata, u32, usize)>,
-    pub vertex_uniforms: Vec<u8>,
-    pub fragment_uniforms: Vec<u8>,
+    pub vertex_uniforms: U,
+    pub fragment_uniforms: U,
     pub textures: Vec<TextureBinding>,
 }
 pub struct ClearSnapshot {
@@ -261,6 +263,8 @@ struct Executable {
     values: Vec<Vec<u32>>,
     vertex: Vec<u8>,
     fragment: Vec<u8>,
+    sampler_units_valid: Cell<Option<bool>>,
+    sampler_epoch: u64,
 }
 
 impl Executable {
@@ -840,6 +844,8 @@ impl ContextCore {
             values,
             vertex,
             fragment,
+            sampler_units_valid: Cell::new(None),
+            sampler_epoch: 0,
         })
     }
     fn valid_name(&mut self, units: &[u16], query: bool) -> Option<String> {
@@ -1296,7 +1302,9 @@ impl ContextCore {
             "enableBlendMinmax" => self.render.blend_minmax = true,
             "enableShaderExtension" => self.render.shader_extensions |= arg(0).number() as u32 & 7,
             "enableFramebufferMipmaps" => self.render.framebuffer_mipmaps = true,
-            "drawArrays" | "drawElements" => return self.draw_snapshot(operation, args),
+            "drawArrays" | "drawElements" => {
+                return self.draw_snapshot(operation == "drawElements", args)
+            }
             "flush" => {}
             _ if operation.starts_with("uniform") => return self.set_uniform(operation, args),
             _ if operation.starts_with("vertexAttrib") => self.constant_attribute(operation, args),
@@ -1622,19 +1630,81 @@ impl ContextCore {
             }
         }
     }
-    fn draw_snapshot(&mut self, operation: &str, args: &[Argument]) -> Reply {
-        let number = |index: usize| args.get(index).map_or(0.0, Argument::number);
+    fn draw_snapshot(&mut self, indexed: bool, args: &[Argument]) -> Reply {
+        let numbers = std::array::from_fn(|index| args.get(index).map_or(0.0, Argument::number));
+        let Some((plan, _)) = self.plan_draw(indexed, numbers, None, &mut Vec::new()) else {
+            return Reply::Null;
+        };
+        let (vertex, fragment) = self.draw_uniforms(&plan);
+        let Some(vertex_uniforms) = copy_bytes(vertex) else {
+            self.record_error(OUT_OF_MEMORY);
+            return Reply::Null;
+        };
+        let Some(fragment_uniforms) = copy_bytes(fragment) else {
+            self.record_error(OUT_OF_MEMORY);
+            return Reply::Null;
+        };
+        if !self.prepare_color_write(&plan.target) {
+            return Reply::Null;
+        }
+        self.finish_color_write(&plan.target);
+        Reply::Draw(DrawSnapshot {
+            artifact_id: plan.artifact_id,
+            mode: plan.mode,
+            program: plan.program,
+            link_generation: plan.link_generation,
+            state: plan.state,
+            target: plan.target,
+            attributes: plan.attributes,
+            vertex_count: plan.vertex_count,
+            first: plan.first,
+            count: plan.count,
+            indices: plan.indices,
+            vertex_uniforms,
+            fragment_uniforms,
+            textures: plan.textures,
+        })
+    }
+
+    fn draw_executable(&self, snapshot: &DrawSnapshot<()>) -> &Executable {
+        // The transport consumes this plan synchronously before the next GL command.
+        let program = self.render.programs[snapshot.program.slot as usize - 1]
+            .value
+            .as_ref()
+            .unwrap();
+        debug_assert_eq!(program.link_generation, snapshot.link_generation);
+        program.executable.as_ref().unwrap()
+    }
+
+    pub fn draw_uniforms(&self, snapshot: &DrawSnapshot<()>) -> (&[u8], &[u8]) {
+        let executable = self.draw_executable(snapshot);
+        (&executable.vertex, &executable.fragment)
+    }
+
+    /// Validate in the same order as the owned snapshot path. The transport may
+    /// borrow the uniforms and reuse the supplied scratch until its next command.
+    /// The bool identifies a texture reference to the preceding encoded draw.
+    pub fn plan_draw(
+        &mut self,
+        indexed: bool,
+        numbers: [f64; 4],
+        previous: Option<(&SampledTextureSignature, &[TextureBinding])>,
+        attributes: &mut Vec<AttributeDraw>,
+    ) -> Option<(DrawSnapshot<()>, bool)> {
+        if self.is_context_lost() {
+            return None;
+        }
+        let number = |index: usize| numbers[index];
         let mode = number(0) as u32;
         if mode > TRIANGLE_FAN {
             self.record_error(INVALID_ENUM);
-            return Reply::Null;
+            return None;
         }
-        let indexed = operation == "drawElements";
         let first = if indexed { 0.0 } else { number(1) };
         let count = number(if indexed { 1 } else { 2 });
         if first < 0.0 || count < 0.0 {
             self.record_error(INVALID_VALUE);
-            return Reply::Null;
+            return None;
         }
         let index_format = if indexed {
             let ty = number(2) as u32;
@@ -1644,25 +1714,23 @@ impl ContextCore {
                 0x1405 if self.render.element_index_uint => 4,
                 _ => {
                     self.record_error(INVALID_ENUM);
-                    return Reply::Null;
+                    return None;
                 }
             };
             let offset = number(3);
             if offset < 0.0 {
                 self.record_error(INVALID_VALUE);
-                return Reply::Null;
+                return None;
             }
             if offset % bytes as f64 != 0.0 || self.render.arrays.current().element.is_none() {
                 self.record_error(INVALID_OPERATION);
-                return Reply::Null;
+                return None;
             }
             Some((ty, bytes, offset as usize))
         } else {
             None
         };
-        let Some(program_index) = self.program_index(self.render.current) else {
-            return Reply::Null;
-        };
+        let program_index = self.program_index(self.render.current)?;
         if !self.render.programs[program_index]
             .value
             .as_ref()
@@ -1670,42 +1738,38 @@ impl ContextCore {
             .linked
         {
             self.record_error(INVALID_OPERATION);
-            return Reply::Null;
+            return None;
         }
         if self.render.arrays.current().attributes[..self.render.attribute_limit]
             .iter()
             .any(|attribute| attribute.enabled && attribute.buffer.is_none())
         {
             self.record_error(INVALID_OPERATION);
-            return Reply::Null;
+            return None;
         }
-        let Some(target) = self.target_snapshot(true) else {
-            return Reply::Null;
-        };
+        let target = self.target_snapshot(true)?;
         if self.render.raster.stencil_test
             && self.target_has_stencil(&target)
             && !self.render.raster.stencil_parameters_match()
         {
             self.record_error(INVALID_OPERATION);
-            return Reply::Null;
+            return None;
         }
         let mut indices = None;
         let mut vertex_count = first as usize + count as usize;
         if let Some((ty, bytes, offset)) = index_format.filter(|_| count != 0.0) {
-            let Some(index) = self.bound_index(ELEMENT_ARRAY_BUFFER) else {
-                return Reply::Null;
-            };
+            let index = self.bound_index(ELEMENT_ARRAY_BUFFER)?;
             let buffer = self.slots[index].buffer.as_mut().unwrap();
             let Some(end) = (count as usize)
                 .checked_mul(bytes)
                 .and_then(|length| offset.checked_add(length))
             else {
                 self.record_error(INVALID_OPERATION);
-                return Reply::Null;
+                return None;
             };
             if end > buffer.data.len() {
                 self.record_error(INVALID_OPERATION);
-                return Reply::Null;
+                return None;
             }
             let no_array_inputs = ty == 0x1405
                 && !self.render.programs[program_index]
@@ -1723,7 +1787,7 @@ impl ContextCore {
             if !no_array_inputs {
                 let Some(vertices) = buffer.indexed_vertex_count(offset..end, bytes) else {
                     self.record_error(INVALID_OPERATION);
-                    return Reply::Null;
+                    return None;
                 };
                 vertex_count = vertices;
                 let handle = self.render.arrays.current().element.unwrap();
@@ -1734,36 +1798,53 @@ impl ContextCore {
         let executable = program.executable.as_ref().unwrap();
         if !self.sampler_units_valid(executable) {
             self.record_error(INVALID_OPERATION);
-            return Reply::Null;
+            return None;
         }
-        let Some(textures) = self.sampled_textures(executable) else {
-            self.record_error(OUT_OF_MEMORY);
-            return Reply::Null;
+        let program_handle = self.render.current.unwrap();
+        let reused = previous.filter(|(signature, _)| {
+            self.matches_texture_signature(
+                signature,
+                program_handle,
+                program.link_generation,
+                executable,
+            )
+        });
+        let textures = if reused.is_some() {
+            Vec::new()
+        } else {
+            let Some(textures) = self.sampled_textures(executable) else {
+                self.record_error(OUT_OF_MEMORY);
+                return None;
+            };
+            textures
         };
         if let Some(color) = target.color {
-            if textures.iter().any(|binding| binding.images.samples(color)) {
+            // Even on a signature hit, validate against this draw's attachment.
+            // The cached images describe the exact reachable levels (all faces for cube).
+            let sampled = reused.map_or(textures.as_slice(), |(_, bindings)| bindings);
+            if sampled.iter().any(|binding| binding.images.samples(color)) {
                 self.record_error(INVALID_OPERATION);
-                return Reply::Null;
+                return None;
             }
         }
-        let mut attributes = Vec::new();
+        attributes.clear();
         if attributes
             .try_reserve_exact(executable.vertex_inputs.len())
             .is_err()
         {
             self.record_error(OUT_OF_MEMORY);
-            return Reply::Null;
+            return None;
         }
         for &(location, shader_type) in &executable.vertex_inputs {
             let attribute = &self.render.arrays.current().attributes[location as usize];
             let data = if attribute.enabled {
                 let Some(handle) = attribute.buffer else {
                     self.record_error(INVALID_OPERATION);
-                    return Reply::Null;
+                    return None;
                 };
                 let Some(index) = self.storage_index(handle) else {
                     self.record_error(INVALID_OPERATION);
-                    return Reply::Null;
+                    return None;
                 };
                 let buffer = self.slots[index].buffer.as_ref().unwrap();
                 let element_bytes =
@@ -1784,7 +1865,7 @@ impl ContextCore {
                 };
                 if required.is_none_or(|required| required > buffer.data.len()) {
                     self.record_error(INVALID_OPERATION);
-                    return Reply::Null;
+                    return None;
                 }
                 Some(buffer.metadata(handle))
             } else {
@@ -1807,37 +1888,25 @@ impl ContextCore {
             || target.height == 0
             || mode >= TRIANGLES && self.render.raster.cull && self.render.raster.cull_face == 0x408
         {
-            return Reply::Null;
+            return None;
         }
-        let Some(vertex_uniforms) = copy_bytes(&executable.vertex) else {
-            self.record_error(OUT_OF_MEMORY);
-            return Reply::Null;
-        };
-        let Some(fragment_uniforms) = copy_bytes(&executable.fragment) else {
-            self.record_error(OUT_OF_MEMORY);
-            return Reply::Null;
-        };
         let snapshot = DrawSnapshot {
             artifact_id: executable.id,
             mode,
-            program: self.render.current.unwrap(),
+            program: program_handle,
             link_generation: program.link_generation,
             state: self.render.raster,
             target,
-            attributes,
+            attributes: std::mem::take(attributes),
             vertex_count: vertex_count as u32,
             first: first as u32,
             count: count as u32,
             indices,
-            vertex_uniforms,
-            fragment_uniforms,
+            vertex_uniforms: (),
+            fragment_uniforms: (),
             textures,
         };
-        if !self.prepare_color_write(&target) {
-            return Reply::Null;
-        }
-        self.finish_color_write(&target);
-        Reply::Draw(snapshot)
+        Some((snapshot, reused.is_some()))
     }
 }
 

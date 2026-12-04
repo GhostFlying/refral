@@ -120,6 +120,16 @@ pub enum TextureImages {
     },
 }
 
+/// A compact draw's sampling inputs, captured before that draw can write color.
+#[derive(Default)]
+pub struct SampledTextureSignature {
+    program: Option<ObjectHandle>,
+    link_generation: u64,
+    sampler_epoch: u64,
+    float_linear: bool,
+    elements: Vec<(Option<ObjectHandle>, u64)>,
+}
+
 impl TextureImages {
     /// Check whether a complete sampler can reach an attached image.
     pub(super) fn samples(&self, attachment: TextureVersion) -> bool {
@@ -213,6 +223,8 @@ pub(super) struct Texture {
     pub(super) deleted: bool,
     pub(super) references: usize,
     pub(super) target: u32,
+    // Internal cache epoch, independent of wire image/content versions.
+    state_version: u64,
     // The first image is 2D. The following six are +X,-X,+Y,-Y,+Z,-Z.
     pub(super) images: [TextureImage; 7],
     mips: Vec<[TextureImage; 7]>,
@@ -227,7 +239,12 @@ impl Texture {
         }
     }
 
+    fn bump_state_version(&mut self) {
+        self.state_version = self.state_version.saturating_add(1);
+    }
+
     pub(super) fn image_mut(&mut self, face: usize, level: usize) -> &mut TextureImage {
+        self.bump_state_version();
         if level == 0 {
             &mut self.images[face]
         } else {
@@ -499,6 +516,7 @@ impl ContextCore {
                     deleted: false,
                     references: 0,
                     target: 0,
+                    state_version: 1,
                     images: [TextureImage::default(); 7],
                     mips: Vec::new(),
                     parameters: TextureParameters::default(),
@@ -565,7 +583,10 @@ impl ContextCore {
                         self.record_error(INVALID_OPERATION);
                         return Some(Reply::Null);
                     }
-                    texture.target = target;
+                    if texture.target != target {
+                        texture.target = target;
+                        texture.bump_state_version();
+                    }
                 }
                 let unit = &mut self.render.textures.units[self.render.textures.active];
                 if target == TEXTURE_2D {
@@ -617,11 +638,9 @@ impl ContextCore {
                     self.record_error(OUT_OF_MEMORY);
                     return Some(Reply::Null);
                 }
-                self.render.textures.slots[index]
-                    .value
-                    .as_mut()
-                    .unwrap()
-                    .deleted = true;
+                let texture = self.render.textures.slots[index].value.as_mut().unwrap();
+                texture.deleted = true;
+                texture.bump_state_version();
                 for unit in &mut self.render.textures.units {
                     if unit.texture_2d == Some(handle) {
                         unit.texture_2d = None;
@@ -660,8 +679,9 @@ impl ContextCore {
                 };
                 if value.fract() != 0.0 || !valid {
                     self.record_error(INVALID_ENUM);
-                } else {
+                } else if *field != value as u32 {
                     *field = value as u32;
+                    texture.bump_state_version();
                 }
             }
             "pixelStorei" => {
@@ -1459,6 +1479,15 @@ impl ContextCore {
     }
 
     pub(super) fn sampler_units_valid(&self, executable: &Executable) -> bool {
+        if let Some(valid) = executable.sampler_units_valid.get() {
+            return valid;
+        }
+        let valid = Self::check_sampler_units(executable);
+        executable.sampler_units_valid.set(Some(valid));
+        valid
+    }
+
+    fn check_sampler_units(executable: &Executable) -> bool {
         let mut types = [0_u32; 32];
         for (ty, unit) in executable.sampled_units() {
             let Some(previous) = types.get_mut(unit) else {
@@ -1469,6 +1498,80 @@ impl ContextCore {
             }
             *previous = ty;
         }
+        true
+    }
+
+    fn sampled_texture_slot(&self, target: u32, unit: usize) -> Option<usize> {
+        let handle = self.render.textures.units.get(unit)?.binding(target)?;
+        slot_index(
+            &self.render.textures.slots,
+            handle,
+            ObjectKind::Texture,
+            self.context_id,
+        )
+    }
+
+    fn sampled_texture_key(&self, ty: u32, unit: usize) -> (Option<ObjectHandle>, u64) {
+        self.sampled_texture_slot(Self::sampler_target(ty), unit)
+            .map_or((None, 0), |index| {
+                let slot = &self.render.textures.slots[index];
+                (
+                    Some(ObjectHandle {
+                        kind: ObjectKind::Texture,
+                        context_id: self.context_id,
+                        slot: index as u32 + 1,
+                        generation: slot.generation,
+                    }),
+                    slot.value.as_ref().unwrap().state_version,
+                )
+            })
+    }
+
+    pub(super) fn matches_texture_signature(
+        &self,
+        signature: &SampledTextureSignature,
+        program: ObjectHandle,
+        link_generation: u64,
+        executable: &Executable,
+    ) -> bool {
+        !signature.elements.is_empty()
+            && signature.program == Some(program)
+            && signature.link_generation == link_generation
+            && signature.sampler_epoch == executable.sampler_epoch
+            && executable.sampler_epoch != u64::MAX
+            && signature.float_linear == self.render.textures.float_linear_enabled
+            // The executable and its sampler epoch establish the same element count/order.
+            && executable.sampled_units().zip(&signature.elements).all(|((ty, unit), prior)| {
+                prior.1 != u64::MAX && self.sampled_texture_key(ty, unit) == *prior
+            })
+    }
+
+    /// An allocation failure leaves the optimization disabled, not a GL error.
+    pub fn capture_texture_signature(
+        &self,
+        snapshot: &DrawSnapshot<()>,
+        signature: &mut SampledTextureSignature,
+    ) -> bool {
+        signature.elements.clear();
+        let executable = self.draw_executable(snapshot);
+        let Some(count) = executable.values[executable.layout.uniforms.len()..]
+            .iter()
+            .try_fold(0_usize, |count, units| count.checked_add(units.len()))
+        else {
+            return false;
+        };
+        if signature.elements.try_reserve(count).is_err() {
+            return false;
+        }
+        signature.elements.extend(
+            executable
+                .sampled_units()
+                .map(|(ty, unit)| self.sampled_texture_key(ty, unit)),
+        );
+        signature.program = Some(snapshot.program);
+        signature.link_generation = snapshot.link_generation;
+        signature.sampler_epoch = executable.sampler_epoch;
+        signature.float_linear = self.render.textures.float_linear_enabled;
         true
     }
 
@@ -1486,20 +1589,7 @@ impl ContextCore {
             .ok()?;
         for (ty, unit) in executable.sampled_units() {
             let target = Self::sampler_target(ty);
-            let texture_index = self
-                .render
-                .textures
-                .units
-                .get(unit)
-                .and_then(|unit| unit.binding(target))
-                .and_then(|handle| {
-                    slot_index(
-                        &self.render.textures.slots,
-                        handle,
-                        ObjectKind::Texture,
-                        self.context_id,
-                    )
-                });
+            let texture_index = self.sampled_texture_slot(target, unit);
             let texture =
                 texture_index.and_then(|index| self.render.textures.slots[index].value.as_ref());
             let levels = texture.map_or(0, |value| {

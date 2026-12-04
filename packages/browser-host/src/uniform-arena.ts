@@ -25,10 +25,10 @@ export class UniformArena {
     this.pageSize = Math.max(pageBytes, align(limit, this.alignment) + limit);
   }
 
-  stage(layout: GPUBindGroupLayout, vertex: Uint8Array, fragment: Uint8Array) {
+  stage(layout: GPUBindGroupLayout, vertex: Uint8Array, fragment: Uint8Array | null) {
     const vertexSize = Math.max(4, align(vertex.byteLength, 4));
-    const fragmentSize = Math.max(4, align(fragment.byteLength, 4));
-    const fragmentStart = align(vertexSize, this.alignment);
+    const fragmentSize = fragment ? Math.max(4, align(fragment.byteLength, 4)) : 0;
+    const fragmentStart = fragment ? align(vertexSize, this.alignment) : vertexSize;
     const required = fragmentStart + fragmentSize;
     let page: UniformPage | undefined = this.pages[this.current];
     let start = align(page?.used ?? 0, this.alignment);
@@ -44,19 +44,21 @@ export class UniformArena {
     // Clear only padding within a binding. Unbound alignment gaps are never read by shaders.
     page.data.set(vertex, start);
     if (vertex.byteLength !== vertexSize) page.data.fill(0, start + vertex.byteLength, start + vertexSize);
-    page.data.set(fragment, fragmentOffset);
-    if (fragment.byteLength !== fragmentSize) page.data.fill(0, fragmentOffset + fragment.byteLength, start + required);
+    if (fragment) {
+      page.data.set(fragment, fragmentOffset);
+      if (fragment.byteLength !== fragmentSize) page.data.fill(0, fragmentOffset + fragment.byteLength, start + required);
+    }
     page.used = start + required;
     let group = page.groups.get(layout);
     if (!group) {
       group = this.device.createBindGroup({ layout, entries: [
         { binding: 0, resource: { buffer: page.buffer, size: vertexSize } },
-        { binding: 1, resource: { buffer: page.buffer, size: fragmentSize } },
+        ...(fragment ? [{ binding: 1, resource: { buffer: page.buffer, size: fragmentSize } }] : []),
       ] });
       this.countGroup();
       page.groups.set(layout, group);
     }
-    return { group, offsets: [start, fragmentOffset] };
+    return { group, offsets: fragment ? [start, fragmentOffset] : [start] };
   }
 
   upload(write: (buffer: GPUBuffer, data: Uint8Array<ArrayBuffer>, bytes: number) => void,
@@ -72,5 +74,6 @@ export class UniformArena {
 
   clear(): void {
     this.pages.length = 0;
+    this.current = 0;
   }
 }

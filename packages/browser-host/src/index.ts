@@ -3,7 +3,8 @@ import { primitiveIndexBatches } from './primitive-indices.js';
 import { OffscreenDiscard } from './offscreen-discard.js';
 import { QueueCompletion } from './queue-completion.js';
 import { CanvasReadback } from './canvas-readback.js';
-import { GeometryCache } from './geometry-cache.js';
+import { GeometryCache, VertexPrefixPlanner, vertexStreamKey } from './geometry-cache.js';
+import type { VertexPrefix } from './geometry-cache.js';
 import { UniformArena } from './uniform-arena.js';
 import { samplerKey } from './sampler-key.js';
 import type {
@@ -282,6 +283,7 @@ export class BrowserHost implements SemanticHost {
     buffer => { this.transientBuffers.delete(buffer); },
     // Evicted buffers can still be referenced by the active encoder.
     buffer => { this.transientBuffers.add(buffer); });
+  private readonly vertexPrefixes: VertexPrefixPlanner;
   private readonly uniforms: UniformArena;
   private lastSampledGroup?: {
     layout: GPUBindGroupLayout;
@@ -336,6 +338,7 @@ export class BrowserHost implements SemanticHost {
     private readonly ownsDevice = true,
     readonly errors: string[] = [],
   ) {
+    this.vertexPrefixes = new VertexPrefixPlanner(geometryCacheBytes, geometryCacheEntries, device.limits.maxBufferSize);
     this.handleError = errorListener(errors);
     this.completion = new QueueCompletion(device.queue);
     this.uniforms = new UniformArena(device,
@@ -878,12 +881,12 @@ export class BrowserHost implements SemanticHost {
   }
 
   private vertexBuffer(attribute: AttributeSnapshot, vertices: number,
-    gather: DrawOperation['indices'] = null): GPUBuffer {
-    const components = componentCount(attribute.shaderType);
+    gather: DrawOperation['indices'], prefix?: VertexPrefix): GPUBuffer {
+    const components = prefix?.components ?? componentCount(attribute.shaderType);
+    vertices = prefix?.vertices ?? vertices;
     const { type, normalized, size, offset } = attribute;
-    const key = attribute.bufferVersion && !gather
-      ? `v/${attribute.bufferVersion}/${type}:${normalized}:${size}:${attribute.stride}:${offset}:${components}:${vertices}`
-      : null;
+    const key = prefix?.key ?? (attribute.bufferVersion && !gather
+      ? `${vertexStreamKey(attribute, components)}:${vertices}` : null);
     return this.geometryBuffer(key, GPUBufferUsage.VERTEX, () => {
       const data = attribute.data;
       const width = components * Float32Array.BYTES_PER_ELEMENT;
@@ -911,8 +914,10 @@ export class BrowserHost implements SemanticHost {
     const repeated = indexVersionOrVertexCount !== undefined && indexVersionOrVertexCount === this.previousIndexVersionOrVertexCount;
     this.previousIndexVersionOrVertexCount = indexVersionOrVertexCount;
     this.geometryCache.beginDraw();
-    const vertexBuffers = operation.attributes.map(attribute =>
-      this.vertexBuffer(attribute, points && indices ? operation.count : operation.vertexCount, points ? indices : null));
+    const prefixes = this.vertexPrefixes.plan(operation);
+    const vertices = points && indices ? operation.count : vertexCount;
+    const vertexBuffers = attributes.map((attribute, ordinal) =>
+      this.vertexBuffer(attribute, vertices, points ? indices : null, prefixes?.[ordinal]));
     let indexBuffer: GPUBuffer | null = null;
     if (indices && wideIndices) {
       const view = new DataView(indices.data.buffer, indices.data.byteOffset, indices.data.byteLength);
@@ -1549,6 +1554,7 @@ export class BrowserHost implements SemanticHost {
     this.transientBuffers.clear();
     this.residentGeometry = null;
     this.previousIndexVersionOrVertexCount = undefined;
+    this.vertexPrefixes.clear();
     this.geometryCache.clear();
     this.uniforms.clear();
     this.textures.clear();

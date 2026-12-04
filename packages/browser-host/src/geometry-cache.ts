@@ -1,3 +1,91 @@
+import { GL, componentCount, vertexComponentBytes } from '@refral/core-api';
+import type { AttributeSnapshot, DrawOperation } from '@refral/core-api';
+
+export function vertexStreamKey(attribute: AttributeSnapshot, components: number): string {
+  const { bufferVersion, type, normalized, size, stride, offset } = attribute;
+  return `v/${bufferVersion}/${type}:${normalized}:${size}:${stride}:${offset}:${components}`;
+}
+
+export interface VertexPrefix {
+  key: string;
+  vertices: number;
+  components: number;
+}
+
+/** Grow versioned array streams only when their whole draw can still be cached. */
+export class VertexPrefixPlanner {
+  private previousEnd = -1;
+  private readonly previousVersions: (string | undefined)[] = [];
+
+  constructor(private readonly byteLimit: number, private readonly entryLimit: number,
+    private readonly maxBufferBytes: number) {}
+
+  plan({ indices, mode, attributes, first, vertexCount }: Pick<DrawOperation,
+    'indices' | 'mode' | 'attributes' | 'first' | 'vertexCount'>): (VertexPrefix | undefined)[] | undefined {
+    if (indices || mode === GL.POINTS) {
+      this.previousEnd = -1;
+      return;
+    }
+    const plans = first > 0 && first === this.previousEnd
+      ? this.planContiguous(attributes, vertexCount) : undefined;
+    this.previousEnd = vertexCount;
+    for (let i = 0; i < attributes.length; i++) this.previousVersions[i] = attributes[i]!.bufferVersion;
+    this.previousVersions.length = attributes.length;
+    return plans;
+  }
+
+  private planContiguous(attributes: AttributeSnapshot[], requested: number): (VertexPrefix | undefined)[] | undefined {
+    const bucketSize = 16384;
+    const prefixLimit = requested <= bucketSize ? 2 ** Math.ceil(Math.log2(requested))
+      : Math.ceil(requested / bucketSize) * bucketSize;
+    if (prefixLimit <= requested) return;
+
+    // Every keyed stream starts at the same requested length. Group by the
+    // actual cache key's stem so duplicate attributes cannot split into two
+    // buffers, even when only one ordinal has a matching previous version.
+    const streams = new Map<string, VertexPrefix & { limit: number }>();
+    const plans: (VertexPrefix | undefined)[] = new Array(attributes.length);
+    let minDrawBytes = 0;
+    for (const [i, attribute] of attributes.entries()) {
+      if (!attribute.bufferVersion) continue;
+      const components = componentCount(attribute.shaderType);
+      const key = vertexStreamKey(attribute, components);
+      const width = components * Float32Array.BYTES_PER_ELEMENT;
+      let limit = requested;
+      if (attribute.bufferVersion === this.previousVersions[i] && attribute.data) {
+        const elementBytes = attribute.size * vertexComponentBytes(attribute.type);
+        const stride = attribute.stride || elementBytes;
+        const available = 1 + Math.floor((attribute.data.byteLength - attribute.offset - elementBytes) / stride);
+        limit = Math.max(requested, Math.min(prefixLimit, available, Math.floor(this.maxBufferBytes / width)));
+      }
+      let stream = streams.get(key);
+      if (stream) {
+        stream.limit = Math.min(stream.limit, limit);
+      } else {
+        minDrawBytes += Math.max(1, requested) * width;
+        if (minDrawBytes > this.byteLimit || streams.size >= this.entryLimit) return;
+        stream = { key, vertices: requested, components, limit };
+        streams.set(key, stream);
+      }
+      plans[i] = stream;
+    }
+
+    let remainingBudget = this.byteLimit - minDrawBytes;
+    for (const stream of streams.values()) {
+      const width = stream.components * Float32Array.BYTES_PER_ELEMENT;
+      stream.vertices += Math.min(stream.limit - requested, Math.floor(remainingBudget / width));
+      remainingBudget -= (stream.vertices - requested) * width;
+      stream.key += `:${stream.vertices}`;
+    }
+    return plans;
+  }
+
+  clear(): void {
+    this.previousEnd = -1;
+    this.previousVersions.length = 0;
+  }
+}
+
 /** Retain immutable geometry for whole draw working sets under a per-context budget. */
 export class GeometryCache {
   private readonly resident = new Map<string, GPUBuffer>();

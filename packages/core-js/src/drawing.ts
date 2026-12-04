@@ -30,13 +30,28 @@ const bufferOperations = new Set([
   "createBuffer", "bindBuffer", "bufferData", "bufferSubData", "getBufferParameter",
   "getBinding", "deleteBuffer", "isBuffer", "getError", "isContextLost",
 ]);
-const uniformOperations = new Set([
-  "uniform1f", "uniform2f", "uniform3f", "uniform4f",
-  "uniform1i", "uniform2i", "uniform3i", "uniform4i",
-  "uniform1fv", "uniform2fv", "uniform3fv", "uniform4fv",
-  "uniform1iv", "uniform2iv", "uniform3iv", "uniform4iv",
-  "uniformMatrix2fv", "uniformMatrix3fv", "uniformMatrix4fv",
-]);
+type UniformOperation = (gl: SemanticContext, location: LocationObject | null, args: unknown[]) => void;
+const uniformOperations: Record<string, UniformOperation> = Object.assign(Object.create(null), {
+  uniform1f: (gl, loc, a) => gl.uniform1f(loc, a[1] as number),
+  uniform2f: (gl, loc, a) => gl.uniform2f(loc, a[1] as number, a[2] as number),
+  uniform3f: (gl, loc, a) => gl.uniform3f(loc, a[1] as number, a[2] as number, a[3] as number),
+  uniform4f: (gl, loc, a) => gl.uniform4f(loc, a[1] as number, a[2] as number, a[3] as number, a[4] as number),
+  uniform1i: (gl, loc, a) => gl.uniform1i(loc, a[1] as number),
+  uniform2i: (gl, loc, a) => gl.uniform2i(loc, a[1] as number, a[2] as number),
+  uniform3i: (gl, loc, a) => gl.uniform3i(loc, a[1] as number, a[2] as number, a[3] as number),
+  uniform4i: (gl, loc, a) => gl.uniform4i(loc, a[1] as number, a[2] as number, a[3] as number, a[4] as number),
+  uniform1fv: (gl, loc, a) => gl.uniform1fv(loc, a[1] as ArrayLike<number>),
+  uniform2fv: (gl, loc, a) => gl.uniform2fv(loc, a[1] as ArrayLike<number>),
+  uniform3fv: (gl, loc, a) => gl.uniform3fv(loc, a[1] as ArrayLike<number>),
+  uniform4fv: (gl, loc, a) => gl.uniform4fv(loc, a[1] as ArrayLike<number>),
+  uniform1iv: (gl, loc, a) => gl.uniform1iv(loc, a[1] as ArrayLike<number>),
+  uniform2iv: (gl, loc, a) => gl.uniform2iv(loc, a[1] as ArrayLike<number>),
+  uniform3iv: (gl, loc, a) => gl.uniform3iv(loc, a[1] as ArrayLike<number>),
+  uniform4iv: (gl, loc, a) => gl.uniform4iv(loc, a[1] as ArrayLike<number>),
+  uniformMatrix2fv: (gl, loc, a) => gl.uniformMatrix2fv(loc, a[1] as boolean, a[2] as ArrayLike<number>),
+  uniformMatrix3fv: (gl, loc, a) => gl.uniformMatrix3fv(loc, a[1] as boolean, a[2] as ArrayLike<number>),
+  uniformMatrix4fv: (gl, loc, a) => gl.uniformMatrix4fv(loc, a[1] as boolean, a[2] as ArrayLike<number>),
+} satisfies Record<string, UniformOperation>);
 const shaderOperations = new Set([
   "shaderSource", "compileShader", "getShaderParameter", "getShaderInfoLog", "getShaderSource",
   "getTranslatedShaderSource",
@@ -241,6 +256,19 @@ export class JsDrawingCore extends JsBufferCore implements DrawingCore {
   }
 
   invoke(operation: string, args: unknown[]): unknown {
+    const context = this.context;
+    if (operation === "drawArrays") return context.drawArrays(args[0] as number, args[1] as number, args[2] as number);
+    if (operation === "drawElements") {
+      return context.drawElements(args[0] as number, args[1] as number, args[2] as number, args[3] as number);
+    }
+    const uniform = uniformOperations[operation];
+    if (uniform) {
+      if (this.isContextLost()) return;
+      const handle = args[0];
+      const location = handle === null ? null : this.resolveObject(handle, "uniform-location") as LocationObject | null;
+      if (handle !== null && !location) return;
+      return uniform(context, location, args);
+    }
     if (operation === "drawingBufferWidth" || operation === "drawingBufferHeight" || operation === "drawingBufferColorSpace") {
       return this.context[operation];
     }
@@ -249,11 +277,6 @@ export class JsDrawingCore extends JsBufferCore implements DrawingCore {
       return method.apply(this, args);
     }
     if (this.isContextLost()) return this.context.invoke(operation, args);
-    if (uniformOperations.has(operation)) {
-      const location = args[0] === null ? null : this.resolveObject(args[0], "uniform-location");
-      if (args[0] !== null && !location) return;
-      return this.context.invoke(operation, args.length === 2 ? [location, args[1]] : [location, ...args.slice(1)]);
-    }
     if (operation === 'createVertexArrayOES') return this.wrap(this.context.createVertexArrayOES(), 'vertex-array');
     if (operation === 'isVertexArrayOES') {
       const array = this.resolveObject(args[0], 'vertex-array', false);

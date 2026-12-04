@@ -17,7 +17,20 @@ export class BufferObject extends LogicalObject {
   target: number | null = null;
   generation = 0;
   version = 0;
+  private versionKey?: string;
   private lastIndexRange?: { version: number; offset: number; end: number; bytes: number; vertices: number };
+
+  replaceStorage(data: Uint8Array<ArrayBuffer>, usage: number): void {
+    this.usage = usage;
+    this.generation++;
+    this.replaceContents(data);
+  }
+
+  replaceContents(data: Uint8Array<ArrayBuffer>): void {
+    this.data = data;
+    this.version++;
+    this.versionKey = undefined;
+  }
 
   // The draw has already checked the byte range. Every successful write advances version.
   indexedVertexCount(offset: number, end: number, bytes: number): number {
@@ -33,7 +46,7 @@ export class BufferObject extends LogicalObject {
     return vertices;
   }
 
-  get executionVersion(): string { return `${this.id}:${this.generation}:${this.version}`; }
+  get executionVersion(): string { return this.versionKey ??= `${this.id}:${this.generation}:${this.version}`; }
 }
 
 export interface TextureImage {
@@ -43,6 +56,10 @@ export interface TextureImage {
   format: number;
   type: number;
 }
+
+const initialTextureParameters = Object.freeze({
+  minFilter: GL.NEAREST_MIPMAP_LINEAR, magFilter: GL.LINEAR, wrapS: GL.REPEAT, wrapT: GL.REPEAT,
+});
 
 export class TextureObject extends LogicalObject implements TextureImage {
   handle: TextureHandle | null = null;
@@ -57,12 +74,15 @@ export class TextureObject extends LogicalObject implements TextureImage {
   version = 0;
   format: number = GL.RGBA;
   type: number = GL.UNSIGNED_BYTE;
-  parameters: TextureParameters = {
-    minFilter: GL.NEAREST_MIPMAP_LINEAR,
-    magFilter: GL.LINEAR,
-    wrapS: GL.REPEAT,
-    wrapT: GL.REPEAT,
-  };
+  private parameterSnapshot: Readonly<TextureParameters> = initialTextureParameters;
+  get parameters(): Readonly<TextureParameters> { return this.parameterSnapshot; }
+
+  setParameter(key: keyof TextureParameters, value: number): void {
+    if (this.parameterSnapshot[key] === value) return;
+    // Earlier draws keep their snapshot and sampled image chain.
+    this.parameterSnapshot = Object.freeze({ ...this.parameterSnapshot, [key]: value });
+    this.sampledImages = undefined;
+  }
 
   image(imageTarget: number, level = 0): TextureImage | undefined {
     return imageTarget === GL.TEXTURE_2D && level === 0 ? this : this.imageLevels.get(level)?.get(imageTarget);

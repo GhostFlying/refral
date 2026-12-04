@@ -1,7 +1,8 @@
 import { createContextInterface, webglInterfaces } from './interfaces.js';
+import type { ContextDispatch, ContextMethods } from './interfaces.js';
 import { createVertexArrayExtension } from './vertex-arrays.js';
 import { GL, SRGB, BLEND_MINMAX, SHADER_EXTENSIONS, DERIVATIVE_HINT_OES, VERTEX_ARRAY_BINDING_OES, allocateContextId, ExecutionResources } from "@refral/core-api";
-import type { BufferHandle, BufferSnapshot, CoreKind, DrawingCore } from "@refral/core-api";
+import type { BufferSnapshot, CoreKind, DrawingCore } from "@refral/core-api";
 import { createJsDrawingCore } from "@refral/core-js";
 import { prepareRustDrawingCores, prepareRustModule } from "@refral/core-wasm";
 import type { RustCommandBatchStats } from "@refral/core-wasm";
@@ -9,7 +10,7 @@ import { BrowserHost } from "@refral/browser-host";
 import type { CapturedPixels } from "@refral/browser-host";
 import { createCompiler, createCompilerRegistry, COMPILER_LIMITS } from "@refral/compiler";
 import type { Compiler } from "@refral/compiler";
-import { createBufferFacade, isBufferBinding, requireArguments, toEnum, toSize } from "./buffers.js";
+import { createBufferFacade, isBufferBinding, requireArguments, toEnum } from "./buffers.js";
 import { createProgramFacade } from "./programs.js";
 import { createResourceFacade, isResourceBinding } from './resources.js';
 import { readPixels } from './readback.js';
@@ -92,7 +93,7 @@ function createGeneration(realm: typeof globalThis, host: BrowserHost, core: Dra
   shaderExtensionMask: number) {
   const interfaces = webglInterfaces(realm);
   const bufferFacade = createBufferFacade(core, interfaces);
-  const programFacade = createProgramFacade(core, interfaces);
+  const programFacade = createProgramFacade(core, interfaces, bufferFacade.wrap);
   const resourceFacade = createResourceFacade(core,
     (source, width, height, plan) => host.captureDomCanvas(source, width, height, plan),
     realm.TypeError, interfaces);
@@ -103,7 +104,7 @@ function createGeneration(realm: typeof globalThis, host: BrowserHost, core: Dra
   const supportsArrays = core.invoke('supportsVertexArrayObjects', []) === true;
   let arrays: ReturnType<typeof createVertexArrayExtension> | undefined;
   const coreExtensions: Record<string, { name: string; operation?: string; enums: Record<string, number>;
-    args?: number[]; methods?: Record<string, (...args: unknown[]) => unknown> }>
+    args?: number[]; methods?: ContextMethods }>
     = core.invoke('supportsCoreExtensions', []) === true ? {
     ext_blend_minmax: { name: 'EXT_blend_minmax', operation: 'enableBlendMinmax', enums: BLEND_MINMAX },
     oes_element_index_uint: { name: 'OES_element_index_uint', operation: 'enableElementIndexUint', enums: {} },
@@ -145,7 +146,13 @@ function createGeneration(realm: typeof globalThis, host: BrowserHost, core: Dra
     if (!releasing) { releaseResources(); releasing = host.dispose(); }
     return releasing;
   }
-  return { core, host, interfaces, bufferFacade, programFacade, resourceFacade, releaseGPU,
+  const methods = Object.assign(Object.create(null) as ContextMethods,
+    resourceFacade.methods, programFacade.methods, bufferFacade.methods, {
+      getError: () => core.getError(),
+      isContextLost: () => core.isContextLost(),
+      readPixels: (args: unknown[]) => readPixels(core, host, args),
+    });
+  return { core, host, interfaces, bufferFacade, programFacade, resourceFacade, methods, releaseGPU,
     supportsArrays, supportsFloat, supportsSrgb,
     coreExtensionNames: Object.values(coreExtensions).map(extension => extension.name),
     enableCoreExtension(name: string): object | null {
@@ -160,7 +167,7 @@ function createGeneration(realm: typeof globalThis, host: BrowserHost, core: Dra
         for (const [key, call] of Object.entries(spec.methods ?? {})) {
           const method = function (this: unknown, ...args: unknown[]) {
             if (this !== extension) throw new realm.TypeError(`Expected a ${spec.name} receiver.`);
-            return call(...args);
+            return call(args);
           };
           Object.defineProperty(extension, key, { value: method, writable: true, configurable: true });
         }
@@ -226,6 +233,7 @@ function wrapContext(canvas: HTMLCanvasElement | OffscreenCanvas, attributes: We
         await previous.releaseGPU();
         if (!lost.canRestore()) return false;
         current = create();
+        dispatch.methods = current.methods;
         current.resourceFacade.domUploads.colorSpace = previous.resourceFacade.domUploads.colorSpace;
         await previous.dispose();
         return true;
@@ -247,7 +255,7 @@ function wrapContext(canvas: HTMLCanvasElement | OffscreenCanvas, attributes: We
     isLost: () => current.core.isContextLost(),
   });
   observeDeviceLoss(current.host.device, new WeakRef(lost));
-  const invoke = (property: string, args: unknown[]): unknown => {
+  const fallback = (property: string, args: unknown[]): unknown => {
     const { core, host, bufferFacade, programFacade, resourceFacade } = current;
     if (property === 'canvas') return canvas;
     if (property === 'drawingBufferWidth') return core.isContextLost() ? 0 : host.surface.width;
@@ -258,10 +266,6 @@ function wrapContext(canvas: HTMLCanvasElement | OffscreenCanvas, attributes: We
       if (!args.length) return resourceFacade.domUploads.colorSpace;
       return resourceFacade.setUnpackColorSpace(args[0]);
     }
-    if (property === 'getError') return core.getError();
-    if (property === 'isContextLost') return core.isContextLost();
-    if (property === 'readPixels') return readPixels(core, host, args);
-    if (Object.hasOwn(bufferFacade.methods, property)) return bufferFacade.methods[property]!(...args);
     if (property === 'getParameter') {
       requireArguments(property, args, 1);
       const parameter = toEnum(args[0]);
@@ -283,26 +287,13 @@ function wrapContext(canvas: HTMLCanvasElement | OffscreenCanvas, attributes: We
       if (name === 'oes_vertex_array_object') return current.enableVertexArrays();
       return name === 'webgl_lose_context' ? lost.extension : current.enableCoreExtension(name);
     }
-    if (property === 'vertexAttribPointer') {
-      requireArguments(property, args, 6);
-      args = [toEnum(args[0]), +(args[1] as number) | 0, toEnum(args[2]), Boolean(args[3]),
-        +(args[4] as number) | 0, toSize(args[5])];
-    } else if (property === 'drawArrays') {
-      requireArguments(property, args, 3);
-      args = [toEnum(args[0]), +(args[1] as number) | 0, +(args[2] as number) | 0];
-    } else if (property === 'drawElements') {
-      requireArguments(property, args, 4);
-      args = [toEnum(args[0]), +(args[1] as number) | 0, toEnum(args[2]), toSize(args[3])];
-    }
-    const facadeMethod = programFacade.methods[property] ?? resourceFacade.methods[property];
-    const result = facadeMethod ? facadeMethod(...args) : core.invoke(property, args);
-    if (property === 'getVertexAttrib' && toEnum(args[1]) === GL.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING) {
-      return bufferFacade.wrap(result as BufferHandle | null);
-    }
-    return result;
+    return core.invoke(property, args);
   };
-  const proxy = createContextInterface(interfaces.context, binding
-    ? (name, args) => binding.queryResult(name, invoke(name, args)) : invoke);
+  const dispatch: ContextDispatch = {
+    methods: current.methods, fallback,
+    queryResult: binding && ((name, result) => binding.queryResult(name, result)),
+  };
+  const proxy = createContextInterface(interfaces.context, dispatch);
   hooks.set(proxy, {
     core: current.core.kind,
     inspectBuffer: buffer => current.bufferFacade.inspect(buffer),

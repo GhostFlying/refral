@@ -26,18 +26,26 @@ export function interfaceRecord(prototype: object, values: unknown): object | nu
   return record;
 }
 
-type Invoke = (name: string, args: unknown[]) => unknown;
-const receivers = new WeakMap<object, Invoke>();
+export type ContextMethods = Record<string, (args: unknown[]) => unknown>;
+export interface ContextDispatch {
+  // Replaced on restoration. Prototype methods always use the receiver's live generation.
+  methods: ContextMethods;
+  fallback(name: string, args: unknown[]): unknown;
+  queryResult?(name: string, value: unknown): unknown;
+}
+const receivers = new WeakMap<object, ContextDispatch>();
 const contextPrototypes = new WeakMap<object, { prototype: object; hidden: Set<string> }>();
 const attributes = ['canvas', 'drawingBufferWidth', 'drawingBufferHeight', 'drawingBufferFormat', 'drawingBufferColorSpace'];
 
 function invokeContext(receiver: object, name: string, args: unknown[]): unknown {
-  const invoke = receivers.get(receiver);
-  if (!invoke) throw new TypeError('Expected a Refral WebGL context receiver.');
-  return invoke(name, args);
+  const dispatch = receivers.get(receiver);
+  if (!dispatch) throw new TypeError('Expected a Refral WebGL context receiver.');
+  const method = dispatch.methods[name];
+  const result = method ? method(args) : dispatch.fallback(name, args);
+  return dispatch.queryResult ? dispatch.queryResult(name, result) : result;
 }
 
-export function createContextInterface(parent: object = Object.prototype, invoke: Invoke): object {
+export function createContextInterface(parent: object = Object.prototype, dispatch: ContextDispatch): object {
   let entry = contextPrototypes.get(parent);
   if (!entry) {
     const prototype: object = Object.create(parent);
@@ -76,6 +84,6 @@ export function createContextInterface(parent: object = Object.prototype, invoke
       return Reflect.has(target, key);
     },
   });
-  receivers.set(context, invoke);
+  receivers.set(context, dispatch);
   return context;
 }

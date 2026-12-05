@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import type { LinkedProgram, ProgramUniform } from '@refral/core-api';
-import { buildVertexRunVariant } from './vertex-run.js';
+import { buildVertexRunVariant, buildTwoStageRunVariant } from './vertex-run.js';
 
 const field = (name: string, type: number, vertexOffset: number, size = 1, arrayStride = 0, matrixStride = 0): ProgramUniform =>
   ({ name, type, size, vertexOffset, arrayStride, matrixStride, fragmentOffset: null });
@@ -94,4 +94,161 @@ it('rejects incorrect tail, offset, array stride, matrix stride and incomplete r
     expect(buildVertexRunVariant({ ...base, uniforms: [replacement, ...base.uniforms.slice(1)] })).toBeNull();
   }
   expect(buildVertexRunVariant({ ...base, uniforms: base.uniforms.slice(1) })).toBeNull();
+});
+
+const lambertVertex = `
+struct ANGLE_DefaultUniformBlock { @align(16) _uoffset: vec4<f32> };
+@group(0) @binding(0) var<uniform> ANGLE_defaultUniformBlock: ANGLE_DefaultUniformBlock;
+struct ANGLE_Input_Annotated { @location(0) _up: vec2<f32> };
+struct Out {
+  @invariant @builtin(position) pos: vec4<f32>,
+  @location(0) view: vec3<f32>,
+  @location(5) normal: vec3<f32>,
+};
+struct PointOut { @builtin(position) pos: vec4<f32>, @location(1) uv: vec2<f32> };
+@vertex fn refralPointMain(@builtin(vertex_index) corner: u32) -> PointOut {
+  return PointOut(vec4<f32>(f32(corner)), vec2<f32>(0.0));
+}
+@vertex fn wgslMain(input: ANGLE_Input_Annotated) -> Out {
+  let p = vec4<f32>(input._up, 0.0, 1.0) + ANGLE_defaultUniformBlock._uoffset;
+  if (p.x < 0.0) { return Out(p, vec3<f32>(1.0), vec3<f32>(0.0)); }
+  return Out(p, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+`;
+const lambertFragment = `
+struct _uDirectionalLight { @align(16) _udirection: vec3<f32>, @align(16) _ucolor: vec3<f32> };
+struct ANGLE_DefaultUniformBlock {
+  @align(16) _uflip: u32,
+  @align(16) _udirectionalLights: array<_uDirectionalLight, 1>,
+  @align(16) _udiffuse: vec3<f32>,
+  @align(16) _uemissive: vec3<f32>,
+  _uopacity: f32,
+  @align(16) _uambientLightColor: vec3<f32>,
+};
+@group(0) @binding(1) var<uniform> ANGLE_defaultUniformBlock: ANGLE_DefaultUniformBlock;
+struct _uIncidentLight { _ucolor: vec3<f32>, _udirection: vec3<f32>, _uvisible: bool };
+struct _uReflectedLight { _udirectDiffuse: vec3<f32>, _uindirectDiffuse: vec3<f32> };
+struct In { @location(0) view: vec3<f32>, @location(5) normal: vec3<f32>, @builtin(front_facing) front: bool };
+struct Out { @location(0) color: vec4<f32> };
+fn _ugetDirectionalLightInfo(light: _uDirectionalLight, directLight: ptr<function, _uIncidentLight>) {
+  (*directLight)._ucolor = light._ucolor;
+  (*directLight)._udirection = light._udirection;
+  (*directLight)._uvisible = true;
+}
+fn _uRE_Direct_Lambert(light: _uIncidentLight, normal: vec3<f32>, reflectedLight: ptr<function, _uReflectedLight>) {
+  (*reflectedLight)._udirectDiffuse += light._ucolor * max(dot(normal, light._udirection), 0.0);
+}
+fn _uRE_IndirectDiffuse_Lambert(ambient: vec3<f32>, reflectedLight: ptr<function, _uReflectedLight>) {
+  (*reflectedLight)._uindirectDiffuse += ambient;
+}
+fn getLight(result: ptr<function, _uIncidentLight>) {
+  _ugetDirectionalLightInfo(ANGLE_defaultUniformBlock._udirectionalLights[0u], result);
+}
+@fragment fn wgslMain(input: In) -> Out {
+  var direct: _uIncidentLight;
+  var reflected: _uReflectedLight;
+  getLight(&direct);
+  _uRE_Direct_Lambert(direct, input.normal + input.view, &reflected);
+  _uRE_IndirectDiffuse_Lambert(ANGLE_defaultUniformBlock._uambientLightColor, &reflected);
+  let diffuse = (reflected._udirectDiffuse + reflected._uindirectDiffuse) * ANGLE_defaultUniformBlock._udiffuse;
+  if (input.front && ANGLE_defaultUniformBlock._uflip != 0u) {
+    return Out(vec4<f32>(diffuse + ANGLE_defaultUniformBlock._uemissive, ANGLE_defaultUniformBlock._uopacity));
+  }
+  return Out(vec4<f32>(diffuse, 1.0));
+}
+`;
+const lambert = (): LinkedProgram => ({
+  ...linked(), vertexWGSL: lambertVertex, fragmentWGSL: lambertFragment,
+  vertexUniformBufferSize: 16, fragmentUniformBufferSize: 96,
+  uniforms: [field('offset', 35666, 0), ...[
+    field('flip', 35670, 0), field('directionalLights[0].direction', 35665, 16),
+    field('directionalLights[0].color', 35665, 32), field('diffuse', 35665, 48),
+    field('emissive', 35665, 64), field('opacity', 5126, 76), field('ambientLightColor', 35665, 80),
+  ].map(uniform => ({ ...uniform, fragmentOffset: uniform.vertexOffset, vertexOffset: null }))],
+});
+
+it('certifies Lambert-style typed inout helpers, all return paths and a sparse selected IO union', () => {
+  const program = lambert();
+  const vertex = buildVertexRunVariant(program);
+  const pair = buildTwoStageRunVariant(program);
+  expect(pair).toMatchObject({ vertex: { stride: 16 }, fragment: { stride: 96 },
+    location: 1, locationLimit: 6, variables: 4, components: 11 });
+  expect(pair?.vertex.wgsl).toContain('@location(1) @interpolate(flat) refralRowIndex: u32');
+  expect(pair?.vertex.wgsl).toContain('let refralResult = refralRunEntry(input);');
+  expect(pair?.vertex.wgsl).toContain('@vertex fn refralPointMain');
+  expect(pair?.fragment.wgsl).toContain('@group(0) @binding(1) var<storage, read> refralRows');
+  expect(pair?.fragment.wgsl).toContain('refralRow = refralRowIndex;\n  return refralRunEntry(input);');
+  expect(buildTwoStageRunVariant(program)).toBe(pair);
+  expect(buildVertexRunVariant(program)).toBe(vertex);
+  expect(vertex?.wgsl).not.toContain('@interpolate(flat)');
+  expect(program.fragmentWGSL).toBe(lambertFragment);
+});
+
+it.each([
+  ['discard;', 'discard'],
+  ['let forbidden = dpdx(1.0);', 'derivatives'],
+  ['let forbidden = textureSample(t, s, vec2<f32>(0.0));', 'implicit LOD'],
+  ['let forbidden = quadBroadcast(1u, 0u);', 'quad operation'],
+  ['let forbidden = subgroupBroadcast(1u, 0u);', 'subgroup'],
+  ['atomicAdd(&direct, 1);', 'atomic'],
+  ['textureStore(t, vec2<i32>(0), vec4<f32>(0.0));', 'storage write'],
+  ['var refralRunEntry: f32;', 'reserved'],
+  ['var ANGLE_defaultUniformBlock: f32;', 'shadowing'],
+  ['getLight(&ANGLE_defaultUniformBlock._udirectionalLights[0]);', 'uniform address'],
+  ['getLight(&reflected);', 'wrong pointee'],
+  ['let inferred = direct; getLight(&inferred);', 'unproved local address'],
+  ['let outside = ANGLE_defaultUniformBlock._udirectionalLights[1];', 'row bounds'],
+  ['let index = 0u; let outside = ANGLE_defaultUniformBlock._udirectionalLights[index];', 'dynamic bounds'],
+])('rejects a fragment effect or access %s (%s) without poisoning V-only', (statement) => {
+  const baseline = lambert();
+  const program = { ...baseline, fragmentWGSL: baseline.fragmentWGSL.replace('getLight(&direct);', statement) };
+  expect(buildTwoStageRunVariant(program)).toBeNull();
+  expect(buildVertexRunVariant(program)).not.toBeNull();
+  expect(buildTwoStageRunVariant(program)).toBeNull();
+  expect(program.success).toBe(true);
+});
+
+it.each([
+  ['@location(5) normal', '@location(0) normal'],
+  ['@location(5) normal', '@location(4) normal'],
+  ['@location(5) normal: vec3<f32>', '@location(5) normal: vec4<f32>'],
+  ['@location(5) normal', '@location(5) @interpolate(linear) normal'],
+  ['@builtin(front_facing)', '@builtin(primitive_index)'],
+  ['@location(0) color', '@builtin(frag_depth) color'],
+  ['@location(0) color', '@builtin(sample_mask) color'],
+  ['ptr<function, _uIncidentLight>', 'ptr<storage, _uIncidentLight>'],
+  ['(*directLight)._uvisible = true;', '(*directLight)._uinvalid = true;'],
+  ['(*directLight)._uvisible = true;', '(*directLight)._ucolor[3] = 1.0;'],
+  ['(*directLight)._uvisible = true;', 'let escape = directLight;'],
+  ['_ugetDirectionalLightInfo(ANGLE_defaultUniformBlock._udirectionalLights[0u], result);', 'getLight(result);'],
+  ['@align(16) _uambientLightColor:', '@align(32) _uambientLightColor:'],
+  ['@binding(1) var<uniform>', '@binding(0) var<uniform>'],
+])('rejects unproved fragment interface, helper or layout %s → %s', (original, replacement) => {
+  const program = lambert();
+  program.fragmentWGSL = program.fragmentWGSL.replace(original, replacement);
+  expect(buildTwoStageRunVariant(program)).toBeNull();
+});
+
+it('accounts for full location occupancy, independent of variable counts and alternate point IO', () => {
+  const program = lambert();
+  const fields = Array.from({ length: 16 }, (_, i) => `@location(${i}) c${i}: vec3<f32>`);
+  const values = Array.from({ length: 16 }, () => 'vec3<f32>(1.0)');
+  program.vertexWGSL = lambertVertex
+    .replace('@location(0) view: vec3<f32>,\n  @location(5) normal: vec3<f32>,', fields.join(', '))
+    .replaceAll(/Out\(p, vec3<f32>\([01]\.0\), vec3<f32>\([01]\.0\)\)/g, `Out(p, ${values.join(', ')})`);
+  expect(buildTwoStageRunVariant(program)).toMatchObject({ location: 16, locationLimit: 17, variables: 17, components: 49 });
+});
+
+it('rejects mismatched fragment offset, leaf collision, incomplete reflection and rounded stride', () => {
+  for (const mutate of [
+    (p: LinkedProgram) => { p.uniforms[2]!.fragmentOffset = 20; },
+    (p: LinkedProgram) => { p.uniforms.push({ ...p.uniforms[2]! }); },
+    (p: LinkedProgram) => { p.uniforms.pop(); },
+    (p: LinkedProgram) => { p.fragmentUniformBufferSize = 92; },
+  ]) {
+    const program = lambert();
+    mutate(program);
+    expect(buildTwoStageRunVariant(program)).toBeNull();
+    expect(buildVertexRunVariant(program)).not.toBeNull();
+  }
 });

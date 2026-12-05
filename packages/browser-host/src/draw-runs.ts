@@ -5,14 +5,20 @@ export const drawRunCutoff = 16;
 // found the extra bindings and storage access uneconomic on the small scenes.
 export const drawRunWindowDraws = 1024;
 
+export type DrawRunMode = 'vertex' | 'both';
+
 export interface DrawRunTestOptions {
   mode?: 'ordinary' | 'ready';
   cutoff?: number;
+  twoStage?: boolean;
+  bulkMinRows?: number;
+  windowDraws?: number;
   pageBytes?: number;
   bindingBytes?: number;
   storageSlots?: number;
+  fragmentStorageSlots?: number;
   /** Receives the verdict once an optional pipeline request settles. */
-  pipeline?: (status: 'ready' | 'failed' | 'shader' | 'limits') => void;
+  pipeline?: (status: 'ready' | 'failed' | 'shader' | 'limits', mode: DrawRunMode) => void;
 }
 
 export const drawRunTesting = new WeakMap<HTMLCanvasElement | OffscreenCanvas, DrawRunTestOptions>();
@@ -32,6 +38,15 @@ export async function scopedOptional<T>(device: GPUDevice, issue: () => T | Prom
     value = invalid || oom ? null : result;
   }
   return value;
+}
+
+export function supportsRunInterface(limits: GPUSupportedLimits, required: {
+  locationLimit: number; variables: number; components: number;
+}): boolean {
+  const modern = limits.maxInterStageShaderVariables;
+  const legacy = (limits as GPUSupportedLimits & { maxInterStageShaderComponents?: number }).maxInterStageShaderComponents;
+  return modern >= Math.max(required.locationLimit, required.variables) &&
+    (legacy === undefined || legacy >= required.components);
 }
 
 export interface StorageSlice { buffer: GPUBuffer; offset: number; size: number }
@@ -67,9 +82,23 @@ export class DrawRunStorage {
     this.bindingBytes = Number.isSafeInteger(binding) && binding > 0 ? binding : 0;
   }
 
-  capacity(stride: number, available = this.pageBytes): number {
-    if (!this.alignment || !Number.isSafeInteger(stride) || stride <= 0 || stride % 4) return 0;
-    return Math.min(0xffffffff, Math.floor(Math.min(this.bindingBytes, available, this.pageBytes) / stride));
+  aligned(bytes: number): number {
+    return Math.ceil(bytes / this.alignment) * this.alignment;
+  }
+
+  capacity(stride: number, available = this.pageBytes, fragmentStride = 0): number {
+    if (!this.alignment || !Number.isSafeInteger(stride) || stride <= 0 || stride % 4 ||
+        !Number.isSafeInteger(fragmentStride) || fragmentStride < 0 || fragmentStride % 4) return 0;
+    const bytes = Math.min(available, this.pageBytes);
+    if (!fragmentStride) return Math.max(0, Math.floor(Math.min(this.bindingBytes, bytes) / stride));
+    let low = 0, high = Math.max(0, Math.min(Math.floor(bytes / (stride + fragmentStride)),
+      Math.floor(this.bindingBytes / Math.max(stride, fragmentStride))));
+    while (low < high) {
+      const n = Math.ceil((low + high) / 2);
+      if (this.aligned(n * stride) + n * fragmentStride <= bytes) low = n;
+      else high = n - 1;
+    }
+    return low;
   }
 
   // Request up to double the current working set. Fulfillment cannot admit a
@@ -98,12 +127,12 @@ export class DrawRunStorage {
     }).finally(() => { this.growing = false; });
   }
 
-  available(stride: number, cutoff: number): number {
+  available(stride: number, cutoff: number, fragmentStride = 0): number {
     let page = this.pages[this.current];
-    let capacity = page ? this.capacity(stride, this.pageBytes - this.offset(page)) : 0;
+    let capacity = page ? this.capacity(stride, this.pageBytes - this.offset(page), fragmentStride) : 0;
     if (capacity < cutoff && (page = this.pages[this.current + 1])) {
       this.current++;
-      capacity = this.capacity(stride, this.pageBytes - this.offset(page));
+      capacity = this.capacity(stride, this.pageBytes - this.offset(page), fragmentStride);
     }
     if (capacity < cutoff) this.grow();
     return capacity >= cutoff ? capacity : 0;
@@ -114,16 +143,34 @@ export class DrawRunStorage {
   }
 
   private offset(page: Page): number {
-    return Math.ceil(page.used / this.alignment) * this.alignment;
+    return this.aligned(page.used);
   }
 
   reserve(size: number): StorageSlice | null {
     const page = this.pages[this.current];
     if (!page) return null;
     const offset = this.offset(page);
-    if (!Number.isSafeInteger(size) || size <= 0 || size % 4 || size > this.bindingBytes || size + offset > this.pageBytes) return null;
+    if (!this.fits(size, offset)) return null;
     page.used = offset + size;
     return { buffer: page.buffer, offset, size };
+  }
+
+  reserveBoth(vertexBytes: number, fragmentBytes: number): { vertex: StorageSlice; fragment: StorageSlice } | null {
+    const page = this.pages[this.current];
+    if (!page) return null;
+    const offset = this.offset(page);
+    const fragmentOffset = offset + this.aligned(vertexBytes);
+    if (!this.fits(vertexBytes, offset) || !this.fits(fragmentBytes, fragmentOffset)) return null;
+    page.used = fragmentOffset + fragmentBytes;
+    return {
+      vertex: { buffer: page.buffer, offset, size: vertexBytes },
+      fragment: { buffer: page.buffer, offset: fragmentOffset, size: fragmentBytes },
+    };
+  }
+
+  private fits(size: number, offset: number): boolean {
+    return this.alignment > 0 && Number.isSafeInteger(size) && size > 0 && size % 4 === 0 &&
+      size <= this.bindingBytes && offset + size <= this.pageBytes;
   }
 
   submitted(): void {

@@ -142,16 +142,16 @@ export class UniformArena {
     return group;
   }
 
-  /** Static vertex record range with only the original dynamic fragment offset. */
-  stageRun(layout: GPUBindGroupLayout, vertex: GPUBufferBinding, fragment: Uint8Array | null) {
+  /** Static record ranges, with a dynamic fragment uniform only on the V-only path. */
+  stageRun(layout: GPUBindGroupLayout, vertex: GPUBufferBinding, fragment: Uint8Array | GPUBufferBinding | null) {
     const entries: GPUBindGroupEntry[] = [{ binding: 0, resource: vertex }];
     let offsets: number[] = [];
-    if (fragment) {
+    if (fragment instanceof Uint8Array) {
       const size = Math.max(4, align(fragment.byteLength, 4));
       const page = this.stagePage(this.fragment, fragment, size, align(size, this.alignment));
       entries.push({ binding: 1, resource: { buffer: page.buffer, size } });
       offsets = [page.used - size];
-    }
+    } else if (fragment) entries.push({ binding: 1, resource: fragment });
     this.lastVertex = undefined;
     this.invalidateFragment();
     const group = this.device.createBindGroup({ layout, entries });

@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { DrawRunStorage, scopedOptional } from './draw-runs.js';
+import { DrawRunStorage, scopedOptional, supportsRunInterface } from './draw-runs.js';
 
 const settled = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 function fixture() {
@@ -59,4 +59,50 @@ it('pairs optional error scopes even on synchronous failures and suppresses late
   expect(destroy).toHaveBeenCalledOnce();
   expect(storage.available(16, 2)).toBe(0);
   expect(f.stack).toEqual([]);
+});
+
+it('packs 962 two-stage rows and compacts a short chunk into two disjoint static ranges', async () => {
+  const f = fixture();
+  f.device.limits.maxBufferSize = 256 * 1024;
+  f.device.limits.maxStorageBufferBindingSize = 256 * 1024;
+  const storage = new DrawRunStorage(f.gpu, undefined, size => ({ size }) as GPUBuffer, () => {}, () => true, () => {});
+  expect(storage.capacity(176, storage.pageBytes, 96)).toBe(962);
+  expect(storage.capacity(176, storage.pageBytes, 95)).toBe(0);
+  storage.grow();
+  await settled();
+  storage.grow();
+  await settled();
+  expect(storage.reserveBoth(963 * 176, 963 * 96)).toBeNull();
+  const full = storage.reserveBoth(962 * 176, 962 * 96)!;
+  expect(full.vertex).toMatchObject({ offset: 0, size: 169312 });
+  expect(full.fragment).toMatchObject({ buffer: full.vertex.buffer, offset: 169472, size: 92352 });
+  expect(storage.available(176, 16, 96)).toBe(962);
+  const short = storage.reserveBoth(3 * 176, 3 * 96)!;
+  expect(short.vertex.buffer).not.toBe(full.vertex.buffer);
+  expect(short.fragment).toMatchObject({ buffer: short.vertex.buffer, offset: 768, size: 288 });
+  storage.submitted();
+  expect(storage.reserveBoth(176, 96)?.vertex.buffer).toBe(full.vertex.buffer);
+});
+
+it('checks each binding cap independently and does not consume a failed reservation', async () => {
+  const f = fixture();
+  const storage = new DrawRunStorage(f.gpu, { bindingBytes: 64 }, size => ({ size }) as GPUBuffer, () => {}, () => true, () => {});
+  expect(storage.capacity(16, 2048, 32)).toBe(2);
+  expect(storage.capacity(16, 300, 32)).toBe(1);
+  storage.grow();
+  await settled();
+  expect(storage.reserveBoth(16, 68)).toBeNull();
+  expect(storage.reserveBoth(68, 16)).toBeNull();
+  expect(storage.reserveBoth(16, 32)).toMatchObject({ vertex: { offset: 0 }, fragment: { offset: 256 } });
+});
+
+it('rejects sparse out-of-range locations, builtin-reserved slots and legacy component overflow', () => {
+  const limits = (maxInterStageShaderVariables: number, maxInterStageShaderComponents?: number) =>
+    ({ maxInterStageShaderVariables, maxInterStageShaderComponents }) as unknown as GPUSupportedLimits;
+  const iface = { locationLimit: 6, variables: 4, components: 11 };
+  expect(supportsRunInterface(limits(6), iface)).toBe(true);
+  expect(supportsRunInterface(limits(5), iface)).toBe(false);
+  expect(supportsRunInterface(limits(6, 10), iface)).toBe(false);
+  expect(supportsRunInterface(limits(6, 11), iface)).toBe(true);
+  expect(supportsRunInterface(limits(6), { ...iface, variables: 7 })).toBe(false);
 });

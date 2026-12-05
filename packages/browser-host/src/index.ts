@@ -7,8 +7,8 @@ import { GeometryCache, VertexPrefixPlanner, vertexStreamKey } from './geometry-
 import type { VertexPrefix } from './geometry-cache.js';
 import { UniformArena } from './uniform-arena.js';
 import { ClearParameters } from './clear-parameters.js';
-import { DrawRunStorage, drawRunCutoff, drawRunTesting, drawRunWindowDraws, scopedOptional } from './draw-runs.js';
-import type { DrawRunTestOptions } from './draw-runs.js';
+import { DrawRunStorage, drawRunCutoff, drawRunTesting, drawRunWindowDraws, scopedOptional, supportsRunInterface } from './draw-runs.js';
+import type { DrawRunMode, DrawRunTestOptions } from './draw-runs.js';
 import { samplerKey } from './sampler-key.js';
 import type {
   AttributeSnapshot, RasterState, StencilFaceState, TargetSnapshot, TextureCopy, TextureParameters, TextureStorage,
@@ -257,7 +257,9 @@ interface DrawBindings extends GeometryBuffers {
   stencil: boolean;
 }
 
-interface ReadyRun { pipeline: GPURenderPipeline; layout: GPUBindGroupLayout; stride: number }
+interface ReadyRun {
+  pipeline: GPURenderPipeline; layout: GPUBindGroupLayout; stride: number; fragmentStride: number;
+}
 type RunPipeline = 'pending' | 'failed' | ReadyRun;
 
 interface RunSeed {
@@ -268,12 +270,14 @@ interface RunSeed {
   bindings: DrawBindings;
   resources: ProgramResources;
   streak: number;
+  varyingFragment?: boolean;
 }
 interface PendingRun {
   seed: RunSeed;
   variant: ReadyRun;
   capacity: number;
   data: Uint8Array<ArrayBuffer>;
+  fragmentStart: number;
   count: number;
 }
 
@@ -522,11 +526,18 @@ export class BrowserHost implements SemanticHost {
   private submittedDraws = 0;
   private runRequests = 0;
   private runLayoutActive = false;
-  private readonly runPipelines = new WeakMap<GPURenderPipeline, RunPipeline>();
+  private readonly runPipelines = {
+    vertex: new WeakMap<GPURenderPipeline, RunPipeline>(),
+    both: new WeakMap<GPURenderPipeline, RunPipeline>(),
+  };
   private readonly pipelineDescriptors = new WeakMap<GPURenderPipeline, GPURenderPipelineDescriptor>();
   private readonly runStorage: DrawRunStorage;
   private readonly runOptions: DrawRunTestOptions | undefined;
   private readonly runSlots: number;
+  private readonly runFragmentSlots: number;
+  private readonly runBoth: boolean;
+  private readonly runBulkMinRows: number;
+  private readonly runWindowDraws: number;
   private readonly runCutoff: number;
   private readonly passBindings: PassBindings = {
     uniformLayout: null, uniformGroup: null, uniformOffsetCount: 0, uniformOffset0: undefined, uniformOffset1: undefined,
@@ -646,6 +657,11 @@ export class BrowserHost implements SemanticHost {
     // An explicitly reported compatibility-stage zero must not use that fallback.
     this.runSlots = Math.min(this.limits.maxStorageBuffersInVertexStage ??
       this.limits.maxStorageBuffersPerShaderStage, this.runOptions?.storageSlots ?? Infinity);
+    this.runFragmentSlots = Math.min(this.limits.maxStorageBuffersInFragmentStage ??
+      this.limits.maxStorageBuffersPerShaderStage, this.runOptions?.fragmentStorageSlots ?? Infinity);
+    this.runBoth = this.runOptions?.twoStage ?? false;
+    this.runBulkMinRows = this.runOptions?.bulkMinRows ?? Infinity;
+    this.runWindowDraws = this.runOptions?.windowDraws ?? drawRunWindowDraws;
     this.runStorage = new DrawRunStorage(device, this.runOptions,
       size => this.allocateBuffer(size, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST),
       buffer => this.destroyBuffer(buffer), () => !this.disposed && !this.runsDiscarded,
@@ -1619,69 +1635,83 @@ export class BrowserHost implements SemanticHost {
     counters[reason] = (counters[reason] ?? 0) + 1;
   }
 
-  private requestDrawRun(seed: RunSeed): void {
+  private requestDrawRun(seed: RunSeed, mode: DrawRunMode): void {
     const { operation: { program }, bindings: { pipeline }, resources } = seed;
     const done = this.runOptions?.pipeline;
-    const variant = program.buildVertexRunVariant?.(program);
-    if (!variant) {
-      this.runPipelines.set(pipeline, 'failed');
-      this.runFallback('shader');
-      done?.('shader');
-      return;
-    }
+    const variants = this.runPipelines[mode];
+    const both = mode === 'both';
+    const reject = (reason: 'shader' | 'limits' | 'pipeline-budget') => {
+      variants.set(pipeline, 'failed');
+      this.runFallback(reason);
+      if (reason !== 'pipeline-budget') done?.(reason, mode);
+    };
+    if (both && !(this.runFragmentSlots >= 1)) { reject('limits'); return; }
+    const pair = both ? program.buildTwoStageRunVariant?.(program) : null;
+    const vertex = both ? pair?.vertex : program.buildVertexRunVariant?.(program);
+    if (!vertex) { reject('shader'); return; }
     const descriptor = this.pipelineDescriptors.get(pipeline);
     const l = this.limits;
     const fragment = program.fragmentUniformBufferSize;
+    const fragmentStride = pair?.fragment.stride ?? 0;
+    const uniformFragment = both ? 0 : fragment;
     const sampled = resources.sampledElements.length;
-    if (!descriptor || variant.stride !== program.vertexUniformBufferSize ||
-        this.runStorage.capacity(variant.stride) < this.runCutoff ||
+    if (!descriptor?.fragment || vertex.stride !== program.vertexUniformBufferSize ||
+        (both && (!pair || !fragmentStride || fragmentStride !== fragment || !supportsRunInterface(l, pair))) ||
+        this.runStorage.capacity(vertex.stride, this.runStorage.pageBytes, fragmentStride) < this.runCutoff ||
         l.maxBindGroups < 3 || l.maxBindingsPerBindGroup < Math.max(sampled * 2, fragment ? 2 : 1) ||
-        l.maxDynamicUniformBuffersPerPipelineLayout < (fragment ? 1 : 0) ||
-        l.maxUniformBuffersPerShaderStage < (fragment ? 2 : 1) ||
-        l.maxUniformBufferBindingSize < Math.max(fragment, program.driverUniformBufferSize) ||
+        l.maxDynamicUniformBuffersPerPipelineLayout < (uniformFragment ? 1 : 0) ||
+        l.maxUniformBuffersPerShaderStage < (uniformFragment ? 2 : 1) ||
+        l.maxUniformBufferBindingSize < Math.max(uniformFragment, program.driverUniformBufferSize) ||
         l.maxSamplersPerShaderStage < sampled || l.maxSampledTexturesPerShaderStage < sampled ||
-        seed.operation.attributes.length > Math.min(l.maxVertexBuffers, l.maxVertexAttributes)) {
-      this.runPipelines.set(pipeline, 'failed');
-      this.runFallback('limits');
-      done?.('limits');
+        seed.operation.attributes.length > Math.min(l.maxVertexBuffers, l.maxVertexAttributes) ||
+        3 + seed.operation.attributes.length > (l.maxBindGroupsPlusVertexBuffers ?? Infinity) ||
+        descriptor.vertex.buffers && [...descriptor.vertex.buffers].some(buffer => buffer &&
+          (buffer.arrayStride > l.maxVertexBufferArrayStride ||
+            [...buffer.attributes].some(attribute => attribute.shaderLocation >= l.maxVertexAttributes)))) {
+      reject('limits');
       return;
     }
-    // Bound optional work even when a long-running application creates an
-    // unbounded variety of pipeline states. Ordinary pipelines are unaffected.
-    if (this.runRequests >= 128) {
-      this.runPipelines.set(pipeline, 'failed');
-      this.runFallback('pipeline-budget');
-      return;
-    }
+    // Bound optional work even when an application creates many pipelines.
+    if (this.runRequests >= 128) { reject('pipeline-budget'); return; }
     this.runRequests++;
-    this.runPipelines.set(pipeline, 'pending');
+    variants.set(pipeline, 'pending');
     this.runStorage.grow();
     const generation = this.runGeneration;
+    const fragmentDescriptor = descriptor.fragment;
     void scopedOptional(this.device, () => {
       const layout = this.device.createBindGroupLayout({ entries: [
-        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage', minBindingSize: variant.stride } },
-        ...(fragment ? [{ binding: 1, visibility: GPUShaderStage.FRAGMENT,
-          buffer: { type: 'uniform' as const, hasDynamicOffset: true, minBindingSize: fragment } }] : []),
+        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage', minBindingSize: vertex.stride } },
+        ...(fragment ? [{ binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: both
+          ? { type: 'read-only-storage' as const, minBindingSize: fragmentStride }
+          : { type: 'uniform' as const, hasDynamicOffset: true, minBindingSize: fragment } }] : []),
       ] });
-      const module = this.device.createShaderModule({ code: variant.wgsl, label: 'Refral vertex draw run' });
-      const info = module.getCompilationInfo();
+      const module = this.device.createShaderModule({ code: vertex.wgsl, label: 'Refral vertex draw run' });
+      const info = [module.getCompilationInfo()];
+      let fragmentStage = fragmentDescriptor;
+      if (pair) {
+        const module = this.device.createShaderModule({ code: pair.fragment.wgsl, label: 'Refral fragment draw run' });
+        info.push(module.getCompilationInfo());
+        fragmentStage = { ...fragmentDescriptor, module, entryPoint: pair.fragment.entryPoint };
+      }
       const pending = this.device.createRenderPipelineAsync({ ...descriptor,
         layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout, resources.groups[1], resources.groups[2]] }),
-        vertex: { ...descriptor.vertex, module, entryPoint: variant.entryPoint } });
-      return Promise.all([pending, info]).then(([compiled, diagnostics]): ReadyRun | null =>
-        diagnostics.messages.some(message => message.type === 'error') ? null : { pipeline: compiled, layout, stride: variant.stride });
+        vertex: { ...descriptor.vertex, module, entryPoint: vertex.entryPoint }, fragment: fragmentStage });
+      return Promise.all([pending, ...info]).then(([compiled, ...diagnostics]): ReadyRun | null =>
+        diagnostics.some(info => info.messages.some(message => message.type === 'error'))
+          ? null : { pipeline: compiled, layout, stride: vertex.stride, fragmentStride });
     }).then(ready => {
       if (this.disposed || this.runGeneration !== generation) return;
-      this.runPipelines.set(pipeline, ready ?? 'failed');
+      variants.set(pipeline, ready ?? 'failed');
       if (ready) this.stats.pipelines++;
       else this.runFallback('pipeline');
-      done?.(ready ? 'ready' : 'failed');
+      done?.(ready ? 'ready' : 'failed', mode);
     });
   }
 
   orderedDrawBarrier(): void { this.flushDrawRun('mutation'); }
 
   discardDrawRun(): void {
+    if (this.runsDiscarded) return;
     this.pendingRun = this.runSeed = undefined;
     this.runsDiscarded = true;
     this.runWindow = false;
@@ -1693,11 +1723,11 @@ export class BrowserHost implements SemanticHost {
     this.pendingRun = undefined;
     if (reason !== 'capacity') this.runSeed = undefined;
     if (!run) return;
-    const { seed, variant, data, count } = run;
+    const { seed, variant, data, count, fragmentStart } = run;
     const { operation, target, pass, bindings } = seed;
     const fragment = operation.program.fragmentUniformBufferSize ? operation.fragmentUniforms : null;
     if (count >= this.runCutoff) {
-      if (this.emitDrawRun(seed, variant, data, 0, count)) return;
+      if (this.emitDrawRun(seed, variant, data, 0, count, fragmentStart)) return;
       this.runFallback('storage');
     } else this.runFallback('short');
     // The whole prefix is still unencoded. Replay its owned rows using the
@@ -1707,8 +1737,10 @@ export class BrowserHost implements SemanticHost {
     const layout = seed.resources.groups[0];
     for (let i = 0; i < count; i++) {
       const vertex = data.subarray(i * variant.stride, (i + 1) * variant.stride);
-      const group = this.uniforms.stage(layout, vertex, fragment, i !== 0);
-      const offsets = this.uniforms.dynamicOffsets(!!fragment);
+      const at = fragmentStart + i * variant.fragmentStride;
+      const rowFragment = variant.fragmentStride ? data.subarray(at, at + variant.fragmentStride) : fragment;
+      const group = this.uniforms.stage(layout, vertex, rowFragment, !variant.fragmentStride && i !== 0);
+      const offsets = this.uniforms.dynamicOffsets(!!rowFragment);
       if (!i) this.bindDrawState(pass, operation.state, target, bindings.pipeline, bindings, layout, group, offsets);
       else this.bindUniforms(pass, layout, group, offsets);
       if (operation.indices) pass.drawIndexed(operation.count, 1, operation.indices.offset / elementIndexBytes(operation.indices.type));
@@ -1718,23 +1750,35 @@ export class BrowserHost implements SemanticHost {
     this.stats.ordinaryDraws += count;
   }
 
-  private emitDrawRun(seed: RunSeed, variant: ReadyRun, data: Uint8Array, start: number, count: number): boolean {
+  private emitDrawRun(seed: RunSeed, variant: ReadyRun, data: Uint8Array, start: number, count: number,
+    fragmentStart = 0): boolean {
     const { operation, target, pass, bindings } = seed;
     const fragment = operation.program.fragmentUniformBufferSize ? operation.fragmentUniforms : null;
     const bytes = count * variant.stride;
-    let uniforms: ReturnType<UniformArena['stageRun']> | undefined;
+    const fragmentBytes = count * variant.fragmentStride;
+    let uniforms: ReturnType<UniformArena['stageRun']>;
     try {
-      const slice = this.runStorage.reserve(bytes);
-      if (!slice) return false;
-      uniforms = this.uniforms.stageRun(variant.layout, slice, fragment);
-      this.device.queue.writeBuffer(slice.buffer, slice.offset, data as Uint8Array<ArrayBuffer>, start, bytes);
+      if (fragmentBytes) {
+        const ranges = this.runStorage.reserveBoth(bytes, fragmentBytes);
+        if (!ranges) return false;
+        uniforms = this.uniforms.stageRun(variant.layout, ranges.vertex, ranges.fragment);
+        this.device.queue.writeBuffer(ranges.vertex.buffer, ranges.vertex.offset, data as Uint8Array<ArrayBuffer>, start, bytes);
+        this.completion.markIssued();
+        this.device.queue.writeBuffer(ranges.fragment.buffer, ranges.fragment.offset, data as Uint8Array<ArrayBuffer>,
+          fragmentStart, fragmentBytes);
+      } else {
+        const slice = this.runStorage.reserve(bytes);
+        if (!slice) return false;
+        uniforms = this.uniforms.stageRun(variant.layout, slice, fragment);
+        this.device.queue.writeBuffer(slice.buffer, slice.offset, data as Uint8Array<ArrayBuffer>, start, bytes);
+      }
       this.completion.markIssued();
     } catch {
-      this.runPipelines.set(bindings.pipeline, 'failed');
+      this.runPipelines[fragmentBytes ? 'both' : 'vertex'].set(bindings.pipeline, 'failed');
       return false;
     }
-    this.stats.uploadedBytes += bytes;
-    this.stats.runStorageBytes += bytes;
+    this.stats.uploadedBytes += bytes + fragmentBytes;
+    this.stats.runStorageBytes += bytes + fragmentBytes;
     this.useDrawLayout(true);
     this.bindDrawState(pass, operation.state, target, variant.pipeline, bindings, variant.layout, uniforms.group, uniforms.offsets);
     if (operation.indices) pass.drawIndexed(operation.count, count,
@@ -1761,8 +1805,10 @@ export class BrowserHost implements SemanticHost {
       target, pass, epoch: this.textureWriteEpoch, resources, streak: 1, bindings };
   }
 
-  private appendDrawRun(pending: PendingRun, vertex: Uint8Array): void {
-    pending.data.set(vertex, pending.count * pending.variant.stride);
+  private appendDrawRun(pending: PendingRun, operation: DrawOperation): void {
+    const { data, count, variant, fragmentStart } = pending;
+    data.set(operation.vertexUniforms, count * variant.stride);
+    if (variant.fragmentStride) data.set(operation.fragmentUniforms, fragmentStart + count * variant.fragmentStride);
     pending.count++;
     this.stats.draws++;
     this.defaultDirty = true;
@@ -1789,7 +1835,7 @@ export class BrowserHost implements SemanticHost {
     const target = this.resolveTarget(snapshot);
     const total = extraCount + 1;
     let emitted = 0;
-    if (this.runWindow && !this.runsDiscarded && this.runOptions?.mode !== 'ordinary' && this.runSlots >= 1 &&
+    if ((this.runWindow || total >= this.runBulkMinRows) && !this.runsDiscarded && this.runOptions?.mode !== 'ordinary' && this.runSlots >= 1 &&
         operation.mode === GL.TRIANGLES && target === this.defaultTarget && operation.count > 0 &&
         (!indices || operation.attributes.length > 0) && program.buildVertexRunVariant &&
         stride === program.vertexUniformBufferSize && operation.vertexUniforms.byteLength === stride &&
@@ -1797,8 +1843,8 @@ export class BrowserHost implements SemanticHost {
       const { draw: bindings, resources } = this.prepareDraw(operation, target, false, false, false, false);
       const pass = this.beginPass(target);
       const seed: RunSeed = { operation, target, pass, bindings, resources, epoch: this.textureWriteEpoch, streak: total };
-      const variant = this.runPipelines.get(bindings.pipeline);
-      if (!variant) this.requestDrawRun(seed);
+      const variant = this.runPipelines.vertex.get(bindings.pipeline);
+      if (!variant) this.requestDrawRun(seed, 'vertex');
       else if (typeof variant !== 'string') {
         while (total - emitted >= this.runCutoff) {
           const capacity = this.runStorage.available(stride, this.runCutoff);
@@ -1859,7 +1905,7 @@ export class BrowserHost implements SemanticHost {
         (operation.textures !== prior.textures && (operation.textures.length || prior.textures.length)) ||
         operation.vertexUniforms.byteLength !== pending.variant.stride ||
         operation.fragmentUniforms.byteLength !== prior.fragmentUniforms.byteLength ||
-        (prior.fragmentUniforms.byteLength && !operation.fragmentUniformUnchanged)) return false;
+        (!pending.variant.fragmentStride && prior.fragmentUniforms.byteLength && !operation.fragmentUniformUnchanged)) return false;
 
     // Identity proves both the match and the original clipping result, not
     // that the canvas is still current. Keep synchronous observation. Only
@@ -1868,7 +1914,7 @@ export class BrowserHost implements SemanticHost {
     else if (this.sizeObserver && this.batchReplayDepth === 0 && !this.replayingBeforeResize) this.pollCanvasSize();
     // An observation can flush the old run or replay other draws.
     if (this.pendingRun !== pending) return false;
-    this.appendDrawRun(pending, operation.vertexUniforms);
+    this.appendDrawRun(pending, operation);
     return true;
   }
 
@@ -1897,10 +1943,19 @@ export class BrowserHost implements SemanticHost {
       program.vertexUniformBufferSize !== 0 && operation.vertexUniforms.byteLength === program.vertexUniformBufferSize &&
       operation.fragmentUniforms.byteLength === program.fragmentUniformBufferSize;
     const seed = this.runSeed;
-    if (eligible && seed && seed.target === target && seed.pass === this.pass && seed.epoch === this.textureWriteEpoch &&
-        seed.operation.program === program && sameRunGeometry(seed.operation, operation) &&
-        sameSnapshot(seed.operation.state, operation.state) &&
-        sameTextureBindings(seed.operation.textures, operation.textures) && sameFragment(seed.operation, operation)) {
+    const structural = eligible && seed && seed.target === target && seed.pass === this.pass && seed.epoch === this.textureWriteEpoch &&
+      seed.operation.program === program && sameRunGeometry(seed.operation, operation) &&
+      sameSnapshot(seed.operation.state, operation.state) && sameTextureBindings(seed.operation.textures, operation.textures);
+    const equalFragment = structural && !seed.varyingFragment && sameFragment(seed.operation, operation);
+    const canPromote = this.runBoth && !!program.buildTwoStageRunVariant && program.fragmentUniformBufferSize > 0 &&
+      !operation.state.blend && !operation.state.stencilTest;
+    if (structural && (equalFragment || canPromote)) {
+      if (!equalFragment && !seed.varyingFragment) {
+        // Commit the constant-F prefix before switching layouts. The seed was
+        // already encoded and remains the structural anchor, not a staged row.
+        this.flushDrawRun('capacity');
+        seed.varyingFragment = true;
+      }
       this.runMisses = 0;
       this.nextRunBackoff = initialRunBackoff;
       // Batch reference objects are scoped to one Rust reply. Re-anchor only
@@ -1912,20 +1967,22 @@ export class BrowserHost implements SemanticHost {
       if (seed.operation.textures !== operation.textures) seed.operation.textures = operation.textures;
       let pending = this.pendingRun;
       if (!pending) {
-        const variant = this.runPipelines.get(seed.bindings.pipeline);
+        const mode: DrawRunMode = seed.varyingFragment ? 'both' : 'vertex';
+        const variant = this.runPipelines[mode].get(seed.bindings.pipeline);
         if (variant && typeof variant !== 'string') {
-          const capacity = this.runStorage.available(variant.stride, this.runCutoff);
+          const capacity = this.runStorage.available(variant.stride, this.runCutoff, variant.fragmentStride);
           if (capacity) {
             try {
-              this.pendingRun = pending = { seed, variant, capacity, data: this.runStorage.staging(), count: 0 };
+              this.pendingRun = pending = { seed, variant, capacity, data: this.runStorage.staging(), count: 0,
+                fragmentStart: variant.fragmentStride ? this.runStorage.aligned(capacity * variant.stride) : 0 };
             } catch { this.runFallback('staging'); }
           }
         } else if (!variant && ++seed.streak >= (this.runOptions?.mode === 'ready' ? 2 : this.runCutoff)) {
-          this.requestDrawRun(seed);
+          this.requestDrawRun(seed, mode);
         }
       }
       if (pending) {
-        this.appendDrawRun(pending, operation.vertexUniforms);
+        this.appendDrawRun(pending, operation);
         return;
       }
       this.encodeSingleDraw(operation, target);
@@ -2437,7 +2494,7 @@ export class BrowserHost implements SemanticHost {
       // a busy window, require a same-key streak before requesting a variant.
       const draws = this.stats.draws;
       this.runWindow = !this.runsDiscarded && this.runOptions?.mode !== 'ordinary' &&
-        (this.runOptions?.mode === 'ready' || draws - this.submittedDraws >= drawRunWindowDraws);
+        (this.runOptions?.mode === 'ready' || draws - this.submittedDraws >= this.runWindowDraws);
       this.runMisses = this.runBackoff = 0;
       this.nextRunBackoff = initialRunBackoff;
       this.submittedDraws = draws;
@@ -2498,6 +2555,7 @@ export class BrowserHost implements SemanticHost {
 
   private releaseLostRetirements(): void {
     this.deviceLost = true;
+    this.discardDrawRun();
     this.releaseRetirements(this.retirementId);
     for (const buffer of this.transientBuffers) this.destroyBuffer(buffer);
     this.transientBuffers.clear();

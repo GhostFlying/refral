@@ -59,7 +59,8 @@ function fixture(float32Filterable = true, canvas: object = { width: 4, height: 
   const device = {
     lost: loss.promise, features, limits: { maxBufferSize: 1 << 24, maxTextureDimension2D: 1024,
       minUniformBufferOffsetAlignment: 256, maxUniformBufferBindingSize: 65536,
-      maxStorageBuffersInVertexStage: 1, maxStorageBufferBindingSize: 65536, minStorageBufferOffsetAlignment: 256,
+      maxStorageBuffersInVertexStage: 1, maxStorageBuffersInFragmentStage: 1, maxStorageBuffersPerShaderStage: 8,
+      maxInterStageShaderVariables: 16, maxVertexBufferArrayStride: 2048, maxStorageBufferBindingSize: 65536, minStorageBufferOffsetAlignment: 256,
       maxBindGroups: 4, maxBindingsPerBindGroup: 16, maxDynamicUniformBuffersPerPipelineLayout: 8,
       maxUniformBuffersPerShaderStage: 8, maxSamplersPerShaderStage: 16, maxSampledTexturesPerShaderStage: 16,
       maxVertexBuffers: 8, maxVertexAttributes: 16 },
@@ -69,7 +70,7 @@ function fixture(float32Filterable = true, canvas: object = { width: 4, height: 
     createBuffer: vi.fn(({ size }: GPUBufferDescriptor) => ({ size, destroy: vi.fn() })),
     createBindGroup, createBindGroupLayout: vi.fn((descriptor: GPUBindGroupLayoutDescriptor) => ({ descriptor })),
     createPipelineLayout: vi.fn((descriptor: GPUPipelineLayoutDescriptor) => ({ descriptor })),
-    createShaderModule: vi.fn(() => ({ getCompilationInfo: vi.fn(async () => ({ messages: [] })) })),
+    createShaderModule: vi.fn((_descriptor: GPUShaderModuleDescriptor) => ({ getCompilationInfo: vi.fn(async () => ({ messages: [] })) })),
     pushErrorScope: vi.fn(), popErrorScope: vi.fn(async (): Promise<GPUError | null> => null),
     createRenderPipelineAsync: vi.fn(async (_descriptor: GPURenderPipelineDescriptor) => ({ instanced: true })) ,
     createRenderPipeline: vi.fn((_descriptor: GPURenderPipelineDescriptor) => ({ getBindGroupLayout: () => ({}) })), createSampler: vi.fn(() => ({})),
@@ -1283,4 +1284,134 @@ it('recovers the shortest warm capacity after clear, including duplicates, witho
   expect(get.mock.results[1]!.value).toBeUndefined();
   expect(host['coveringGeometry']).toBeNull();
   expect(host['residentGeometry']?.vertexBuffers[0]).not.toBe(grown.vertexBuffers[0]);
+});
+
+function pairedOperation(): DrawOperation {
+  return { ...operation(), program: {
+    ...certified(), buildTwoStageRunVariant: () => ({
+      vertex: { wgsl: 'vertex run', entryPoint: 'vs', stride: 16 },
+      fragment: { wgsl: 'fragment run', entryPoint: 'fs', stride: 16 },
+      location: 0, locationLimit: 1, variables: 1, components: 1,
+    }),
+  }, fragmentUniforms: new Uint8Array(16) };
+}
+
+it('promotes on a varying fragment streak, snapshots both rows and falls back once after a fused prefix', async () => {
+  const verdict = deferred<string>();
+  const { host, device, pass } = fixture(true, undefined, { mode: 'ready', twoStage: true, cutoff: 2, bindingBytes: 32,
+    pipeline: (status, mode) => { if (mode === 'both') verdict.resolve(status); } });
+  const op = pairedOperation();
+  const stage = host['uniforms'].stage.bind(host['uniforms']);
+  const ordinary = vi.spyOn(host['uniforms'], 'stage');
+  const vertex = new Uint8Array(16), fragment = new Uint8Array(16);
+  const row = (i: number) => {
+    vertex.fill(i);
+    fragment.fill(i + 100);
+    host.draw({ ...op, vertexUniforms: vertex, fragmentUniforms: fragment });
+    vertex.fill(0xff);
+    fragment.fill(0xff);
+  };
+  row(1); row(2);
+  expect(await verdict.promise).toBe('ready');
+  expect(device.createRenderPipelineAsync).toHaveBeenCalledOnce();
+  expect(ordinary).toHaveBeenCalledTimes(2);
+  const replayed: number[][] = [];
+  ordinary.mockImplementation((layout, v, f, ...rest) => {
+    replayed.push([v[0]!, f![0]!]);
+    return stage(layout, v, f, ...rest);
+  });
+  let pairs = 0;
+  device.createBindGroup.mockImplementation(descriptor => {
+    if (Array.from(descriptor.entries).filter(entry => 'offset' in entry.resource).length === 2 && ++pairs === 2)
+      throw Error('second two-stage group allocation failed');
+    return { descriptor };
+  });
+  row(3); row(4); row(5); row(6); row(7);
+  host.flush();
+  expect(replayed).toEqual([[5, 105], [6, 106], [7, 107]]);
+  expect(pass.draw.mock.calls.filter(args => args.length > 1)).toEqual([
+    [3, 1, 0], [3, 1, 0], [3, 2, 0, 0], [3, 1, 0], [3, 1, 0], [3, 1, 0],
+  ]);
+  expect(host.stats).toMatchObject({ draws: 7, fusedDraws: 2, physicalDraws: 6, runStorageBytes: 64 });
+  expect(host.drawRunFallbacks.storage).toBe(1);
+  expect(device.createShaderModule.mock.calls.map(([descriptor]) => descriptor.code))
+    .toEqual(['', '', 'vertex run', 'fragment run', expect.any(String)]);
+  expect(device.popErrorScope.mock.calls).toHaveLength(device.pushErrorScope.mock.calls.length);
+  await host.dispose();
+  expect(host.stats.allocatedBufferBytes).toBe(0);
+});
+
+it.each(['fragment slots', 'binding cap', 'validation', 'oom', 'module diagnostics', 'lost'] as const)(
+  'leaves V-only independent when the two-stage verdict is %s', async failure => {
+    const settled = deferred<string>();
+    const reports: string[] = [];
+    const { host, device, pass, loss } = fixture(true, undefined, {
+      mode: 'ready', twoStage: true, cutoff: 2,
+      ...(failure === 'binding cap' ? { bindingBytes: 32, pageBytes: 272 } : {}),
+      pipeline: (status, mode) => {
+        reports.push(`${mode}:${status}`);
+        if (mode === 'both') settled.resolve(status);
+      },
+    });
+    const op = pairedOperation();
+    host.draw(op); host.draw(op);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(reports).toEqual(['vertex:ready']);
+    if (failure === 'fragment slots') {
+      // Device limits are captured when making the host (including an explicit 0).
+      const limitedFixture = fixture(true, undefined, { mode: 'ready', twoStage: true, cutoff: 2,
+        pipeline: (status, mode) => reports.push(`${mode}:${status}`) });
+      limitedFixture.device.limits.maxStorageBuffersInFragmentStage = 0;
+      const limited = limitedFixture.createHost();
+      limited.draw(op);
+      limited.draw({ ...op, fragmentUniforms: new Uint8Array(16).fill(1) });
+      expect(reports).toEqual(['vertex:ready', 'both:limits']);
+      expect(limitedFixture.device.createRenderPipelineAsync).not.toHaveBeenCalled();
+      await limited.dispose(); await limitedFixture.host.dispose(); await host.dispose();
+      return;
+    }
+    if (failure === 'validation' || failure === 'oom') {
+      // Two scopes validate newly requested pool pages before the pipeline.
+      device.popErrorScope.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+      if (failure === 'oom') device.popErrorScope.mockResolvedValueOnce(null);
+      device.popErrorScope.mockResolvedValueOnce({ message: failure });
+    }
+    if (failure === 'module diagnostics') {
+      device.createShaderModule
+        .mockImplementationOnce(() => ({ getCompilationInfo: vi.fn(async () => ({ messages: [] })) }))
+        .mockImplementationOnce(() => ({
+          getCompilationInfo: vi.fn(async () => ({ messages: [{ type: 'error' }] as never[] })),
+        }));
+    }
+    const pending = deferred<{ instanced: boolean }>();
+    if (failure === 'lost') device.createRenderPipelineAsync.mockReturnValueOnce(pending.promise);
+    host.draw({ ...op, fragmentUniforms: new Uint8Array(16).fill(1) });
+    if (failure === 'lost') {
+      loss.resolve();
+      pending.resolve({ instanced: true });
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(reports).toEqual(['vertex:ready']);
+    } else {
+      expect(await settled.promise).toBe(failure === 'binding cap' ? 'limits' : 'failed');
+      host.flush();
+      host.draw(op); host.draw(op); host.draw(op); host.flush();
+      expect(pass.draw.mock.calls).toContainEqual([3, 2, 0, 0]);
+    }
+    expect(device.popErrorScope.mock.calls).toHaveLength(device.pushErrorScope.mock.calls.length);
+    expect(host.errors).toEqual([]);
+    await host.dispose();
+  });
+
+it('admits only the configured validated bulk length outside the ordinary predictor window', async () => {
+  const ready = deferred<string>();
+  const { host, device } = fixture(true, undefined, { bulkMinRows: 64, pipeline: ready.resolve });
+  const op = { ...operation(), program: certified(0) };
+  host.drawRun(op, new Uint8Array(62 * 16), 16, 62);
+  expect(device.createRenderPipelineAsync).not.toHaveBeenCalled();
+  host.drawRun(op, new Uint8Array(63 * 16), 16, 63);
+  expect(await ready.promise).toBe('ready');
+  host.flush();
+  host.drawRun(op, new Uint8Array(63 * 16), 16, 63);
+  expect(host.stats).toMatchObject({ draws: 191, fusedDraws: 64, physicalDraws: 128 });
+  await host.dispose();
 });

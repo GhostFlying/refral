@@ -806,3 +806,192 @@ fn borrowed_uniform_words_preserve_packing_and_validation_precedence() {
     core.set_uniform_typed(Some(stale), Matrix2, true, UniformInput::ListWords(&[]));
     assert_eq!(core.get_error(), NO_ERROR);
 }
+
+#[test]
+fn scalar_and_vec3_descriptors_preserve_stage_offsets_and_array_truncation() {
+    use UniformSetter::*;
+    use UniformWidth::*;
+    let (mut core, program, _, _, stale, _) = scene();
+    let mut layout = layout();
+    let mut scalar = uniform_info("scalar", FLOAT, 1, 0, 0, 0);
+    scalar.fragment_offset = Some(12);
+    let mut vector = uniform_info("vector[0]", FLOAT_VEC3, 2, 16, 16, 0);
+    vector.fragment_offset = Some(32);
+    layout.uniforms = vec![scalar, vector];
+    layout.vertex_bytes = 48;
+    layout.fragment_bytes = 64;
+    install_layout(&mut core, program, layout);
+    let [scalar, first, second] = ["scalar", "vector[0]", "vector[1]"]
+        .map(|name| handle(core.render_invoke("getUniformLocation", &[h(program), s(name)])));
+    let foreign = ObjectHandle {
+        context_id: core.context_id + 1,
+        ..scalar
+    };
+    for (location, error) in [
+        (None, NO_ERROR),
+        (Some(stale), INVALID_OPERATION),
+        (Some(foreign), INVALID_OPERATION),
+    ] {
+        core.set_uniform_typed(location, Float(One), false, UniformInput::Scalar([99.0; 4]));
+        assert_eq!(core.get_error(), error);
+    }
+    core.set_uniform_typed(
+        Some(scalar),
+        Float(One),
+        false,
+        UniformInput::Scalar([-0.0; 4]),
+    );
+    core.set_uniform_typed(
+        Some(first),
+        FloatList(Three),
+        false,
+        UniformInput::Floats(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+    );
+    let words = [-0.0_f32, f32::NAN, f32::INFINITY, 8.0, 9.0, 10.0].map(f32::to_le_bytes);
+    core.set_uniform_typed(
+        Some(second),
+        FloatList(Three),
+        false,
+        UniformInput::ListWords(&words),
+    );
+    core.set_uniform_typed(
+        Some(second),
+        IntList(Three),
+        false,
+        UniformInput::ListWords(&words),
+    );
+    assert_eq!(core.get_error(), INVALID_OPERATION);
+    core.set_uniform_typed(
+        Some(first),
+        FloatList(Three),
+        false,
+        UniformInput::ListWords(&words[..4]),
+    );
+    assert_eq!(core.get_error(), INVALID_VALUE);
+    let Reply::Floats(value) = core.render_invoke("getUniform", &[h(program), h(second)]) else {
+        panic!()
+    };
+    assert_eq!(value[0].to_bits(), (-0.0_f32).to_bits());
+    assert!(value[1].is_nan());
+    assert_eq!(value[2], f32::INFINITY);
+    let snapshot = draw(&mut core);
+    for (bytes, scalar, array) in [
+        (snapshot.vertex_uniforms, 0, 16),
+        (snapshot.fragment_uniforms, 12, 32),
+    ] {
+        assert_eq!(&bytes[scalar..scalar + 4], &(-0.0_f32).to_le_bytes());
+        assert_eq!(
+            &bytes[array..array + 12],
+            [1.0_f32, 2.0, 3.0].map(f32::to_le_bytes).as_flattened()
+        );
+        assert_eq!(&bytes[array + 12..array + 16], &[0; 4]);
+        assert_eq!(&bytes[array + 16..array + 28], words[..3].as_flattened());
+    }
+    core.render_invoke("useProgram", &[Argument::Null]);
+    core.set_uniform_typed(
+        Some(scalar),
+        Float(One),
+        false,
+        UniformInput::Scalar([1.0; 4]),
+    );
+    assert_eq!(core.get_error(), INVALID_OPERATION);
+}
+
+#[test]
+fn geometry_proof_rechecks_ranges_and_mutated_storage() {
+    let (mut core, program, _, _, _, buffer) = scene();
+    let index = core.create_buffer().unwrap();
+    core.bind_buffer(ELEMENT_ARRAY_BUFFER, Some(index));
+    core.buffer_data_bytes(ELEMENT_ARRAY_BUFFER, &[0, 1, 2, 3], STATIC_DRAW);
+    let mut scratch = Vec::new();
+    let draw = |core: &mut ContextCore, count, previous, scratch: &mut Vec<_>| {
+        core.plan_draw(
+            true,
+            [4.0, count, 0x1401 as f64, 0.0],
+            None,
+            previous,
+            scratch,
+        )
+    };
+    let first = draw(&mut core, 3.0, None, &mut scratch).unwrap();
+    let previous = Some((first.geometry_key, first.snapshot.indices));
+    assert_eq!(first.snapshot.attributes.len(), 1);
+    let hit = draw(&mut core, 2.0, previous, &mut scratch).unwrap();
+    assert!(hit.geometry_hit);
+    assert!(hit.snapshot.attributes.is_empty());
+    assert_eq!(hit.snapshot.vertex_count, 2);
+    assert!(draw(&mut core, 4.0, previous, &mut scratch).is_none());
+    assert_eq!(core.get_error(), INVALID_OPERATION);
+    core.buffer_sub_data(ELEMENT_ARRAY_BUFFER, 0.0, &[3]);
+    assert!(draw(&mut core, 2.0, previous, &mut scratch).is_none());
+    assert_eq!(core.get_error(), INVALID_OPERATION);
+    core.buffer_sub_data(ELEMENT_ARRAY_BUFFER, 0.0, &[0]);
+    core.buffer_data_size(ARRAY_BUFFER, 8.0, STATIC_DRAW);
+    assert!(draw(&mut core, 3.0, previous, &mut scratch).is_none());
+    assert_eq!(core.get_error(), INVALID_OPERATION);
+    core.buffer_data_size(ARRAY_BUFFER, 32.0, STATIC_DRAW);
+    let restored = draw(&mut core, 3.0, previous, &mut scratch).unwrap();
+    assert!(!restored.geometry_hit);
+    assert_ne!(restored.snapshot.indices, first.snapshot.indices);
+    assert_ne!(
+        restored.snapshot.attributes[0].data,
+        first.snapshot.attributes[0].data
+    );
+    link(&mut core, program, 44, true);
+    let relinked = draw(
+        &mut core,
+        3.0,
+        Some((restored.geometry_key, restored.snapshot.indices)),
+        &mut scratch,
+    )
+    .unwrap();
+    assert!(!relinked.geometry_hit);
+    assert_eq!(relinked.snapshot.artifact_id, 44);
+    core.delete_buffer(Some(buffer));
+    assert!(draw(&mut core, 3.0, previous, &mut scratch).is_none());
+    assert_eq!(core.get_error(), INVALID_OPERATION);
+    core.render_invoke("disableVertexAttribArray", &[n(0.0)]);
+    core.render_invoke("vertexAttrib4f", &[n(0.0), n(-0.0), n(2.0), n(3.0), n(4.0)]);
+    let constant = draw(&mut core, 3.0, previous, &mut scratch).unwrap();
+    assert_eq!(
+        constant.snapshot.attributes[0].constant[0].to_bits(),
+        (-0.0_f32).to_bits()
+    );
+    assert!(constant.snapshot.attributes[0].data.is_none());
+}
+
+#[test]
+fn cached_geometry_preserves_missing_buffer_target_and_stencil_precedence() {
+    let (mut core, _, _, _, _, _) = scene();
+    core.configure_context_attributes(true, true, true);
+    let index = core.create_buffer().unwrap();
+    core.bind_buffer(ELEMENT_ARRAY_BUFFER, Some(index));
+    core.buffer_data_bytes(ELEMENT_ARRAY_BUFFER, &[0, 1, 2, 3], STATIC_DRAW);
+    let draw = |core: &mut ContextCore, count| {
+        core.plan_draw(
+            true,
+            [4.0, count, 0x1401 as f64, 0.0],
+            None,
+            None,
+            &mut Vec::new(),
+        )
+    };
+    assert!(draw(&mut core, 3.0).is_some());
+    let framebuffer = handle(core.render_invoke("createFramebuffer", &[]));
+    core.render_invoke("bindFramebuffer", &[n(0x8d40 as f64), h(framebuffer)]);
+    assert!(draw(&mut core, 4.0).is_none()); // Incomplete target wins over vertex range.
+    assert_eq!(core.get_error(), INVALID_FRAMEBUFFER_OPERATION);
+    core.render_invoke("enableVertexAttribArray", &[n(1.0)]);
+    assert!(draw(&mut core, 4.0).is_none()); // Even an inactive attribute must be backed.
+    assert_eq!(core.get_error(), INVALID_OPERATION);
+    core.render_invoke("disableVertexAttribArray", &[n(1.0)]);
+    core.render_invoke("bindFramebuffer", &[n(0x8d40 as f64), Argument::Null]);
+    assert!(draw(&mut core, 3.0).is_some());
+    core.render_invoke("enable", &[n(0x0b90 as f64)]);
+    core.render_invoke("stencilMaskSeparate", &[n(0x0404 as f64), n(0.0)]);
+    assert!(draw(&mut core, 2.0).is_none());
+    assert_eq!(core.get_error(), INVALID_OPERATION);
+    // Stencil rejection precedes the index walk, retaining the previous exact range.
+    let storage = core.slots[index.slot as usize - 1].buffer.as_ref().unwrap();
+    assert_eq!(storage.last_index_range.as_ref().unwrap().range, 0..3);
+}

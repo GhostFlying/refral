@@ -16,6 +16,10 @@ pub(crate) struct VertexArrays {
 }
 
 impl VertexArrays {
+    pub(super) fn bound(&self) -> Option<ObjectHandle> {
+        self.bound
+    }
+
     pub(crate) fn current(&self) -> &VertexArray {
         match self.bound {
             Some(handle) => self.slots[handle.slot as usize - 1].value.as_ref().unwrap(),
@@ -70,6 +74,7 @@ impl ContextCore {
                 )
             }
             "bindVertexArrayOES" => {
+                let previous = arrays.bound;
                 if let Some(h) = handle {
                     if let Some(i) = slot_index(&arrays.slots, h, kind, self.context_id) {
                         arrays.slots[i].value.as_mut().unwrap().bound_once = true;
@@ -81,6 +86,9 @@ impl ContextCore {
                 } else {
                     arrays.bound = None;
                 }
+                if previous != arrays.bound {
+                    self.render.invalidate_geometry();
+                }
                 Reply::Boolean(true)
             }
             "deleteVertexArrayOES" => {
@@ -90,6 +98,7 @@ impl ContextCore {
                             arrays.bound = None;
                         }
                         let array = arrays.slots[i].value.take().unwrap();
+                        self.render.invalidate_geometry();
                         self.replace_vertex_reference(array.element, None);
                         for attribute in array.attributes {
                             self.replace_vertex_reference(attribute.buffer, None);

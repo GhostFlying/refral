@@ -188,6 +188,7 @@ pub struct LinkRequest {
     pub fragment_artifact: Option<u32>,
     pub bindings: Vec<(String, u32)>,
 }
+#[derive(Clone, Copy)]
 pub struct AttributeDraw {
     pub location: u32,
     pub shader_type: u32,
@@ -261,6 +262,7 @@ struct Executable {
     layout: ProgramLayout,
     vertex_inputs: Vec<(u32, u32)>,
     values: Vec<Vec<u32>>,
+    uniform_writes: Vec<uniforms::UniformWrite>,
     vertex: Vec<u8>,
     fragment: Vec<u8>,
     sampler_units_valid: Cell<Option<bool>>,
@@ -317,6 +319,33 @@ impl Default for VertexAttribute {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct GeometryKey {
+    vao: Option<ObjectHandle>,
+    program: ObjectHandle,
+    link_generation: u64,
+    revision: u64,
+}
+
+type DrawIndices = Option<(BufferMetadata, u32, usize)>;
+
+#[derive(Default)]
+struct GeometryPlan {
+    key: Option<GeometryKey>,
+    has_missing_enabled_buffer: bool,
+    has_enabled_active_input: bool,
+    attributes: Vec<AttributeDraw>,
+    // None until all enabled streams have live storage metadata.
+    min_addressable_vertices: Option<usize>,
+}
+
+pub struct PlannedDraw {
+    pub snapshot: DrawSnapshot<()>,
+    pub texture_hit: bool,
+    pub geometry_key: GeometryKey,
+    pub geometry_hit: bool,
+}
+
 pub(crate) struct RenderState {
     shaders: Vec<RenderSlot<Shader>>,
     programs: Vec<RenderSlot<Program>>,
@@ -324,6 +353,8 @@ pub(crate) struct RenderState {
     current: Option<ObjectHandle>,
     pub(crate) arrays: vertex_arrays::VertexArrays,
     constants: [[f32; 4]; 16],
+    geometry_revision: u64,
+    geometry: GeometryPlan,
     surface: [u32; 2],
     raster: RasterState,
     dither: bool,
@@ -353,6 +384,13 @@ pub(crate) struct RenderState {
     releases: Vec<u32>,
     attribute_limit: usize,
 }
+impl RenderState {
+    pub(crate) fn invalidate_geometry(&mut self) {
+        self.geometry_revision = self.geometry_revision.wrapping_add(1);
+        self.geometry.key = None;
+    }
+}
+
 impl Default for RenderState {
     fn default() -> Self {
         Self {
@@ -362,6 +400,8 @@ impl Default for RenderState {
             current: None,
             arrays: vertex_arrays::VertexArrays::default(),
             constants: [[0.0, 0.0, 0.0, 1.0]; 16],
+            geometry_revision: 0,
+            geometry: GeometryPlan::default(),
             surface: [0, 0],
             raster: RasterState::default(),
             dither: true,
@@ -493,6 +533,7 @@ impl ContextCore {
     }
     pub fn configure_attribute_limit(&mut self, limit: usize) {
         self.render.attribute_limit = limit.min(16);
+        self.render.invalidate_geometry();
     }
     pub fn take_artifact_releases(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.render.releases)
@@ -679,6 +720,7 @@ impl ContextCore {
         let Some(request_id) = self.next_request() else {
             return Reply::Null;
         };
+        self.render.invalidate_geometry();
         let program = self.render.programs[index].value.as_mut().unwrap();
         if program.link_generation == MAX_SAFE_VERSION {
             self.record_error(OUT_OF_MEMORY);
@@ -799,19 +841,23 @@ impl ContextCore {
             }
         }
         let mut values = Vec::new();
-        if values
-            .try_reserve_exact(layout.uniforms.len() + layout.samplers.len())
-            .is_err()
+        let mut uniform_writes = Vec::new();
+        let slots = layout.uniforms.len() + layout.samplers.len();
+        if values.try_reserve_exact(slots).is_err()
+            || uniform_writes.try_reserve_exact(slots).is_err()
         {
             self.record_error(OUT_OF_MEMORY);
             return None;
         }
         for uniform in &layout.uniforms {
             let count = components(uniform.active.ty).checked_mul(uniform.active.size as usize)?;
-            if !uniforms::validate_layout(uniform, layout.vertex_bytes, layout.fragment_bytes) {
+            let Some(write) =
+                uniforms::UniformWrite::new(uniform, layout.vertex_bytes, layout.fragment_bytes)
+            else {
                 self.record_error(INVALID_OPERATION);
                 return None;
-            }
+            };
+            uniform_writes.push(write);
             let mut data = Vec::new();
             if data.try_reserve_exact(count).is_err() {
                 self.record_error(OUT_OF_MEMORY);
@@ -821,6 +867,7 @@ impl ContextCore {
             values.push(data);
         }
         for sampler in &layout.samplers {
+            uniform_writes.push(uniforms::UniformWrite::sampler(sampler));
             let mut data = Vec::new();
             if data.try_reserve_exact(sampler.size as usize).is_err() {
                 self.record_error(OUT_OF_MEMORY);
@@ -842,6 +889,7 @@ impl ContextCore {
             layout,
             vertex_inputs,
             values,
+            uniform_writes,
             vertex,
             fragment,
             sampler_units_valid: Cell::new(None),
@@ -1156,6 +1204,9 @@ impl ContextCore {
                 }
                 let previous = self.render.current;
                 self.render.current = arg(0).handle();
+                if previous != self.render.current {
+                    self.render.invalidate_geometry();
+                }
                 if let Some(previous) = previous {
                     if self.render.current != Some(previous) {
                         if let Some(index) = slot_index(
@@ -1263,6 +1314,7 @@ impl ContextCore {
                 if (arg(0).number() as usize) < self.render.attribute_limit {
                     self.render.arrays.current_mut().attributes[arg(0).number() as usize].enabled =
                         operation == "enableVertexAttribArray";
+                    self.render.invalidate_geometry();
                 } else {
                     self.record_error(INVALID_VALUE);
                 }
@@ -1558,6 +1610,7 @@ impl ContextCore {
         attribute.stride = stride as u32;
         attribute.offset = offset as usize;
         self.replace_vertex_reference(previous, self.array_binding);
+        self.render.invalidate_geometry();
         Reply::Null
     }
     fn constant_attribute(&mut self, operation: &str, args: &[Argument]) {
@@ -1592,6 +1645,7 @@ impl ContextCore {
             };
         }
         self.render.constants[index] = values;
+        self.render.invalidate_geometry();
     }
     fn get_attribute(&mut self, operation: &str, args: &[Argument]) -> Reply {
         let index = args.first().map_or(0.0, Argument::number) as usize;
@@ -1632,7 +1686,9 @@ impl ContextCore {
     }
     fn draw_snapshot(&mut self, indexed: bool, args: &[Argument]) -> Reply {
         let numbers = std::array::from_fn(|index| args.get(index).map_or(0.0, Argument::number));
-        let Some((plan, _)) = self.plan_draw(indexed, numbers, None, &mut Vec::new()) else {
+        let Some(PlannedDraw { snapshot: plan, .. }) =
+            self.plan_draw(indexed, numbers, None, None, &mut Vec::new())
+        else {
             return Reply::Null;
         };
         let (vertex, fragment) = self.draw_uniforms(&plan);
@@ -1683,14 +1739,15 @@ impl ContextCore {
 
     /// Validate in the same order as the owned snapshot path. The transport may
     /// borrow the uniforms and reuse the supplied scratch until its next command.
-    /// The bool identifies a texture reference to the preceding encoded draw.
+    /// Reference hits identify groups already encoded by this drain.
     pub fn plan_draw(
         &mut self,
         indexed: bool,
         numbers: [f64; 4],
         previous: Option<(&SampledTextureSignature, &[TextureBinding])>,
+        previous_geometry: Option<(GeometryKey, DrawIndices)>,
         attributes: &mut Vec<AttributeDraw>,
-    ) -> Option<(DrawSnapshot<()>, bool)> {
+    ) -> Option<PlannedDraw> {
         if self.is_context_lost() {
             return None;
         }
@@ -1731,19 +1788,35 @@ impl ContextCore {
             None
         };
         let program_index = self.program_index(self.render.current)?;
-        if !self.render.programs[program_index]
-            .value
-            .as_ref()
-            .unwrap()
-            .linked
-        {
+        let program = self.render.programs[program_index].value.as_ref().unwrap();
+        if !program.linked {
             self.record_error(INVALID_OPERATION);
             return None;
         }
-        if self.render.arrays.current().attributes[..self.render.attribute_limit]
-            .iter()
-            .any(|attribute| attribute.enabled && attribute.buffer.is_none())
-        {
+        let program_handle = self.render.current.unwrap();
+        let geometry_key = GeometryKey {
+            vao: self.render.arrays.bound(),
+            program: program_handle,
+            link_generation: program.link_generation,
+            revision: self.render.geometry_revision,
+        };
+        if self.render.geometry.key != Some(geometry_key) {
+            let array = self.render.arrays.current();
+            self.render.geometry.key = Some(geometry_key);
+            self.render.geometry.min_addressable_vertices = None;
+            self.render.geometry.has_missing_enabled_buffer = array.attributes
+                [..self.render.attribute_limit]
+                .iter()
+                .any(|attribute| attribute.enabled && attribute.buffer.is_none());
+            self.render.geometry.has_enabled_active_input = program
+                .executable
+                .as_ref()
+                .unwrap()
+                .vertex_inputs
+                .iter()
+                .any(|(location, _)| array.attributes[*location as usize].enabled);
+        }
+        if self.render.geometry.has_missing_enabled_buffer {
             self.record_error(INVALID_OPERATION);
             return None;
         }
@@ -1771,19 +1844,7 @@ impl ContextCore {
                 self.record_error(INVALID_OPERATION);
                 return None;
             }
-            let no_array_inputs = ty == 0x1405
-                && !self.render.programs[program_index]
-                    .value
-                    .as_ref()
-                    .unwrap()
-                    .executable
-                    .as_ref()
-                    .unwrap()
-                    .vertex_inputs
-                    .iter()
-                    .any(|(location, _)| {
-                        self.render.arrays.current().attributes[*location as usize].enabled
-                    });
+            let no_array_inputs = ty == 0x1405 && !self.render.geometry.has_enabled_active_input;
             if !no_array_inputs {
                 let Some(vertices) = buffer.indexed_vertex_count(offset..end, bytes) else {
                     self.record_error(INVALID_OPERATION);
@@ -1800,7 +1861,6 @@ impl ContextCore {
             self.record_error(INVALID_OPERATION);
             return None;
         }
-        let program_handle = self.render.current.unwrap();
         let reused = previous.filter(|(signature, _)| {
             self.matches_texture_signature(
                 signature,
@@ -1827,61 +1887,103 @@ impl ContextCore {
                 return None;
             }
         }
-        attributes.clear();
-        if attributes
-            .try_reserve_exact(executable.vertex_inputs.len())
-            .is_err()
-        {
-            self.record_error(OUT_OF_MEMORY);
-            return None;
-        }
-        for &(location, shader_type) in &executable.vertex_inputs {
-            let attribute = &self.render.arrays.current().attributes[location as usize];
-            let data = if attribute.enabled {
-                let Some(handle) = attribute.buffer else {
-                    self.record_error(INVALID_OPERATION);
-                    return None;
-                };
-                let Some(index) = self.storage_index(handle) else {
-                    self.record_error(INVALID_OPERATION);
-                    return None;
-                };
-                let buffer = self.slots[index].buffer.as_ref().unwrap();
-                let element_bytes =
-                    attribute.size as usize * vertex_component_bytes(attribute.ty).unwrap();
-                let stride = if attribute.stride == 0 {
-                    element_bytes
-                } else {
-                    attribute.stride as usize
-                };
-                let required = if count == 0.0 {
-                    Some(0)
-                } else {
-                    vertex_count
-                        .saturating_sub(1)
-                        .checked_mul(stride)
-                        .and_then(|value| value.checked_add(attribute.offset))
-                        .and_then(|value| value.checked_add(element_bytes))
-                };
-                if required.is_none_or(|required| required > buffer.data.len()) {
-                    self.record_error(INVALID_OPERATION);
+        // Only skip the attribute walk here, after stencil, index, sampler and
+        // feedback validation. The original range calculation tests at least
+        // one element, including noncanonical numeric inputs.
+        let proved = count > 0.0
+            && self
+                .render
+                .geometry
+                .min_addressable_vertices
+                .is_some_and(|limit| vertex_count.max(1) <= limit);
+        let geometry_hit = proved && previous_geometry == Some((geometry_key, indices));
+        if proved {
+            attributes.clear();
+            if !geometry_hit {
+                let cached = &self.render.geometry.attributes;
+                if attributes.try_reserve_exact(cached.len()).is_err() {
+                    self.record_error(OUT_OF_MEMORY);
                     return None;
                 }
-                Some(buffer.metadata(handle))
-            } else {
-                None
-            };
-            attributes.push(AttributeDraw {
-                location,
-                shader_type,
-                size: attribute.size,
-                ty: attribute.ty,
-                normalized: attribute.normalized,
-                stride: attribute.stride,
-                offset: attribute.offset,
-                data,
-                constant: self.render.constants[location as usize],
-            });
+                attributes.extend_from_slice(cached);
+            }
+        } else {
+            attributes.clear();
+            if attributes
+                .try_reserve_exact(executable.vertex_inputs.len())
+                .is_err()
+            {
+                self.record_error(OUT_OF_MEMORY);
+                return None;
+            }
+            let mut min_addressable_vertices = usize::MAX;
+            for &(location, shader_type) in &executable.vertex_inputs {
+                let attribute = &self.render.arrays.current().attributes[location as usize];
+                let data = if attribute.enabled {
+                    let Some(handle) = attribute.buffer else {
+                        self.record_error(INVALID_OPERATION);
+                        return None;
+                    };
+                    let Some(index) = self.storage_index(handle) else {
+                        self.record_error(INVALID_OPERATION);
+                        return None;
+                    };
+                    let buffer = self.slots[index].buffer.as_ref().unwrap();
+                    let element_bytes =
+                        attribute.size as usize * vertex_component_bytes(attribute.ty).unwrap();
+                    let stride = if attribute.stride == 0 {
+                        element_bytes
+                    } else {
+                        attribute.stride as usize
+                    };
+                    let required = if count == 0.0 {
+                        Some(0)
+                    } else {
+                        vertex_count
+                            .saturating_sub(1)
+                            .checked_mul(stride)
+                            .and_then(|value| value.checked_add(attribute.offset))
+                            .and_then(|value| value.checked_add(element_bytes))
+                    };
+                    if required.is_none_or(|required| required > buffer.data.len()) {
+                        self.record_error(INVALID_OPERATION);
+                        return None;
+                    }
+                    let addressable = buffer
+                        .data
+                        .len()
+                        .checked_sub(attribute.offset)
+                        .and_then(|length| length.checked_sub(element_bytes))
+                        .map_or(0, |remaining| 1 + remaining / stride);
+                    min_addressable_vertices = min_addressable_vertices.min(addressable);
+                    Some(buffer.metadata(handle))
+                } else {
+                    None
+                };
+                attributes.push(AttributeDraw {
+                    location,
+                    shader_type,
+                    size: attribute.size,
+                    ty: attribute.ty,
+                    normalized: attribute.normalized,
+                    stride: attribute.stride,
+                    offset: attribute.offset,
+                    data,
+                    constant: self.render.constants[location as usize],
+                });
+            }
+            if count > 0.0 {
+                let cached = &mut self.render.geometry.attributes;
+                cached.clear();
+                // Caching is optional. The original scratch reservation above
+                // remains the only allocation required for a valid draw.
+                if cached.try_reserve_exact(attributes.len()).is_ok() {
+                    cached.extend_from_slice(attributes);
+                    self.render.geometry.min_addressable_vertices = Some(min_addressable_vertices);
+                } else {
+                    self.render.geometry.min_addressable_vertices = None;
+                }
+            }
         }
         if count == 0.0
             || target.width == 0
@@ -1906,7 +2008,12 @@ impl ContextCore {
             fragment_uniforms: (),
             textures,
         };
-        Some((snapshot, reused.is_some()))
+        Some(PlannedDraw {
+            snapshot,
+            texture_hit: reused.is_some(),
+            geometry_key,
+            geometry_hit,
+        })
     }
 }
 

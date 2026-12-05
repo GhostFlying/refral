@@ -1,10 +1,10 @@
-import type { DrawingSurface, RasterState, TextureBinding, VertexArrayHandle } from '@refral/core-api';
+import type { DrawingSurface, LinkedProgram, RasterState, TargetSnapshot, TextureBinding, VertexArrayHandle } from '@refral/core-api';
 import { handle, lists, littleEndian, scalars } from './direct.js';
 import type { DrawGeometry } from './render.js';
 
 const capacity = 128 * 1024;
 const baseNumericCommands = new Map([
-  ['drawArrays', [21, 3]], ['drawElements', [22, 4]], ['clear', [23, 1]],
+  ['clear', [23, 1]],
   ['viewport', [24, 4]], ['scissor', [25, 4]], ['enable', [26, 1]], ['disable', [27, 1]],
 ]);
 const frontFaceOpcode = 28;
@@ -39,6 +39,8 @@ export interface BatchDrawReferences {
   raster?: RasterState;
   geometry?: DrawGeometry;
   textures?: TextureBinding[];
+  executable?: { id: number; epoch: number; program: LinkedProgram };
+  defaultTarget?: TargetSnapshot;
 }
 
 export class Reader {
@@ -87,10 +89,13 @@ export class Reader {
     this.check(length);
     this.offset += length;
   }
+  skipBytes(): void {
+    this.skip(this.u32());
+  }
   bytes(): Uint8Array {
     const length = this.u32();
     this.check(length);
-    const value = this.data.subarray(this.offset, this.offset + length);
+    const value = new Uint8Array(this.data.buffer, this.data.byteOffset + this.offset, length);
     this.offset += length;
     return value;
   }
@@ -200,7 +205,7 @@ export function createCommandBatch(exports: WebAssembly.Exports,
   }
 
   function begin(length: number, opcode: number): number {
-    if (cursor + length > capacity) drain();
+    while (cursor + length > capacity) drain();
     if (bytes.byteLength === 0) {
       bytes = memory(pointer, capacity);
       view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -272,9 +277,80 @@ export function createCommandBatch(exports: WebAssembly.Exports,
     return true;
   }
 
+  function uniform1f(args: unknown[]): boolean {
+    if (!narrowScalar || args.length !== 2 || typeof args[1] !== 'number') return false;
+    const object = handle(args[0], 'uniform-location');
+    if (!object) return false;
+    const start = begin(24, uniform1fOpcode);
+    writeHandle(start, object);
+    view.setFloat64(start + 12, args[1], true);
+    return true;
+  }
+
+  function uniform3fv(args: unknown[]): boolean {
+    const values = args[1];
+    if (args.length !== 2 || !(values instanceof Float32Array)
+      || values.length !== 3 || values.byteLength !== 12) return enqueueList(2, args);
+    const object = handle(args[0], 'uniform-location');
+    if (!object) return false;
+    const start = begin(36, 10);
+    writeHandle(start, object);
+    view.setUint32(start + 12, 0, true);
+    view.setUint32(start + 16, 3, true);
+    if (floats) floats.set(values, (start + 20) / 4);
+    else bytes.set(new Uint8Array(values.buffer, values.byteOffset, 12), start + 20);
+    return true;
+  }
+
+  function drawArrays(args: unknown[]): boolean {
+    const mode = args[0], first = args[1], count = args[2];
+    if (args.length !== 3 || typeof mode !== 'number' || typeof first !== 'number' || typeof count !== 'number') return false;
+    const start = begin(36, 21);
+    view.setFloat64(start, mode, true);
+    view.setFloat64(start + 8, first, true);
+    view.setFloat64(start + 16, count, true);
+    view.setFloat64(start + 24, 0, true);
+    return true;
+  }
+
+  function drawElements(args: unknown[]): boolean {
+    const mode = args[0], count = args[1], type = args[2], offset = args[3];
+    if (args.length !== 4 || typeof mode !== 'number' || typeof count !== 'number'
+      || typeof type !== 'number' || typeof offset !== 'number') return false;
+    const start = begin(36, 22);
+    view.setFloat64(start, mode, true);
+    view.setFloat64(start + 8, count, true);
+    view.setFloat64(start + 16, type, true);
+    view.setFloat64(start + 24, offset, true);
+    return true;
+  }
+
+  function enqueueList(list: number, args: unknown[]): boolean {
+    const object = handle(args[0], 'uniform-location');
+    const matrix = list >= 8;
+    const integer = list >= 4 && list < 8;
+    const transpose = matrix ? args[1] : false;
+    const values = args[matrix ? 2 : 1];
+    if (!object || typeof transpose !== 'boolean' || !(values instanceof (integer ? Int32Array : Float32Array))
+      || values.byteLength + 24 > capacity) return false;
+    const start = begin(24 + values.byteLength, 8 + list);
+    writeHandle(start, object);
+    view.setUint32(start + 12, Number(transpose), true);
+    view.setUint32(start + 16, values.length, true);
+    if (list === 2 && values.length === 3 && floats) floats.set(values, (start + 20) / 4);
+    else bytes.set(new Uint8Array(values.buffer, values.byteOffset, values.byteLength), start + 20);
+    return true;
+  }
+
   return {
     stats,
     drain,
+    uniform1f,
+    uniform3fv,
+    uniform4fv: (args: unknown[]) => enqueueList(3, args),
+    uniformMatrix4fv: (args: unknown[]) => enqueueList(10, args),
+    drawArrays,
+    drawElements,
     discard() {
       cursor = 0;
       pendingAcknowledgments = undefined;
@@ -298,6 +374,8 @@ export function createCommandBatch(exports: WebAssembly.Exports,
       return hasState && bindState(bindBufferOpcode, 'buffer', target, value);
     },
     enqueue(operation: string, args: unknown[]): boolean {
+      if (operation === 'drawArrays') return drawArrays(args);
+      if (operation === 'drawElements') return drawElements(args);
       const numeric = numericCommands.get(operation);
       if (numeric) {
         if (!scalarArgs(args, 0, numeric[1]!)) return false;
@@ -312,15 +390,8 @@ export function createCommandBatch(exports: WebAssembly.Exports,
       }
       const scalar = scalars.get(operation);
       if (scalar !== undefined) {
+        if (scalar === 0 && narrowScalar) return uniform1f(args);
         const object = handle(args[0], 'uniform-location');
-        if (scalar === 0 && narrowScalar) {
-          const value = args[1];
-          if (!object || args.length !== 2 || typeof value !== 'number') return false;
-          const start = begin(24, uniform1fOpcode);
-          writeHandle(start, object);
-          view.setFloat64(start + 12, value, true);
-          return true;
-        }
         if (!object || !scalarArgs(args, 1, scalar % 4 + 1)) return false;
         const start = begin(48, scalar);
         writeHandle(start, object);
@@ -329,20 +400,7 @@ export function createCommandBatch(exports: WebAssembly.Exports,
       }
       const list = lists.get(operation);
       if (list === undefined) return hasState && enqueueState(operation, args);
-      const object = handle(args[0], 'uniform-location');
-      const matrix = list >= 8;
-      const integer = list >= 4 && list < 8;
-      const transpose = matrix ? args[1] : false;
-      const values = args[matrix ? 2 : 1];
-      if (!object || typeof transpose !== 'boolean' || !(values instanceof (integer ? Int32Array : Float32Array))
-        || values.byteLength + 24 > capacity) return false;
-      const start = begin(24 + values.byteLength, 8 + list);
-      writeHandle(start, object);
-      view.setUint32(start + 12, Number(transpose), true);
-      view.setUint32(start + 16, values.length, true);
-      if (list === 2 && values.length === 3 && floats) floats.set(values, (start + 20) / 4);
-      else bytes.set(new Uint8Array(values.buffer, values.byteOffset, values.byteLength), start + 20);
-      return true;
+      return list === 2 ? uniform3fv(args) : enqueueList(list, args);
     },
   };
 }

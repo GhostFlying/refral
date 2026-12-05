@@ -14,51 +14,115 @@ fn is_boolean(ty: u32) -> bool {
 fn is_integer(ty: u32) -> bool {
     matches!(ty, 0x1404 | 0x8b53..=0x8b55)
 }
-fn element_span(uniform: &UniformInfo) -> Option<usize> {
-    let dimension = matrix_dimension(uniform.active.ty);
-    if dimension == 0 {
-        return components(uniform.active.ty).checked_mul(4);
-    }
-    let stride = uniform.matrix_stride.max(dimension * 4);
-    (dimension - 1)
-        .checked_mul(stride)?
-        .checked_add(dimension * 4)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScalarKind {
+    Float,
+    Int,
+    Bool,
+    Sampler,
 }
-fn element_stride(uniform: &UniformInfo) -> Option<usize> {
-    Some(uniform.array_stride.max(element_span(uniform)?))
+
+pub(super) struct UniformWrite {
+    kind: ScalarKind,
+    width: u8,
+    dimension: u8,
+    array: bool,
+    size: usize,
+    stride: usize,
+    matrix_stride: usize,
+    vertex: Option<usize>,
+    fragment: Option<usize>,
 }
-pub(super) fn validate_layout(
-    uniform: &UniformInfo,
-    vertex_bytes: usize,
-    fragment_bytes: usize,
-) -> bool {
-    if uniform.active.size == 0 {
-        return false;
-    }
-    let Some(span) = element_span(uniform) else {
-        return false;
-    };
-    let Some(stride) = element_stride(uniform) else {
-        return false;
-    };
-    if !stride.is_multiple_of(4) || !uniform.matrix_stride.is_multiple_of(4) {
-        return false;
-    }
-    for (start, length) in [
-        (uniform.vertex_offset, vertex_bytes),
-        (uniform.fragment_offset, fragment_bytes),
-    ] {
-        if let Some(start) = start {
-            let end = (uniform.active.size as usize - 1)
-                .checked_mul(stride)
-                .and_then(|value| start.checked_add(value))
-                .and_then(|value| value.checked_add(span));
-            if start % 4 != 0 || end.is_none_or(|end| end > length) {
-                return false;
+
+impl UniformWrite {
+    pub(super) fn new(
+        uniform: &UniformInfo,
+        vertex_bytes: usize,
+        fragment_bytes: usize,
+    ) -> Option<Self> {
+        let size = uniform.active.size as usize;
+        if size == 0 {
+            return None;
+        }
+        let ty = uniform.active.ty;
+        let width = components(ty);
+        let dimension = matrix_dimension(ty);
+        let matrix_stride = uniform.matrix_stride.max(dimension * 4);
+        let span = if dimension == 0 {
+            width * 4
+        } else {
+            (dimension - 1)
+                .checked_mul(matrix_stride)?
+                .checked_add(dimension * 4)?
+        };
+        let stride = uniform.array_stride.max(span);
+        if !stride.is_multiple_of(4) || !uniform.matrix_stride.is_multiple_of(4) {
+            return None;
+        }
+        for (start, length) in [
+            (uniform.vertex_offset, vertex_bytes),
+            (uniform.fragment_offset, fragment_bytes),
+        ] {
+            if let Some(start) = start {
+                let end = (size - 1)
+                    .checked_mul(stride)?
+                    .checked_add(start)?
+                    .checked_add(span)?;
+                if start % 4 != 0 || end > length {
+                    return None;
+                }
             }
         }
+        Some(Self {
+            kind: if is_boolean(ty) {
+                ScalarKind::Bool
+            } else if is_integer(ty) {
+                ScalarKind::Int
+            } else {
+                ScalarKind::Float
+            },
+            width: width as u8,
+            dimension: dimension as u8,
+            array: uniform.active.name.ends_with("[0]") || uniform.array_stride != 0,
+            size,
+            stride,
+            matrix_stride,
+            vertex: uniform.vertex_offset,
+            fragment: uniform.fragment_offset,
+        })
     }
-    true
+
+    pub(super) fn sampler(sampler: &ActiveInfo) -> Self {
+        Self {
+            kind: ScalarKind::Sampler,
+            width: 1,
+            dimension: 0,
+            array: sampler.name.ends_with("[0]"),
+            size: sampler.size as usize,
+            stride: 0,
+            matrix_stride: 0,
+            vertex: None,
+            fragment: None,
+        }
+    }
+}
+
+#[inline]
+fn write_stages<const N: usize>(
+    write: &UniformWrite,
+    vertex: &mut [u8],
+    fragment: &mut [u8],
+    element: usize,
+    bytes: [u8; N],
+) {
+    if let Some(start) = write.vertex {
+        let offset = start + element * write.stride;
+        vertex[offset..offset + N].copy_from_slice(&bytes);
+    }
+    if let Some(start) = write.fragment {
+        let offset = start + element * write.stride;
+        fragment[offset..offset + N].copy_from_slice(&bytes);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -265,39 +329,22 @@ impl ContextCore {
             .executable
             .as_mut()
             .unwrap();
-        let uniform = executable.layout.uniforms.get(uniform_index);
-        let ty = uniform.map_or(0x8b5e, |uniform| uniform.active.ty);
-        let size = uniform.map_or_else(
-            || {
-                executable.layout.samplers[uniform_index - executable.layout.uniforms.len()].size
-                    as usize
-            },
-            |uniform| uniform.active.size as usize,
-        );
-        let sampler = uniform.is_none();
-        if sampler && (setter.width != 1 || !setter.integer || setter.dimension != 0)
-            || !sampler
-                && (components(ty) != setter.width
-                    || matrix_dimension(ty) != setter.dimension
-                    || !is_boolean(ty) && is_integer(ty) != setter.integer)
+        let write = &executable.uniform_writes[uniform_index];
+        let sampler = write.kind == ScalarKind::Sampler;
+        if usize::from(write.width) != setter.width
+            || usize::from(write.dimension) != setter.dimension
+            || write.kind != ScalarKind::Bool
+                && matches!(write.kind, ScalarKind::Int | ScalarKind::Sampler) != setter.integer
         {
             self.record_error(INVALID_OPERATION);
             return Reply::Null;
         }
         let count = length / setter.width;
-        let array_name = uniform.map_or_else(
-            || &executable.layout.samplers[uniform_index - executable.layout.uniforms.len()].name,
-            |uniform| &uniform.active.name,
-        );
-        if count > 1
-            && size == 1
-            && !array_name.ends_with("[0]")
-            && uniform.is_none_or(|uniform| uniform.array_stride == 0)
-        {
+        if count > 1 && write.size == 1 && !write.array {
             self.record_error(INVALID_OPERATION);
             return Reply::Null;
         }
-        let consumed = count.min(size - element) * setter.width;
+        let consumed = count.min(write.size - element) * setter.width;
         let word = |index: usize| -> u32 {
             let numeric = match &input {
                 UniformInput::Scalar(values) => values[index],
@@ -308,7 +355,7 @@ impl ContextCore {
                 }
                 UniformInput::ListWords(values) => f32::from_le_bytes(values[index]) as f64,
             };
-            if is_boolean(ty) {
+            if write.kind == ScalarKind::Bool {
                 u32::from(numeric != 0.0)
             } else if setter.integer {
                 numeric as i32 as u32
@@ -324,15 +371,47 @@ impl ContextCore {
             self.record_error(INVALID_VALUE);
             return Reply::Null;
         }
-        for index in 0..consumed {
-            executable.values[uniform_index][element * setter.width + index] = word(index);
+        let first = element * setter.width;
+        let values = &mut executable.values[uniform_index];
+        if write.kind == ScalarKind::Float {
+            if !setter.vector && setter.width == 1 {
+                let bits = word(0);
+                values[first] = bits;
+                write_stages(
+                    write,
+                    &mut executable.vertex,
+                    &mut executable.fragment,
+                    element,
+                    bits.to_le_bytes(),
+                );
+                return Reply::Null;
+            }
+            // A single vec3 is contiguous even inside a padded array. Multi-element
+            // writes still use the generic stride-aware path.
+            if consumed == 3 && setter.width == 3 && setter.vector {
+                let words = [word(0), word(1), word(2)];
+                values[first..first + 3].copy_from_slice(&words);
+                let mut packed = [0; 12];
+                for (bytes, word) in packed.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+                    *bytes = word.to_le_bytes();
+                }
+                write_stages(
+                    write,
+                    &mut executable.vertex,
+                    &mut executable.fragment,
+                    element,
+                    packed,
+                );
+                return Reply::Null;
+            }
         }
-        if let Some(uniform) = uniform {
-            let stride = element_stride(uniform).unwrap();
-            let matrix_stride = uniform.matrix_stride.max(setter.dimension * 4);
+        for index in 0..consumed {
+            values[first + index] = word(index);
+        }
+        if !sampler {
             for (bytes, start) in [
-                (&mut executable.vertex, uniform.vertex_offset),
-                (&mut executable.fragment, uniform.fragment_offset),
+                (&mut executable.vertex, write.vertex),
+                (&mut executable.fragment, write.fragment),
             ] {
                 if let Some(start) = start {
                     for index in 0..consumed {
@@ -340,13 +419,13 @@ impl ContextCore {
                         let position = if setter.dimension == 0 {
                             component * 4
                         } else {
-                            component / setter.dimension * matrix_stride
+                            component / setter.dimension * write.matrix_stride
                                 + component % setter.dimension * 4
                         };
-                        let offset = start + (element + index / setter.width) * stride + position;
-                        let value =
-                            executable.values[uniform_index][element * setter.width + index];
-                        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+                        let offset =
+                            start + (element + index / setter.width) * write.stride + position;
+                        bytes[offset..offset + 4]
+                            .copy_from_slice(&values[first + index].to_le_bytes());
                     }
                 }
             }

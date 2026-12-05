@@ -1,6 +1,7 @@
 import { checkSrgbTextureState } from '../../../tests/core/srgb-textures';
 import { checkFloatTextureStorage } from '../../../tests/core/float-textures';
 import { checkVertexArrayOwnership } from '../../../tests/core/vertex-arrays';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { CUBE_FACES, GL, ExecutionResources } from '@refral/core-api';
@@ -160,6 +161,7 @@ function setup(
     host,
     draws,
     resources,
+    compiler,
     operations,
     events,
     surface,
@@ -2470,4 +2472,121 @@ describe('CubeMap resource8 protocol', () => {
       expect(core.getError()).toBe(GL.NO_ERROR);
     } finally { core.dispose(); }
   });
+});
+
+it('retains owned vertex bytes and drain-local executable and default-target caches through nested draws', () => {
+  const state = setup();
+  const { core, host, draws, surface } = state;
+  try {
+    state.setLayout({
+      vertexUniformBufferSize: 16, fragmentUniformBufferSize: 0,
+      uniforms: [{ name: 'u_value', type: GL.FLOAT, size: 1, vertexOffset: 0, fragmentOffset: null,
+        arrayStride: 0, matrixStride: 0 }],
+    });
+    const { program } = scene(core);
+    const loc = core.invoke('getUniformLocation', [program, 'u_value']);
+    const lookups = vi.spyOn(state.compiler, 'executable');
+    const draw = (value: number) => {
+      core.invoke('uniform1f', [loc, value]);
+      core.invoke('drawArrays', [GL.TRIANGLES, 0, 3]);
+    };
+    const record = vi.mocked(host.draw).getMockImplementation()!;
+    vi.mocked(host.draw).mockImplementationOnce(op => {
+      record(op);
+      surface.width = 32;
+      draw(3);
+      expect(core.getError()).toBe(GL.NO_ERROR);
+    });
+    draw(1);
+    draw(2);
+    expect(core.getError()).toBe(GL.NO_ERROR);
+    draw(4);
+    expect(core.getError()).toBe(GL.NO_ERROR);
+    expect(lookups).toHaveBeenCalledTimes(3);
+    expect(draws.map(d => new DataView(d.vertexUniforms.buffer, d.vertexUniforms.byteOffset).getFloat32(0, true)))
+      .toEqual([1, 3, 2, 4]);
+    expect(draws.map(d => d.target.width)).toEqual([16, 32, 16, 32]);
+    expect(draws[0].target).toBe(draws[2].target);
+    expect(draws[1].target).not.toBe(draws[3].target);
+    expect(Object.isFrozen(draws[0].target)).toBe(true);
+    expect(draws[0].vertexUniforms.buffer).toBe(draws[2].vertexUniforms.buffer);
+    expect(draws[0].vertexUniforms.buffer).not.toBe(draws[1].vertexUniforms.buffer);
+    for (const d of draws) {
+      expect(d.fragmentUniforms).toBe(draws[0].fragmentUniforms);
+      expect(d.fragmentUniforms).toHaveLength(0);
+    }
+  } finally { core.dispose(); }
+});
+
+it('checks the skipped inactive fragment length against the draw record boundary', () => {
+  const { state } = observeBatchDraws(() => setup(), {
+    drawRecord(records, offset, size) {
+      // This fixture has a 16-byte dummy stage and an empty texture group.
+      records.setUint32(offset + 8 + size - 24, 0xffff_ffff, true);
+    },
+  });
+  const { core, draws } = state;
+  try {
+    state.setLayout({ uniforms: [], fragmentUniformBufferSize: 0 });
+    scene(core);
+    core.invoke('drawArrays', [GL.TRIANGLES, 0, 3]);
+    expect(() => core.getError()).toThrow(/truncated Rust drawing reply/i);
+    expect(draws).toHaveLength(0);
+  } finally { core.dispose(); }
+});
+
+it('emits the main release RFD8 bytes for a mixed hot FIFO and a fresh drain', () => {
+  const hash = createHash('sha256');
+  const { state } = observeBatchDraws(() => setup(), {
+    drawRecord(records, offset, size) {
+      hash.update(new Uint8Array(records.buffer, records.byteOffset + offset, 8 + size));
+    },
+  });
+  const { core, draws } = state;
+  try {
+    state.setLayout({
+      vertexUniformBufferSize: 32, fragmentUniformBufferSize: 32,
+      uniforms: [
+        { name: 'u_scalar', type: GL.FLOAT, size: 1, vertexOffset: 0, fragmentOffset: 12, arrayStride: 0, matrixStride: 0 },
+        { name: 'u_vec', type: GL.FLOAT_VEC3, size: 1, vertexOffset: 4, fragmentOffset: 16, arrayStride: 0, matrixStride: 0 },
+      ],
+    });
+    const { program } = scene(core);
+    const scalar = core.invoke('getUniformLocation', [program, 'u_scalar']);
+    const vector = core.invoke('getUniformLocation', [program, 'u_vec']);
+    core.bindBuffer(GL.ELEMENT_ARRAY_BUFFER, core.createBuffer());
+    core.bufferData(GL.ELEMENT_ARRAY_BUFFER, new Uint8Array([0, 1, 2]), GL.STATIC_DRAW);
+    core.invoke('uniform1f', [scalar, -0]);
+    core.invoke('uniform3fv', [vector, new Float32Array([1, -0, Infinity])]);
+    core.invoke('drawArrays', [GL.TRIANGLES, 0, 3]);
+    core.invoke('uniform3fv', [null, new Float32Array(6)]);
+    core.invoke('drawArrays', [GL.TRIANGLES, 1, 2]);
+    core.invoke('uniform1f', [scalar, 8.25]);
+    core.invoke('drawElements', [GL.TRIANGLES, 3, GL.UNSIGNED_BYTE, 0]);
+    core.invoke('drawElements', [GL.TRIANGLES, 2, GL.UNSIGNED_BYTE, 0]);
+    expect(core.getError()).toBe(GL.NO_ERROR);
+    core.invoke('drawElements', [GL.TRIANGLES, 3, GL.UNSIGNED_BYTE, 0]);
+    expect(core.getError()).toBe(GL.NO_ERROR);
+    expect(draws).toHaveLength(5);
+    // Captured from the unmodified main release, 24c856a13f49…
+    expect(hash.digest('hex')).toBe('7f9070b1169ba58af22bb0a698b2a43a14dd7392d05243cd92d7cb6cfb3a6ed2');
+  } finally { core.dispose(); }
+});
+
+it('does not hide a missing executable released during a nested drain', () => {
+  const { core, host, draws } = setup();
+  try {
+    const { program } = scene(core);
+    const draw = () => core.invoke('drawArrays', [GL.TRIANGLES, 0, 3]);
+    const record = vi.mocked(host.draw).getMockImplementation()!;
+    vi.mocked(host.draw).mockImplementationOnce(op => {
+      record(op);
+      core.invoke('useProgram', [null]);
+      core.invoke('deleteProgram', [program]);
+    });
+    draw();
+    draw();
+    expect(() => core.getError()).toThrow(/missing artifact/);
+    expect(draws).toHaveLength(1);
+  } finally { core.dispose(); }
 });

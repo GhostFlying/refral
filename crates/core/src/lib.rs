@@ -225,6 +225,7 @@ impl ContextCore {
         self.error_count = 0;
         self.array_binding = None;
         self.render = RenderState::default();
+        self.render.invalidate_geometry();
         self.draw_reply_depth = 0;
         self.reclaim_draw_buffers = false;
         for slot in &mut self.slots {
@@ -339,6 +340,9 @@ impl ContextCore {
         } else {
             let previous = std::mem::replace(&mut self.render.arrays.current_mut().element, handle);
             self.replace_vertex_reference(previous, handle);
+            if previous != handle {
+                self.render.invalidate_geometry();
+            }
         }
     }
 
@@ -386,6 +390,7 @@ impl ContextCore {
             return;
         }
         let buffer = slot.buffer.as_mut().unwrap();
+        self.render.invalidate_geometry();
         buffer.deleted = true;
         let array = self.render.arrays.current_mut();
         for attribute in &mut array.attributes {
@@ -506,6 +511,7 @@ impl ContextCore {
         buffer.usage = usage;
         buffer.storage_generation = versions.0;
         buffer.content_version = versions.1;
+        self.render.invalidate_geometry();
     }
 
     pub fn buffer_data_size(&mut self, target: u32, size: f64, usage: u32) {

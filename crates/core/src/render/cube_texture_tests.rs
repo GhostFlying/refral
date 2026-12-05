@@ -574,7 +574,8 @@ fn plan(
     core: &mut ContextCore,
     previous: Option<(&SampledTextureSignature, &[TextureBinding])>,
 ) -> Option<(DrawSnapshot<()>, bool)> {
-    core.plan_draw(false, [4.0, 0.0, 3.0, 0.0], previous, &mut Vec::new())
+    core.plan_draw(false, [4.0, 0.0, 3.0, 0.0], previous, None, &mut Vec::new())
+        .map(|plan| (plan.snapshot, plan.texture_hit))
 }
 
 #[test]

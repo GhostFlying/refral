@@ -10,6 +10,7 @@ import type {
   DrawOperation,
   TargetSnapshot,
   LogicalHandle,
+  LinkedProgram,
   RasterState,
   TextureVersion,
   TextureBinding,
@@ -25,6 +26,7 @@ const DEFAULT_URL = '/artifacts/core-wasm/refral_core.wasm';
 const modules = new Map<string, Promise<WebAssembly.Module>>();
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+const emptyUniforms: Uint8Array = Object.freeze(new Uint8Array(0));
 const maxCachedBufferVersions = 512;
 const maxCachedBufferBytes = 32 * 1024 * 1024;
 
@@ -291,6 +293,12 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     return new Uint8Array(buffer, start, length);
   }
   const direct = createDirectCommands(exports, memory);
+  // A nested drain can release an artifact while an outer reader is paused.
+  let executableEpoch = 0;
+  function releaseArtifacts(ids: number[]): void {
+    if (ids.length) executableEpoch++;
+    services.compiler.release(ids);
+  }
   let batch = createCommandBatch(exports, memory, applyBatch, surface, contextId);
   function drain(): void { batch?.drain(); }
   function enqueueVertexArrayBind(handle: VertexArrayHandle | null, acknowledged: (accepted: boolean) => void): boolean {
@@ -312,7 +320,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
       case 4: {
         const ids: number[] = [];
         while (reader.remaining) ids.push(reader.u32());
-        services.compiler.release(ids);
+        releaseArtifacts(ids);
         return;
       }
       default: throw new Error('Unknown Rust batch record.');
@@ -390,7 +398,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
       decoder.decode(memory(abi.rf_reply_pointer(), abi.rf_reply_length() >>> 0)),
     ) as { value: WireReply; releases: number[]; beforeBytes: number; mainBytes: number; afterBytes: number };
     const binary = memory(abi.rf_reply_binary_pointer(), abi.rf_reply_binary_length() >>> 0).slice();
-    services.compiler.release(response.releases.filter((id) => id !== 0));
+    releaseArtifacts(response.releases.filter((id) => id !== 0));
     if (response.value.type === 'protocol-error') throw new Error('Invalid Rust drawing command.');
     const { beforeBytes, mainBytes, afterBytes } = response;
     if (
@@ -534,7 +542,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
       ...(levels ? { cubeFaces: images } : {}) };
     return { storage: images[0] ?? null, parameters };
   }
-  function readTarget(reader: Reader): TargetSnapshot {
+  function readTarget(reader: Reader, previous?: BatchDrawReferences): TargetSnapshot {
     const width = reader.u32();
     const height = reader.u32();
     const isDefault = reader.u32() !== 0;
@@ -551,6 +559,11 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     let depth: TargetSnapshot['depth'] = null;
     let depthGeneration = 0;
     const depthFormat = reader.u32();
+    if (isDefault && !depthFormat && previous) {
+      const cached = previous.defaultTarget;
+      if (cached?.width === width && cached.height === height) return cached;
+      return previous.defaultTarget = Object.freeze({ color: null, depth: null, depthGeneration: 0, width, height, isDefault });
+    }
     if (depthFormat) {
       if (depthFormat !== GL.DEPTH_COMPONENT16 && depthFormat !== GL.STENCIL_INDEX8 && depthFormat !== GL.DEPTH_STENCIL) {
         throw new Error('Invalid Rust depth/stencil format.');
@@ -666,9 +679,17 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     const flags = tag >>> 8;
     if (magic !== 0x38444652 || (tag & 0xff) !== 8 || (flags & ~(previous?.supported ?? 0)) !== 0)
       throw new Error('Invalid Rust draw snapshot version.');
-    const program = services.compiler.executable(reader.u32());
+    const id = reader.u32();
+    const cached = previous?.executable;
+    let program: LinkedProgram;
+    if (cached?.id === id && cached.epoch === executableEpoch) program = cached.program;
+    else {
+      const epoch = executableEpoch;
+      program = services.compiler.executable(id);
+      if (previous) previous.executable = { id, epoch, program };
+    }
     reader.skip(12 + 8);
-    const drawTarget = readTarget(reader);
+    const drawTarget = readTarget(reader, previous);
     const state = flags & rasterReference ? previous?.raster : readDrawRaster(reader, drawTarget.width, drawTarget.height);
     if (!state) throw new Error('Missing Rust batch raster reference.');
     const mode = reader.u32();
@@ -679,7 +700,9 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     const geometry = flags & geometryReference ? previous?.geometry : readDrawGeometry(reader, previous !== undefined);
     if (!geometry) throw new Error('Missing Rust batch geometry reference.');
     const vertexUniforms = reader.bytes();
-    const fragmentUniforms = reader.bytes();
+    let fragmentUniforms = emptyUniforms;
+    if (program.fragmentUniformBufferSize === 0) reader.skipBytes();
+    else fragmentUniforms = reader.bytes();
     const textures = flags & textureReference ? previous?.textures : readTextures(reader);
     if (!textures) throw new Error('Missing Rust batch texture reference.');
     reader.finish();
@@ -902,6 +925,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
         batch?.discard();
         batch = null;
         clearBufferVersions();
+        executableEpoch++;
         services.compiler.dispose();
         services.resources.dispose();
       }
@@ -913,6 +937,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
       batch = null;
       clearBufferVersions();
       abi.rf_dispose();
+      executableEpoch++;
       services.compiler.dispose();
       services.resources.dispose();
     },
@@ -955,6 +980,27 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
       return { flipY: values[0] === 1, premultiplyAlpha: values[1] === 1, colorSpaceConversion: values[2]! };
     },
     invoke(operation: string, args: unknown[]): unknown {
+      let triedBatch = false;
+      if (batch) {
+        let queued = false;
+        switch (operation) {
+          case 'uniform1f': queued = batch.uniform1f(args); break;
+          case 'uniform3fv': triedBatch = true; queued = batch.uniform3fv(args); break;
+          case 'uniform4fv': triedBatch = true; queued = batch.uniform4fv(args); break;
+          case 'uniformMatrix4fv': triedBatch = true; queued = batch.uniformMatrix4fv(args); break;
+          case 'drawArrays':
+          case 'drawElements':
+            triedBatch = true;
+            batch.surface(surface.width, surface.height);
+            queued = operation === 'drawArrays' ? batch.drawArrays(args) : batch.drawElements(args);
+            break;
+          default: break;
+        }
+        if (queued) {
+          schedule();
+          return undefined;
+        }
+      }
       if (operation === 'commandBatchStatsForTesting') return batch ? { ...batch.stats } : null;
       if (operation === 'supportsSrgbTextures') {
         const version = exports.rf_srgb_texture_protocol_version;
@@ -1005,9 +1051,8 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
         return undefined;
       }
       if (batch) {
-        if (operation === 'drawArrays' || operation === 'drawElements' || operation === 'clear')
-          batch.surface(surface.width, surface.height);
-        if (batch.enqueue(operation, args)) {
+        if (operation === 'clear') batch.surface(surface.width, surface.height);
+        if (!triedBatch && batch.enqueue(operation, args)) {
           schedule();
           return undefined;
         }
@@ -1070,7 +1115,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
               log: compiled.result.log,
             },
           });
-          if (!committed.value.value) services.compiler.release([compiled.artifactId]);
+          if (!committed.value.value) releaseArtifacts([compiled.artifactId]);
         } else {
           if (request.vertexArtifact == null || request.fragmentArtifact == null) {
             command('commitLinkProgram', [request.program], {
@@ -1091,7 +1136,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
               request_id: request.requestId,
               result: { ...linked.result, artifactId: linked.artifactId },
             });
-            if (!committed.value.value) services.compiler.release([linked.artifactId]);
+            if (!committed.value.value) releaseArtifacts([linked.artifactId]);
           }
         }
         return undefined;

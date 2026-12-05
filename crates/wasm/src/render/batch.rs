@@ -1,5 +1,5 @@
 use super::*;
-use refral_core::{ResourceOperation, UniformInput, UniformSetter, UniformWidth};
+use refral_core::{PlannedDraw, ResourceOperation, UniformInput, UniformSetter, UniformWidth};
 use UniformSetter::*;
 use UniformWidth::*;
 
@@ -11,6 +11,7 @@ const DRAW_ARRAYS: u32 = 21;
 const DRAW_ELEMENTS: u32 = 22;
 const FIRST_NUMERIC: u32 = 23;
 const UNIFORM_1F: u32 = 29;
+const UNIFORM_3FV: u32 = 10;
 const FIRST_STATE: u32 = 30;
 const STATE_BINDS: [(&str, ObjectKind); 2] = [
     ("bindTexture", ObjectKind::Texture),
@@ -103,27 +104,37 @@ impl<'a> Input<'a> {
     }
 
     fn numbers(&mut self) -> Option<[f64; 4]> {
-        let bytes = self.take(32)?;
-        Some(std::array::from_fn(|idx| {
-            f64::from_le_bytes(bytes[idx * 8..idx * 8 + 8].try_into().unwrap())
-        }))
+        let (payload, tail) = self.0.split_first_chunk::<32>()?;
+        self.0 = tail;
+        Some([
+            f64::from_le_bytes(payload[0..8].try_into().unwrap()),
+            f64::from_le_bytes(payload[8..16].try_into().unwrap()),
+            f64::from_le_bytes(payload[16..24].try_into().unwrap()),
+            f64::from_le_bytes(payload[24..32].try_into().unwrap()),
+        ])
     }
 
     fn object(&mut self, kind: ObjectKind) -> Option<Option<ObjectHandle>> {
-        let (context_id, slot, generation) = (self.u32()?, self.u32()?, self.u32()?);
-        Some(
-            (context_id != 0 || slot != 0 || generation != 0).then_some(ObjectHandle {
-                kind,
-                context_id,
-                slot,
-                generation,
-            }),
-        )
+        let (payload, tail) = self.0.split_first_chunk::<12>()?;
+        self.0 = tail;
+        Some(object(payload, kind))
     }
 
     fn handle(&mut self, kind: ObjectKind) -> Option<Argument> {
         Some(self.object(kind)?.map_or(Argument::Null, Argument::Handle))
     }
+}
+
+fn object(payload: &[u8; 12], kind: ObjectKind) -> Option<ObjectHandle> {
+    let context_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+    let slot = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+    let generation = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+    (context_id != 0 || slot != 0 || generation != 0).then_some(ObjectHandle {
+        kind,
+        context_id,
+        slot,
+        generation,
+    })
 }
 
 #[no_mangle]
@@ -264,18 +275,40 @@ fn run(length: u32, width: u32, height: u32, supported: u32, state_opcodes: bool
 }
 
 fn uniform(core: &mut BufferCore, input: &mut Input<'_>, opcode: u32) -> Option<()> {
+    if opcode == UNIFORM_1F {
+        let (payload, tail) = input.0.split_first_chunk::<20>()?;
+        input.0 = tail;
+        let location = object(payload.first_chunk().unwrap(), ObjectKind::UniformLocation);
+        let value = f64::from_le_bytes(payload[12..20].try_into().unwrap());
+        core.set_uniform_typed(
+            location,
+            Float(One),
+            false,
+            UniformInput::Scalar([value, 0.0, 0.0, 0.0]),
+        );
+        return Some(());
+    }
+    if opcode == UNIFORM_3FV {
+        // The generic path also accepts other lengths, including zero. Do not
+        // advance unless the checked fixed payload declares exactly three words.
+        if let Some((payload, tail)) = input.0.split_first_chunk::<32>() {
+            if u32::from_le_bytes(payload[16..20].try_into().unwrap()) == 3 {
+                input.0 = tail;
+                let location = object(payload.first_chunk().unwrap(), ObjectKind::UniformLocation);
+                let transpose = u32::from_le_bytes(payload[12..16].try_into().unwrap()) != 0;
+                let (words, _) = payload[20..32].as_chunks::<4>();
+                core.set_uniform_typed(
+                    location,
+                    FloatList(Three),
+                    transpose,
+                    UniformInput::ListWords(words),
+                );
+                return Some(());
+            }
+        }
+    }
     let location = input.object(ObjectKind::UniformLocation)?;
     match opcode {
-        UNIFORM_1F => {
-            let value = input.f64()?;
-            core.set_uniform_typed(
-                location,
-                Float(One),
-                false,
-                UniformInput::Scalar([value, 0.0, 0.0, 0.0]),
-            );
-            Some(())
-        }
         0..=7 => {
             core.set_uniform_typed(
                 location,
@@ -358,12 +391,22 @@ fn publish_draw(
 ) -> bool {
     let texture_reference = (!previous.textures.is_empty())
         .then_some((&previous.texture_signature, previous.textures.as_slice()));
-    let Some((snapshot, texture_hit)) = core.plan_draw(
+    let geometry_reference = previous
+        .geometry_key
+        .zip(previous.geometry.as_ref().map(|geometry| geometry.indices));
+    let Some(PlannedDraw {
+        snapshot,
+        texture_hit,
+        geometry_key,
+        geometry_hit,
+    }) = core.plan_draw(
         indexed,
         numbers,
         texture_reference,
+        geometry_reference,
         &mut previous.attributes,
-    ) else {
+    )
+    else {
         return true;
     };
     let target = snapshot.target;
@@ -371,7 +414,7 @@ fn publish_draw(
         previous.attributes = snapshot.attributes;
         return true;
     }
-    let flags = previous.flags(&snapshot, texture_hit);
+    let flags = previous.flags(&snapshot, texture_hit, geometry_hit);
     let (vertex, fragment) = core.draw_uniforms(&snapshot);
     // A draw emits only the draw record and (for a color texture) a following write
     // record. Every preceding command has already published its operations.
@@ -391,7 +434,7 @@ fn publish_draw(
     record(output, 1, |bytes| {
         encode_draw(bytes, &snapshot, vertex, fragment, flags)
     });
-    previous.advance(snapshot, flags);
+    previous.advance(snapshot, flags, geometry_key);
     if color_write != 0 {
         // No fallible publication remains. In particular, a transport allocation
         // failure cannot advance an image version and need a rollback here.
@@ -471,4 +514,56 @@ fn record(output: &mut Vec<u8>, kind: u32, encode: impl FnOnce(&mut Vec<u8>)) {
     encode(output);
     let size = (output.len() - payload) as u32;
     output[length..payload].copy_from_slice(&size.to_le_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_payloads_respect_exact_lengths_and_do_not_consume_the_next_opcode() {
+        let mut core = BufferCore::new(18, 1024).unwrap();
+        let numbers =
+            [4.0_f64, -0.0, 0x1403 as f64, 0x2_0000_0004_u64 as f64].map(f64::to_le_bytes);
+        let mut draw = numbers.as_flattened().to_vec();
+        draw.extend_from_slice(&UNIFORM_1F.to_le_bytes());
+        for size in 0..32 {
+            assert!(Input(&draw[..size]).numbers().is_none());
+        }
+        let mut input = Input(&draw);
+        assert_eq!(input.numbers().unwrap().map(f64::to_le_bytes), numbers);
+        assert_eq!(input.u32(), Some(UNIFORM_1F));
+        let mut scalar = vec![0; 12];
+        scalar.extend_from_slice(&(-0.0_f64).to_le_bytes());
+        let mut vec3 = vec![0; 16];
+        vec3.extend_from_slice(&3u32.to_le_bytes());
+        vec3.extend_from_slice(
+            [0x7fa12345_u32, 0x80000000, 0xffc01234]
+                .map(u32::to_le_bytes)
+                .as_flattened(),
+        );
+        for (opcode, payload) in [(UNIFORM_1F, scalar), (UNIFORM_3FV, vec3)] {
+            for size in 0..payload.len() {
+                assert_eq!(
+                    uniform(&mut core, &mut Input(&payload[..size]), opcode),
+                    None
+                );
+            }
+            let mut full = payload;
+            full.extend_from_slice(&DRAW_ARRAYS.to_le_bytes());
+            let mut input = Input(&full);
+            assert_eq!(uniform(&mut core, &mut input, opcode), Some(()));
+            assert_eq!(input.u32(), Some(DRAW_ARRAYS));
+            assert_eq!(core.get_error(), 0); // Null location is a no-op.
+        }
+        for count in [0_u32, 1, 2, 4, 6] {
+            let mut payload = vec![0; 16];
+            payload.extend_from_slice(&count.to_le_bytes());
+            payload.resize(20 + count as usize * 4, 0);
+            payload.extend_from_slice(&DRAW_ELEMENTS.to_le_bytes());
+            let mut input = Input(&payload);
+            assert_eq!(uniform(&mut core, &mut input, UNIFORM_3FV), Some(()));
+            assert_eq!(input.u32(), Some(DRAW_ELEMENTS));
+        }
+    }
 }

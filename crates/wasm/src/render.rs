@@ -1,8 +1,8 @@
 use super::*;
 use refral_core::{
     ActiveInfo, Argument, AttributeDraw, AttributeInfo, BufferMetadata, CompileOutcome,
-    DrawSnapshot, LinkOutcome, ObjectHandle, ObjectKind, PixelView, ProgramLayout, Reply,
-    SampledTextureSignature, TextureBinding, TextureImages, UniformInfo,
+    DrawSnapshot, GeometryKey, LinkOutcome, ObjectHandle, ObjectKind, PixelView, ProgramLayout,
+    Reply, SampledTextureSignature, TextureBinding, TextureImages, UniformInfo,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -688,21 +688,23 @@ struct DrawReferences {
     enabled: u32,
     raster: Option<refral_core::RasterState>,
     geometry: Option<DrawGeometry>,
+    geometry_key: Option<GeometryKey>,
     textures: Vec<TextureBinding>,
     texture_signature: SampledTextureSignature,
     attributes: Vec<AttributeDraw>,
 }
 
 impl DrawReferences {
-    fn flags(&self, snapshot: &DrawSnapshot<()>, texture_hit: bool) -> u32 {
+    fn flags(&self, snapshot: &DrawSnapshot<()>, texture_hit: bool, geometry_hit: bool) -> u32 {
         let reuse_raster = self
             .raster
             .as_ref()
             .is_some_and(|state| same_raster(state, &snapshot.state));
-        let reuse_geometry = self
-            .geometry
-            .as_ref()
-            .is_some_and(|geometry| geometry.matches(snapshot));
+        let reuse_geometry = geometry_hit
+            || self
+                .geometry
+                .as_ref()
+                .is_some_and(|geometry| geometry.matches(snapshot));
         // Keep the old wire decision on a signature miss as well. A mutation of
         // an unreachable level, for example, can leave the encoded group identical.
         let reuse_textures =
@@ -712,9 +714,12 @@ impl DrawReferences {
             | (u32::from(reuse_textures) * TEXTURE_REFERENCE)
     }
 
-    fn advance(&mut self, mut snapshot: DrawSnapshot<()>, flags: u32) {
+    fn advance(&mut self, mut snapshot: DrawSnapshot<()>, flags: u32, key: GeometryKey) {
         if self.enabled & RASTER_REFERENCE != 0 {
             self.raster = Some(snapshot.state);
+        }
+        if self.enabled & GEOMETRY_REFERENCE != 0 {
+            self.geometry_key = Some(key);
         }
         if self.enabled & GEOMETRY_REFERENCE != 0 && flags & GEOMETRY_REFERENCE == 0 {
             let previous = self.geometry.replace(DrawGeometry {

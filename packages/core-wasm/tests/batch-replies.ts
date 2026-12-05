@@ -7,6 +7,7 @@ export function observeBatchDraws<T>(create: () => T, options: {
   supported?: number;
   editSize?: (size: number, kind: number, offset: number) => number;
   editTag?: (tag: number) => number;
+  drawRecord?: (records: DataView, offset: number, size: number) => void;
 } = {}) {
   const batches: { compact: boolean; supported?: number; tags: number[] }[] = [];
   const prototype = WebAssembly.Instance.prototype;
@@ -38,6 +39,7 @@ export function observeBatchDraws<T>(create: () => T, options: {
             const tagOffset = offset + 12;
             const tag = records.getUint32(tagOffset, true);
             tags.push(tag);
+            options.drawRecord?.(records, offset, size);
             if (options.editTag) records.setUint32(tagOffset, options.editTag(tag), true);
           }
           if (options.editSize) records.setUint32(offset + 4, options.editSize(size, kind, offset), true);

@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import type { DrawingSurface } from '@refral/core-api';
-import { createCommandBatch } from './batch';
+import { Reader, createCommandBatch } from './batch';
 
 function setup(version: number | undefined = 1, exportsToOmit: string[] = []) {
   const bytes = new Uint8Array(128 * 1024 + 8);
@@ -13,6 +13,7 @@ function setup(version: number | undefined = 1, exportsToOmit: string[] = []) {
     rf_batch_run: regularRun,
     rf_batch_output_pointer: () => 0,
     rf_batch_state_opcodes: () => version,
+    rf_batch_uniform1f_opcode: () => 29,
     rf_batch_run_state: stateRun,
     rf_batch_finish_state_reply: finish,
   };
@@ -135,4 +136,61 @@ it('scopes reply application after polling on each drain and exits even when a n
   expect(depth).toBe(0);
   expect(events).toEqual(['poll 0', 'run 0', 'enter 1', 'apply 1 at 1', 'poll 1', 'run 1', 'enter 2',
     'apply 1 at 2', 'exit 2', 'finish 1', 'apply 2 at 1', 'exit 1', 'finish 0']);
+});
+
+it('writes the exact v1 bytes for the fixed scalar, vec3 and draw records', () => {
+  const { batch, wire, stateRun } = setup();
+  const loc = { kind: 'uniform-location', contextId: 0x12345678, slot: 5, generation: 9 };
+  const vec = new Float32Array(new Uint32Array([0, 0x80000000, 0x7fa12345, 0xffc01234]).buffer, 4, 3);
+  expect(batch.uniform1f([loc, -0])).toBe(true);
+  expect(batch.uniform3fv([null, vec])).toBe(true);
+  expect(batch.drawArrays([4, -0, 5])).toBe(true);
+  expect(batch.drawElements([4, 7, 0x1403, 0x2_0000_0004])).toBe(true);
+  vec.fill(0);
+  const expected = new Uint32Array([
+    29, 0x12345678, 5, 9, 0, 0x80000000,
+    10, 0, 0, 0, 0, 3, 0x80000000, 0x7fa12345, 0xffc01234,
+    21, 0, 0x40100000, 0, 0x80000000, 0, 0x40140000, 0, 0,
+    22, 0, 0x40100000, 0, 0x401c0000, 0, 0x40b40300, 0x00200000, 0x42000000,
+  ]);
+  expect(Array.from(expected, (_, index) => wire.getUint32(index * 4, true))).toEqual(Array.from(expected));
+  expect(batch.uniform1f([loc, '-0'])).toBe(false);
+  expect(batch.uniform3fv([loc, new Int32Array(3)])).toBe(false);
+  expect(batch.drawArrays([4, 0, 3, 0])).toBe(false);
+  expect(batch.drawElements([4, 3, 0x1403, null])).toBe(false);
+  batch.drain();
+  expect(stateRun).toHaveBeenCalledExactlyOnceWith(132, 2, 3, 7);
+});
+
+it('keeps legacy uniform1f and variable-length vec3 on the existing wire paths', () => {
+  const { batch, wire, stateRun } = setup(1, ['rf_batch_uniform1f_opcode']);
+  expect(batch.uniform1f([null, -0])).toBe(false);
+  expect(batch.enqueue('uniform1f', [null, -0])).toBe(true);
+  expect(batch.uniform3fv([null, new Float32Array([1, 2, 3, 4, 5, 6])])).toBe(true);
+  batch.drain();
+  expect(wire.getUint32(0, true)).toBe(0);
+  expect(wire.getFloat64(16, true)).toBe(-0);
+  expect(wire.getUint32(48, true)).toBe(10);
+  expect(wire.getUint32(68, true)).toBe(6);
+  expect(wire.getFloat32(92, true)).toBe(6);
+  expect(stateRun).toHaveBeenCalledExactlyOnceWith(96, 2, 3, 7);
+});
+
+it('skips bounded length-prefixed fields and views owned bytes with a nonzero base offset', () => {
+  const owned = new Uint8Array(40);
+  const view = new DataView(owned.buffer, 4, 24);
+  [1, 16, 4, 0x12345678, 4, 0xfedcba98].forEach((value, i) => view.setUint32(i * 4, value, true));
+  const reader = new Reader(new Uint8Array(owned.buffer, 4, 24), true);
+  expect(reader.nextRecord()).toBe(1);
+  reader.skipBytes();
+  const active = reader.bytes();
+  expect(active.buffer).toBe(owned.buffer);
+  expect(active.byteOffset).toBe(24);
+  expect([...active]).toEqual([0x98, 0xba, 0xdc, 0xfe]);
+  expect(reader.nextRecord()).toBeUndefined();
+
+  view.setUint32(8, 13, true);
+  const malformed = new Reader(new Uint8Array(owned.buffer, 4, 24), true);
+  malformed.nextRecord();
+  expect(() => malformed.skipBytes()).toThrow(/truncated/i);
 });

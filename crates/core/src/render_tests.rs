@@ -995,3 +995,74 @@ fn cached_geometry_preserves_missing_buffer_target_and_stencil_precedence() {
     let storage = core.slots[index.slot as usize - 1].buffer.as_ref().unwrap();
     assert_eq!(storage.last_index_range.as_ref().unwrap().range, 0..3);
 }
+
+#[test]
+fn fragment_write_versions_follow_validated_numeric_writes_and_link_generations() {
+    use UniformSetter::*;
+    use UniformWidth::*;
+    let (mut core, program, _, _, stale, _) = scene();
+    let mut layout = layout();
+    layout.vertex_bytes = 16;
+    layout.fragment_bytes = 64;
+    let mut shared = uniform_info("shared", FLOAT, 1, 4, 0, 0);
+    shared.fragment_offset = Some(16);
+    let mut vec3 = uniform_info("vec3", FLOAT_VEC3, 1, 0, 0, 0);
+    vec3.vertex_offset = None;
+    vec3.fragment_offset = Some(32);
+    let mut vertex = uniform_info("vertex", FLOAT, 1, 0, 0, 0);
+    vertex.fragment_offset = None;
+    layout.uniforms.extend([vertex, shared, vec3]);
+    layout.samplers.push(ActiveInfo {
+        name: "sampler".into(),
+        size: 1,
+        ty: 0x8b5e,
+    });
+    install_layout(&mut core, program, layout);
+    let [color, vertex, shared, vec3, sampler] = ["u_color", "vertex", "shared", "vec3", "sampler"]
+        .map(|name| handle(core.render_invoke("getUniformLocation", &[h(program), s(name)])));
+    let first = draw(&mut core);
+    assert_eq!(first.fragment_uniform_version, 0);
+    for (location, setter, error) in [
+        (Some(vertex), Float(One), NO_ERROR),
+        (Some(sampler), Int(One), NO_ERROR),
+        (Some(color), Int(Four), INVALID_OPERATION),
+        (Some(stale), Float(Four), INVALID_OPERATION),
+        (None, Float(Four), NO_ERROR),
+    ] {
+        core.set_uniform_typed(location, setter, false, UniformInput::Scalar([0.0; 4]));
+        assert_eq!(core.get_error(), error);
+        assert_eq!(draw(&mut core).fragment_uniform_version, 0);
+    }
+    for version in 1..=2 {
+        core.set_uniform_typed(
+            Some(shared),
+            Float(One),
+            false,
+            UniformInput::Scalar([0.25; 4]),
+        );
+        let snapshot = draw(&mut core);
+        assert_eq!(snapshot.fragment_uniform_version, version);
+        assert_eq!(&snapshot.vertex_uniforms[4..8], &0.25_f32.to_le_bytes());
+        assert_eq!(&snapshot.fragment_uniforms[16..20], &0.25_f32.to_le_bytes());
+    }
+    core.set_uniform_typed(
+        Some(vec3),
+        FloatList(Three),
+        false,
+        UniformInput::Floats(&[1.0, 2.0, 3.0]),
+    );
+    assert_eq!(draw(&mut core).fragment_uniform_version, 3);
+    core.set_uniform_typed(
+        Some(color),
+        Float(Four),
+        false,
+        UniformInput::Scalar([1.0; 4]),
+    );
+    assert_eq!(draw(&mut core).fragment_uniform_version, 4);
+    assert_eq!(first.fragment_uniforms, vec![0; 64]);
+    link(&mut core, program, 99, true);
+    let relinked = draw(&mut core);
+    assert_eq!(relinked.fragment_uniform_version, 0);
+    assert_ne!(relinked.link_generation, first.link_generation);
+    assert_eq!(relinked.fragment_uniforms, vec![0; 16]);
+}

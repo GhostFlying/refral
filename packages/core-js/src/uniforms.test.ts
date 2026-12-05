@@ -8,10 +8,12 @@ const uniforms: ProgramUniform[] = [
   { name: "u_one", type: GL.FLOAT, size: 1, vertexOffset: 48, fragmentOffset: 48, arrayStride: 16, matrixStride: 0 },
   { name: "u_matrix", type: GL.FLOAT_MAT3, size: 2, vertexOffset: 64, fragmentOffset: 64, arrayStride: 48, matrixStride: 16 },
   { name: "u_integer", type: GL.INT_VEC4, size: 1, vertexOffset: 160, fragmentOffset: 160, arrayStride: 0, matrixStride: 0 },
+  { name: "u_vertex", type: GL.FLOAT, size: 1, vertexOffset: 192, fragmentOffset: null, arrayStride: 0, matrixStride: 0 },
   { name: "u_bool", type: GL.BOOL_VEC4, size: 1, vertexOffset: 176, fragmentOffset: 176, arrayStride: 0, matrixStride: 0 },
 ];
 
 function createContext() {
+  let activeFragment = true;
   const host = {
     limits: { maxTextureDimension2D: 4096 },
     draw: vi.fn<SemanticHost["draw"]>(), clear() {}, flush() {}, finish() {}, replaceStorage() {}, retireStorage() {}, retireDepth() {},
@@ -23,15 +25,16 @@ function createContext() {
     },
     link() {
       return { success: true, log: "", vertexWGSL: "", fragmentWGSL: "", vertexEntryPoint: "main", fragmentEntryPoint: "main",
-        attributes: [], uniforms, samplers: [{ name: "u_texture", type: GL.SAMPLER_2D, size: 1, samplerBinding: 0, textureBinding: 1 }],
-        vertexUniformBufferSize: 192, fragmentUniformBufferSize: 192, driverUniformBufferSize: 32 };
+        attributes: [], uniforms: activeFragment ? uniforms : uniforms.filter(u => u.fragmentOffset === null), samplers: [{ name: "u_texture", type: GL.SAMPLER_2D, size: 1, samplerBinding: 0, textureBinding: 1 }],
+        vertexUniformBufferSize: 208, fragmentUniformBufferSize: activeFragment ? 192 : 0, driverUniformBufferSize: 32 };
     },
   };
   const core = new SemanticContext({ width: 64, height: 32 }, host, compiler, {}, {
     vertexAttributes: 4, vertexUniformVectors: 128, fragmentUniformVectors: 64,
     varyingVectors: 8, vertexTextureUnits: 4, fragmentTextureUnits: 4, combinedTextureUnits: 4,
   });
-  function createProgram() {
+  function createProgram(fragment = true) {
+    activeFragment = fragment;
     const program = core.createProgram()!;
     for (const type of [GL.VERTEX_SHADER, GL.FRAGMENT_SHADER]) {
       const shader = core.createShader(type)!;
@@ -147,4 +150,61 @@ describe("JS typed uniform semantics", () => {
     expect(core.getError()).toBe(GL.INVALID_OPERATION);
     expect(core.getUniform(program, location)).toBe(3);
   });
+});
+
+it("only reuses an adjacent active fragment snapshot at the same executable version", () => {
+  const { core, host, program, createProgram } = createContext();
+  const other = createProgram();
+  const inactive = createProgram(false);
+  const color = core.getUniformLocation(program, "u_single")!;
+  const vertex = core.getUniformLocation(program, "u_vertex")!;
+  const sampler = core.getUniformLocation(program, "u_texture")!;
+  const matrix = core.getUniformLocation(program, "u_matrix")!;
+  const draw = (reuse: boolean) => {
+    core.drawArrays(GL.TRIANGLES, 0, 3);
+    const op = host.draw.mock.lastCall![0];
+    expect(op.fragmentUniformUnchanged).toBe(reuse);
+    return op.fragmentUniforms;
+  };
+  const read = (data: Uint8Array) => new DataView(data.buffer, data.byteOffset).getFloat32(32, true);
+  core.uniform1f(color, 0.25);
+  const first = draw(false);
+  expect(draw(true)).toBe(first);
+  core.flush();
+  core.uniform1f(vertex, 0.5);
+  core.uniform1i(sampler, 1);
+  core.uniform1f(null, 1);
+  core.uniform2f(color, 1, 1);
+  expect(core.getError()).toBe(GL.INVALID_OPERATION);
+  core.uniformMatrix3fv(matrix, true, new Float32Array(9));
+  expect(core.getError()).toBe(GL.INVALID_VALUE);
+  expect(draw(true)).toBe(first);
+  core.uniform1f(color, 0.25); // A valid same-value write is still a new version.
+  expect(draw(false)).not.toBe(first);
+  core.uniform1fv(color, new Float32Array([0.75]));
+  const updated = draw(false);
+  expect([read(first), read(updated)]).toEqual([0.25, 0.75]);
+  core.useProgram(other);
+  expect(read(draw(false))).toBe(0);
+  core.useProgram(program);
+  expect(read(draw(false))).toBe(0.75);
+  core.useProgram(inactive);
+  expect(draw(false)).toHaveLength(0);
+  core.useProgram(program);
+  expect(read(draw(false))).toBe(0.75);
+
+  program.fragmentUniformVersion = Number.MAX_SAFE_INTEGER - 1;
+  const last = draw(false);
+  expect(draw(true)).toBe(last);
+  core.uniform1f(color, 0.5);
+  expect(read(draw(false))).toBe(0.5);
+  expect(read(draw(false))).toBe(0.5);
+  core.uniform1f(color, 0.125);
+  expect(read(draw(false))).toBe(0.125);
+  expect(program.fragmentUniformVersion).toBe(Number.MAX_SAFE_INTEGER);
+  // Restore the linked fragment layout before relinking this program.
+  createProgram();
+  core.linkProgram(program);
+  expect(read(draw(false))).toBe(0);
+  expect(read(draw(true))).toBe(0);
 });

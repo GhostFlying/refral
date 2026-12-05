@@ -222,7 +222,11 @@ fn run(length: u32, width: u32, height: u32, supported: u32, state_opcodes: bool
             ],
         );
         let mut previous = DrawReferences {
-            enabled: supported & (RASTER_REFERENCE | GEOMETRY_REFERENCE | TEXTURE_REFERENCE),
+            enabled: supported
+                & (RASTER_REFERENCE
+                    | GEOMETRY_REFERENCE
+                    | TEXTURE_REFERENCE
+                    | COMPACT_FRAGMENT_UNIFORMS),
             ..Default::default()
         };
         while !input.0.is_empty() {
@@ -414,7 +418,12 @@ fn publish_draw(
         previous.attributes = snapshot.attributes;
         return true;
     }
-    let flags = previous.flags(&snapshot, texture_hit, geometry_hit);
+    let fragment_key = if previous.enabled & COMPACT_FRAGMENT_UNIFORMS != 0 {
+        FragmentKey::from_draw(&snapshot)
+    } else {
+        None
+    };
+    let flags = previous.flags(&snapshot, texture_hit, geometry_hit, fragment_key);
     let (vertex, fragment) = core.draw_uniforms(&snapshot);
     // A draw emits only the draw record and (for a color texture) a following write
     // record. Every preceding command has already published its operations.
@@ -434,6 +443,7 @@ fn publish_draw(
     record(output, 1, |bytes| {
         encode_draw(bytes, &snapshot, vertex, fragment, flags)
     });
+    previous.fragment = fragment_key;
     previous.advance(snapshot, flags, geometry_key);
     if color_write != 0 {
         // No fallible publication remains. In particular, a transport allocation

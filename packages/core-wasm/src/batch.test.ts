@@ -46,7 +46,7 @@ it('writes exact u32, i32, Boolean, f64 and generational bind records without el
     .toEqual([32, 0x8d40, 0, 0, 0, 47, 0xffff_ffff]);
   expect(stateRun).not.toHaveBeenCalled();
   batch.drain();
-  expect(stateRun).toHaveBeenCalledExactlyOnceWith(124, 2, 3, 7);
+  expect(stateRun).toHaveBeenCalledExactlyOnceWith(124, 2, 3, 15);
   expect(finish).toHaveBeenCalledTimes(1);
   expect(batch.stats).toMatchObject({ batches: 1, commands: 7, inputBytes: 124 });
 });
@@ -159,7 +159,7 @@ it('writes the exact v1 bytes for the fixed scalar, vec3 and draw records', () =
   expect(batch.drawArrays([4, 0, 3, 0])).toBe(false);
   expect(batch.drawElements([4, 3, 0x1403, null])).toBe(false);
   batch.drain();
-  expect(stateRun).toHaveBeenCalledExactlyOnceWith(132, 2, 3, 7);
+  expect(stateRun).toHaveBeenCalledExactlyOnceWith(132, 2, 3, 15);
 });
 
 it('keeps legacy uniform1f and variable-length vec3 on the existing wire paths', () => {
@@ -173,7 +173,7 @@ it('keeps legacy uniform1f and variable-length vec3 on the existing wire paths',
   expect(wire.getUint32(48, true)).toBe(10);
   expect(wire.getUint32(68, true)).toBe(6);
   expect(wire.getFloat32(92, true)).toBe(6);
-  expect(stateRun).toHaveBeenCalledExactlyOnceWith(96, 2, 3, 7);
+  expect(stateRun).toHaveBeenCalledExactlyOnceWith(96, 2, 3, 15);
 });
 
 it('skips bounded length-prefixed fields and views owned bytes with a nonzero base offset', () => {

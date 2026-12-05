@@ -371,6 +371,10 @@ impl ContextCore {
             self.record_error(INVALID_VALUE);
             return Reply::Null;
         }
+        if write.fragment.is_some() {
+            executable.fragment_uniform_version =
+                executable.fragment_uniform_version.saturating_add(1);
+        }
         let first = element * setter.width;
         let values = &mut executable.values[uniform_index];
         if write.kind == ScalarKind::Float {

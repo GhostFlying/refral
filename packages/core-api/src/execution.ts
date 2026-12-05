@@ -204,6 +204,8 @@ export interface DrawOperation {
   indices: { data: Uint8Array; bufferVersion?: string; type: number; offset: number } | null;
   vertexUniforms: Uint8Array;
   fragmentUniforms: Uint8Array;
+  /** Matches the previous emitted draw's fragment bytes. Full immutable bytes remain available. */
+  fragmentUniformUnchanged?: boolean;
   textures: TextureBinding[];
 }
 export interface SemanticHost {

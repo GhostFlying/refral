@@ -73,6 +73,7 @@ class ProgramObject extends LogicalObject {
   generation = 0;
   vertexUniforms = new Uint8Array(16);
   fragmentUniforms = emptyUniforms;
+  fragmentUniformVersion = 0;
   uniforms = new Map<string, LinkedUniform>();
   samplers: SamplerState[] = [];
   samplerConflict: boolean | undefined;
@@ -126,6 +127,9 @@ interface SampledTexturePlan {
 export class SemanticContext {
   private readonly owner = {};
   private readonly uniformSnapshots = new UniformSnapshots();
+  private lastFragment?: {
+    program: ProgramObject; executable: LinkedProgram; generation: number; version: number; snapshot: Uint8Array;
+  };
   private readonly errors = new ErrorState();
   private readonly objects = new Set<LogicalObject>();
   private readonly state: RasterState;
@@ -535,6 +539,7 @@ export class SemanticContext {
     program.vertexUniforms = new Uint8Array(Math.max(16, executable.vertexUniformBufferSize));
     program.fragmentUniforms = executable.fragmentUniformBufferSize === 0 ? emptyUniforms
       : new Uint8Array(Math.max(16, executable.fragmentUniformBufferSize));
+    program.fragmentUniformVersion = 0;
     program.uniforms.clear(); program.samplers = []; program.samplerConflict = undefined;
     for (const uniform of executable.uniforms) {
       const integer = [GL.INT, GL.INT_VEC2, GL.INT_VEC3, GL.INT_VEC4,
@@ -698,6 +703,9 @@ export class SemanticContext {
     if (components > 1) this.writeUniformComponent(state, index + 1, offset + 4, Number(y));
     if (components > 2) this.writeUniformComponent(state, index + 2, offset + 8, Number(z));
     if (components > 3) this.writeUniformComponent(state, index + 3, offset + 12, Number(w));
+    if (state.uniform.fragmentOffset !== null && location.program.fragmentUniformVersion < Number.MAX_SAFE_INTEGER) {
+      location.program.fragmentUniformVersion++;
+    }
   }
 
   private uniform(location: UniformLocation | null, values: ArrayLike<number>, integer: boolean,
@@ -736,6 +744,9 @@ export class SemanticContext {
         this.writeUniformComponent(state, index, position, value);
       }
     }
+    if (uniform.fragmentOffset !== null && location.program.fragmentUniformVersion < Number.MAX_SAFE_INTEGER) {
+      location.program.fragmentUniformVersion++;
+    }
   }
   uniform1f(location: UniformLocation | null, x: number): void {
     if (this.lost || location === null || !this.validUniformLocation(location)) return;
@@ -749,6 +760,9 @@ export class SemanticContext {
       state.stages[0]!.setFloat32(offset, state.values[index]!, true);
     } else {
       this.writeUniformComponent(state, index, offset, Number(x));
+    }
+    if (state.uniform.fragmentOffset !== null && location.program.fragmentUniformVersion < Number.MAX_SAFE_INTEGER) {
+      location.program.fragmentUniformVersion++;
     }
   }
   uniform2f(location: UniformLocation | null, x: number, y: number): void { this.uniformScalar(location, false, 2, x, y); }
@@ -1001,12 +1015,25 @@ export class SemanticContext {
     if (!textures) return;
     if (!count || !target.width || !target.height ||
         (mode >= GL.TRIANGLES && this.state.cull && this.state.cullFace === GL.FRONT_AND_BACK)) return;
+    const vertexUniforms = this.uniformSnapshots.copy(program.vertexUniforms);
+    let fragmentUniforms: Uint8Array = emptyUniforms;
+    let fragmentUniformUnchanged = false;
+    if (executable.fragmentUniformBufferSize > 0) {
+      const version = program.fragmentUniformVersion;
+      const last = this.lastFragment;
+      if (last?.program === program && last.executable === executable && last.generation === program.generation &&
+          last.version === version && version < Number.MAX_SAFE_INTEGER) {
+        fragmentUniforms = last.snapshot;
+        fragmentUniformUnchanged = true;
+      } else {
+        fragmentUniforms = this.uniformSnapshots.copy(program.fragmentUniforms);
+        this.lastFragment = { program, executable, generation: program.generation, version, snapshot: fragmentUniforms };
+      }
+    } else this.lastFragment = undefined;
     this.host.draw({ program: executable, mode, target, state: this.captureRaster(),
       attributes: plan.attributes, vertexCount: vertices, first, count,
       indices: element ? this.indexSnapshot(element, indexType!, indexOffset) : null,
-      vertexUniforms: this.uniformSnapshots.copy(program.vertexUniforms),
-      fragmentUniforms: executable.fragmentUniformBufferSize === 0 ? emptyUniforms
-        : this.uniformSnapshots.copy(program.fragmentUniforms),
+      vertexUniforms, fragmentUniforms, fragmentUniformUnchanged,
       textures });
     this.wroteColorTarget();
     this.schedule();
@@ -1971,6 +1998,7 @@ export class SemanticContext {
     this.lastIndexSnapshot = undefined;
     this.lastDefaultTarget = undefined;
     this.lastSampledTexturePlan = undefined;
+    this.lastFragment = undefined;
     this.uniformSnapshots.clear();
     this.errors.clear();
     this.errors.set(GL.CONTEXT_LOST_WEBGL);

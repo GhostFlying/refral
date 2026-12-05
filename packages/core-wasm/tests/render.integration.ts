@@ -543,6 +543,108 @@ describe('actual Rust drawing Wasm', () => {
     } finally { core.dispose(); }
   });
 
+  for (const supported of [undefined, 7]) {
+    it(`negotiates active fragment bytes and starts each drain with full bytes (mask ${supported ?? 15})`, () => {
+      const { state: { core, draws, setLayout }, batches } = observeBatchDraws(() => setup(), { supported });
+      try {
+        setLayout({ vertexUniformBufferSize: 16, uniforms: [
+          { name: 'red', type: GL.FLOAT, size: 1, vertexOffset: 0, fragmentOffset: 0, arrayStride: 0, matrixStride: 0 },
+          { name: 'vertex', type: GL.FLOAT, size: 1, vertexOffset: 4, fragmentOffset: null, arrayStride: 0, matrixStride: 0 },
+        ], samplers: [
+          { name: 'sampler', type: GL.SAMPLER_2D, size: 1, samplerBinding: 0, textureBinding: 1 },
+        ] });
+        const { program } = scene(core);
+        const second = scene(core).program;
+        setLayout({ uniforms: [], fragmentUniformBufferSize: 0 });
+        const absent = scene(core).program;
+        core.invoke('useProgram', [program]);
+        const red = core.invoke('getUniformLocation', [program, 'red']);
+        const vertex = core.invoke('getUniformLocation', [program, 'vertex']);
+        const sampler = core.invoke('getUniformLocation', [program, 'sampler']);
+        const draw = () => core.invoke('drawArrays', [GL.TRIANGLES, 0, 3]);
+        const scalar = (op: string, location: unknown, value: number) => core.invoke(op, [location, value]);
+        scalar('uniform1f', red, 0.25);
+        draw();
+        scalar('uniform1f', vertex, 2);
+        scalar('uniform1i', sampler, 1);
+        scalar('uniform1f', null, 1);
+        scalar('uniform1i', red, 1); // Rejected setter, but the following draw still executes.
+        draw();
+        scalar('uniform1f', red, 0.25);
+        draw();
+        draw();
+        scalar('uniform1f', red, 0.75);
+        draw();
+        draw();
+        expect(core.getError()).toBe(GL.INVALID_OPERATION);
+        draw();
+        draw();
+        core.invoke('flush', []);
+        core.invoke('useProgram', [second]);
+        draw();
+        core.invoke('useProgram', [program]);
+        draw();
+        core.invoke('useProgram', [absent]);
+        draw();
+        draw();
+        core.invoke('useProgram', [program]);
+        draw();
+        draw();
+        expect(core.getError()).toBe(GL.NO_ERROR);
+        const canReuse = supported === undefined && process.env.REFRAL_WASM_TEST_LEGACY_FRAGMENT !== '1';
+        const expectedHits = [false, true, false, true, false, true, false, true,
+          false, false, false, false, false, true].map(hit => hit && canReuse);
+        expect(batches.flatMap(b => b.tags.map(tag => Boolean(tag & 0x800)))).toEqual(expectedHits);
+        expect(batches.every(b => !(b.tags[0]! & 0x800))).toBe(true);
+        expect(draws.map(d => d.fragmentUniformUnchanged)).toEqual(expectedHits);
+        expect(draws.map(({ fragmentUniforms: b }) => b.byteLength
+          ? new DataView(b.buffer, b.byteOffset).getFloat32(0, true) : null)).toEqual([
+          0.25, 0.25, 0.25, 0.25, 0.75, 0.75, 0.75, 0.75, 0, 0.75, null, null, 0.75, 0.75,
+        ]);
+        expect(draws[1]!.fragmentUniforms === draws[0]!.fragmentUniforms).toBe(canReuse);
+        expect(draws[6]!.fragmentUniforms).not.toBe(draws[5]!.fragmentUniforms);
+      } finally { core.dispose(); }
+    });
+  }
+
+  it('decodes the outer fragment reference after a nested drain without reusing inner host staging', () => {
+    const { state: { core, host, draws }, batches } = observeBatchDraws(() => setup());
+    try {
+      const { location: color } = scene(core);
+      const draw = () => core.invoke('drawArrays', [GL.TRIANGLES, 0, 3]);
+      const colorize = (r: number) => core.invoke('uniform4f', [color, r, 0, 0, 1]);
+      const record = vi.mocked(host.draw).getMockImplementation()!;
+      vi.mocked(host.draw).mockImplementationOnce(op => {
+        record(op);
+        colorize(0.75);
+        draw();
+        draw();
+        core.invoke('flush', []);
+      });
+      colorize(0.25);
+      draw();
+      draw();
+      draw();
+      expect(core.getError()).toBe(GL.NO_ERROR);
+      const active = process.env.REFRAL_WASM_TEST_LEGACY_FRAGMENT !== '1';
+      expect(batches.map(b => b.tags.map(tag => Boolean(tag & 0x800)))).toEqual([[false, active, active], [false, active]]);
+      expect(draws.map(d => d.fragmentUniformUnchanged)).toEqual([false, false, active, false, active]);
+      expect(draws.map(({ fragmentUniforms: b }) => new DataView(b.buffer, b.byteOffset).getFloat32(0, true)))
+        .toEqual([0.25, 0.75, 0.75, 0.25, 0.25]);
+    } finally { core.dispose(); }
+  });
+
+  it('rejects a fragment reference before the first draw of a fresh batch', ({ skip }) => {
+    if (!WebAssembly.Module.exports(module).some(entry => entry.name === 'rf_batch_run_compact')) skip();
+    const { state: { core, draws } } = observeBatchDraws(() => setup(), { editTag: tag => tag | 0x800 });
+    try {
+      scene(core);
+      core.invoke('drawArrays', [GL.TRIANGLES, 0, 3]);
+      expect(() => core.getError()).toThrow(/fragment uniform reference/i);
+      expect(draws).toHaveLength(0);
+    } finally { core.dispose(); }
+  });
+
   it('resolves the rest of a draw batch after a host callback drains the same core', ({ skip }) => {
     if (!WebAssembly.Module.exports(module).some(entry => entry.name === 'rf_batch_run')) skip();
     const { core, host, draws } = setup();
@@ -612,7 +714,7 @@ describe('actual Rust drawing Wasm', () => {
         expect(core.getError()).toBe(GL.NO_ERROR);
         const reused = geometry && expectGeometryReferences;
         const flags = (reused ? 0x200 : 0) | (raster ? 0x100 : 0);
-        expect(batches.map(batch => batch.supported)).toEqual([supported ?? 7, supported ?? 7]);
+        expect(batches.map(batch => batch.supported)).toEqual([supported ?? 15, supported ?? 15]);
         expect(batches.map(batch => batch.tags)).toEqual([[8, 8 | flags], [8]]);
         expect(draws.map(draw => [draw.first, draw.count])).toEqual([[0, 3], [1, 2], [0, 3]]);
         expect([...new Float32Array(draws[0].fragmentUniforms.slice().buffer)]).toEqual([1, 0, 0, 1]);
@@ -2535,9 +2637,10 @@ it('checks the skipped inactive fragment length against the draw record boundary
   } finally { core.dispose(); }
 });
 
-it('emits the main release RFD8 bytes for a mixed hot FIFO and a fresh drain', () => {
+it('emits the main release RFD8 bytes with the old mask for a mixed hot FIFO and a fresh drain', () => {
   const hash = createHash('sha256');
   const { state } = observeBatchDraws(() => setup(), {
+    supported: 7,
     drawRecord(records, offset, size) {
       hash.update(new Uint8Array(records.buffer, records.byteOffset + offset, 8 + size));
     },

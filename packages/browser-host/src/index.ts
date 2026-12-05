@@ -1188,6 +1188,7 @@ export class BrowserHost implements SemanticHost {
     if (!width || !height || x >= operation.target.width || y >= operation.target.height
       || x + width <= 0 || y + height <= 0 || !operation.target.width || !operation.target.height) {
       this.lastPassDraw = null;
+      this.uniforms.invalidateFragment();
       return;
     }
     const mode = operation.mode;
@@ -1212,7 +1213,7 @@ export class BrowserHost implements SemanticHost {
         (!previous.textures || (previous.textureWriteEpoch === this.textureWriteEpoch &&
           sameTextureBindings(previous.textures, operation.textures)))) {
       const pass = previous.pass;
-      this.uniforms.stageBind(pass, previous.uniformLayout, operation.vertexUniforms, fragment);
+      this.uniforms.stageBind(pass, previous.uniformLayout, operation.vertexUniforms, fragment, operation.fragmentUniformUnchanged);
       if (indices) pass.drawIndexed(operation.count, 1, previous.firstIndex);
       else {
         this.advanceResidentPrefix(operation.vertexCount);
@@ -1288,7 +1289,7 @@ export class BrowserHost implements SemanticHost {
     }
     const { vertexBuffers, indexBuffer } = this.drawGeometry(operation, points, wideIndices, needsIndexExpansion);
     const geometry = this.residentGeometry;
-    const uniforms = this.uniforms.stage(resources.groups[0], operation.vertexUniforms, fragment);
+    const uniforms = this.uniforms.stage(resources.groups[0], operation.vertexUniforms, fragment, operation.fragmentUniformUnchanged);
     const textureGroup = this.sampledGroup(resources, operation.textures);
     const depthRange = state.depthRange;
     const near = depthRange[0], far = depthRange[1];

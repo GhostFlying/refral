@@ -32,7 +32,7 @@ afterEach(() => {
 });
 
 it('normalizes public draw and pointer arguments once before GL validation', async () => {
-  // A generation captures the fixed entries as it is created.
+  // The fixed entries dispatch directly to the selected generation.
   const arrays = vi.spyOn(JsDrawingCore.prototype, 'drawArrays');
   const elements = vi.spyOn(JsDrawingCore.prototype, 'drawElements');
   const { factory, gl } = await setup();
@@ -112,7 +112,7 @@ it('routes saved and borrowed methods to the current receiver generation after r
   const { factory, canvas, gl } = await setup();
   try {
     const peer = factory(new EventTarget() as OffscreenCanvas);
-    const { drawArrays, bindBuffer, activeTexture } = gl;
+    const { drawArrays, bindBuffer, activeTexture, uniform1f, uniform3fv } = gl;
     expect(drawArrays).toBe(peer.drawArrays);
     const old = gl.createBuffer()!;
     bindBuffer.call(gl, GL.ARRAY_BUFFER, old);
@@ -133,6 +133,19 @@ it('routes saved and borrowed methods to the current receiver generation after r
 
     expect(restored).toHaveBeenCalledTimes(1);
     expect(gl.drawArrays).toBe(drawArrays);
+    expect(gl.uniform1f).toBe(uniform1f);
+    expect(gl.uniform3fv).toBe(uniform3fv);
+    const scalar = vi.spyOn(JsDrawingCore.prototype, 'uniform1f');
+    const vector = vi.spyOn(JsDrawingCore.prototype, 'uniform3fv');
+    const input = new Float32Array([1, 2, 3]);
+    uniform1f.call(gl, null, -0);
+    uniform3fv.call(peer, null, input);
+    expect(scalar).toHaveBeenCalledExactlyOnceWith(null, -0);
+    expect(vector).toHaveBeenCalledExactlyOnceWith(null, input);
+    expect(vector.mock.lastCall![1]).toBe(input);
+    structuredClone(input.buffer, { transfer: [input.buffer] });
+    expect(() => uniform3fv.call(gl, null, input)).toThrow(TypeError);
+    expect(vector).toHaveBeenCalledTimes(1);
     expect(gl.isContextLost()).toBe(false);
     expect(gl.getParameter(GL.ARRAY_BUFFER_BINDING)).toBeNull();
     bindBuffer.call(gl, GL.ARRAY_BUFFER, old);

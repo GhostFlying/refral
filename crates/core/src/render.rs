@@ -298,6 +298,7 @@ struct Location {
     link_generation: u64,
     uniform: usize,
     element: usize,
+    fixed_write: Option<uniforms::FixedWrite>,
 }
 #[derive(Clone, Copy)]
 pub(crate) struct VertexAttribute {
@@ -1539,6 +1540,7 @@ impl ContextCore {
                     link_generation: program.link_generation,
                     uniform,
                     element,
+                    fixed_write: executable.uniform_writes[uniform].fixed(element),
                 };
                 for (index, slot) in self.render.locations.iter().enumerate() {
                     if slot.value.as_ref().is_some_and(|old| {

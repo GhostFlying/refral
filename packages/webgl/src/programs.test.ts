@@ -271,3 +271,57 @@ it('borrows exact intrinsic vec3s but keeps shared, iterable, empty and other le
   expect(facade.invoke).toHaveBeenCalledTimes(4);
   expect(facade.invoke.mock.lastCall![1][1]).toEqual(new Float32Array([4, -0, NaN]));
 });
+
+it.each([
+  ['uniform1f', 2], ['uniform3fv', 2], ['drawArrays', 3], ['drawElements', 4],
+] as const)('preserves exact generic arguments and result adaptation for %s', (name, arity) => {
+  const fallback = vi.fn((_name, args: unknown[]) => args);
+  const method = vi.fn((args: unknown[]) => args);
+  const queryResult = vi.fn((_name, value) => ({ value }));
+  const dispatch: ContextDispatch = { methods: { [name]: method }, fallback, queryResult };
+  const context = createContextInterface(Object.prototype, dispatch) as WebGLRenderingContext;
+  const operation = context[name];
+  expect(operation.length).toBe(0);
+  expect(operation.name).toBe(name);
+  const args = [null, undefined, {}, 4, 5, 6];
+  for (const count of [0, arity - 1, arity, arity + 2]) {
+    const input = args.slice(0, count);
+    expect(Reflect.apply(operation, context, input)).toEqual({ value: input });
+    expect(method).toHaveBeenLastCalledWith(input);
+    expect(queryResult).toHaveBeenLastCalledWith(name, input);
+  }
+  dispatch.methods = {};
+  expect(Reflect.apply(operation, context, args)).toEqual({ value: args });
+  expect(fallback).toHaveBeenCalledExactlyOnceWith(name, args);
+  expect(() => Reflect.apply(operation, new Proxy(context, {}), args)).toThrow(/receiver/);
+});
+
+it('converts null and foreign locations in order even when conversion replaces the live dispatch', () => {
+  const firstSetter = vi.fn();
+  const secondSetter = vi.fn();
+  const first = setup(1, { uniform1f: firstSetter });
+  const second = setup(2, { uniform1f: secondSetter });
+  const dispatch: ContextDispatch = { ...first, fallback: first.invoke };
+  const context = createContextInterface(Object.prototype, dispatch) as WebGLRenderingContext;
+  const op = context.uniform1f;
+  const p = first.methods.createProgram!([]);
+  const old = first.methods.getUniformLocation!([p, 'u_value']);
+  const fresh = first.methods.getUniformLocation!([p, 'u_value']);
+  const error = new Error('poison');
+  const throwing = { valueOf: vi.fn(() => { throw error; }) };
+  expect(() => Reflect.apply(op, context, [old])).toThrow(/at least 2/);
+  expect(() => Reflect.apply(op, context, [p, throwing])).toThrow(/uniform-location/);
+  expect(throwing.valueOf).not.toHaveBeenCalled();
+  expect(() => Reflect.apply(op, context, [null, throwing])).toThrow(error);
+  expect(firstSetter).not.toHaveBeenCalled();
+  Reflect.apply(op, context, [old, { valueOf() {
+    dispatch.methods = second.methods;
+    dispatch.submission = second.submission;
+    Reflect.apply(op, context, [fresh, -0]);
+    return 1 / 3;
+  } }]);
+  expect(firstSetter).toHaveBeenCalledExactlyOnceWith(first.location, Math.fround(1 / 3));
+  expect(secondSetter).toHaveBeenCalledExactlyOnceWith(first.location, -0);
+  expect(firstSetter.mock.contexts[0]).toMatchObject({ contextId: 1 });
+  expect(secondSetter.mock.contexts[0]).toMatchObject({ contextId: 2 });
+});

@@ -212,34 +212,30 @@ export function createProgramFacade(core: DrawingCore, interfaces = webglInterfa
   for (const name of ['enableVertexAttribArray', 'disableVertexAttribArray']) {
     method(name, 1, args => [toEnum(args[0])]);
   }
-  const submitUniform1f = core.uniform1f?.bind(core);
-  const submitUniform3fv = core.uniform3fv?.bind(core);
-  const submitDrawArrays = core.drawArrays?.bind(core);
-  const submitDrawElements = core.drawElements?.bind(core);
   const submission: ContextSubmission = {
     uniform1f(length, wrapper, x) {
       checkArity('uniform1f', length, 2);
       const loc = location(wrapper);
       const value = float(x);
-      if (submitUniform1f) submitUniform1f(loc, value);
+      if (core.uniform1f) core.uniform1f(loc, value);
       else return core.invoke('uniform1f', [loc, value]);
     },
     uniform3fv(length, wrapper, x) {
       checkArity('uniform3fv', length, 2);
       const loc = location(wrapper);
-      if (submitUniform3fv && isFixedVec3(x)) submitUniform3fv(loc, x);
+      if (core.uniform3fv && isFixedVec3(x)) core.uniform3fv(loc, x);
       else return core.invoke('uniform3fv', [loc, list(x, false)]);
     },
     drawArrays(length, mode, first, count) {
       checkArity('drawArrays', length, 3);
       const m = toEnum(mode), f = integer(first), n = integer(count);
-      if (submitDrawArrays) submitDrawArrays(m, f, n);
+      if (core.drawArrays) core.drawArrays(m, f, n);
       else return core.invoke('drawArrays', [m, f, n]);
     },
     drawElements(length, mode, count, type, offset) {
       checkArity('drawElements', length, 4);
       const m = toEnum(mode), n = integer(count), t = toEnum(type), o = toSize(offset);
-      if (submitDrawElements) submitDrawElements(m, n, t, o);
+      if (core.drawElements) core.drawElements(m, n, t, o);
       else return core.invoke('drawElements', [m, n, t, o]);
     },
   };

@@ -5,7 +5,7 @@ import { checkMatrixColumnDraws, checkPrimitiveDraws } from "../../../tests/core
 import { describe, expect, it, vi } from "vitest";
 import { allocateContextId, GL, ExecutionResources } from "@refral/core-api";
 import type {
-  BufferHandle, Compiler, DrawingCore, LinkedProgram, ProgramHandle, SemanticHost, ShaderHandle, UniformLocationHandle,
+  BufferHandle, Compiler, ContextAttributes, DrawingCore, LinkedProgram, ProgramHandle, SemanticHost, ShaderHandle, UniformLocationHandle,
 } from "@refral/core-api";
 import { createCompilerRegistry } from "@refral/compiler";
 import { createJsDrawingCore } from "./drawing.js";
@@ -16,7 +16,8 @@ function createContext(attributes: LinkedProgram['attributes'] = [
   uniforms: [{ name: "u_color", type: GL.FLOAT_VEC4, size: 1, vertexOffset: 0, fragmentOffset: 0,
     arrayStride: 0, matrixStride: 0 }],
   vertexUniformBufferSize: 16, fragmentUniformBufferSize: 16,
-}, samplers: LinkedProgram["samplers"] = []) {
+}, samplers: LinkedProgram["samplers"] = [],
+  attributesOverride: ContextAttributes = {}) {
   const host = {
     limits: { maxTextureDimension2D: 4096, maxBufferSize: 4096 },
     draw: vi.fn<SemanticHost["draw"]>(), clear: vi.fn<SemanticHost["clear"]>(),
@@ -48,7 +49,7 @@ function createContext(attributes: LinkedProgram['attributes'] = [
   const surface = { width: 64, height: 32 };
   const core = createJsDrawingCore({
     contextId, maxBufferBytes: 4096,
-    surface, attributes: { alpha: true, depth: true },
+    surface, attributes: { alpha: true, depth: true, ...attributesOverride },
     profile: { vertexAttributes: 4, vertexUniformVectors: 128, fragmentUniformVectors: 64,
       varyingVectors: 8, vertexTextureUnits: 4, fragmentTextureUnits: 4, combinedTextureUnits: 4 },
   }, { host, compiler: registry, resources });
@@ -543,6 +544,299 @@ describe("JS DrawingCore logical boundary", () => {
     core.invoke("clear", [GL.COLOR_BUFFER_BIT]);
     expect(core.getError()).toBe(GL.NO_ERROR);
   });
+});
+
+function repeatFixture(samplers: LinkedProgram["samplers"] = []) {
+  const fixture = createContext(undefined, undefined, samplers, { stencil: true });
+  const { core, host } = fixture;
+  const linked = createLinkedProgram(core);
+  core.invoke("useProgram", [linked.program]);
+  const vertex = core.createBuffer()!;
+  const element = core.createBuffer()!;
+  core.bindBuffer(GL.ARRAY_BUFFER, vertex);
+  core.bufferData(GL.ARRAY_BUFFER, new Uint8Array(24).fill(1), GL.STATIC_DRAW);
+  core.invoke("vertexAttribPointer", [0, 2, GL.FLOAT, false, 0, 0]);
+  core.invoke("enableVertexAttribArray", [0]);
+  core.bindBuffer(GL.ELEMENT_ARRAY_BUFFER, element);
+  core.bufferData(GL.ELEMENT_ARRAY_BUFFER, new Uint8Array([0, 1, 2, 8, 0, 0]), GL.STATIC_DRAW);
+  // Observe proof identity independently of the pre-existing descriptor caches.
+  const internal = (core as unknown as { context: {
+    lastDrawProof?: object;
+    geometryRevision: number;
+    textureStateRevision: number;
+  } }).context;
+  const draw = (indexed: boolean, firstOrOffset = 0, count = 3,
+    mode: number = GL.TRIANGLES, type: number = GL.UNSIGNED_BYTE) => {
+    if (indexed) core.drawElements!(mode, count, type, firstOrOffset);
+    else core.drawArrays!(mode, firstOrOffset, count);
+  };
+  const last = () => host.draw.mock.lastCall![0];
+  return { ...fixture, ...linked, internal, draw, last, vertex, element };
+}
+
+describe.each([false, true])("successful draw proof (indexed %s)", indexed => {
+  const scenarios: [string, (f: ReturnType<typeof repeatFixture>) => void,
+    number, number, "rearmed" | "same" | "empty"][] = [
+    ["inactive enabled missing buffer", ({ core, draw }) => {
+      core.invoke("enableVertexAttribArray", [3]); draw(indexed);
+    }, GL.INVALID_OPERATION, 0, "empty"],
+    ["changed first or index offset", ({ draw }) => draw(indexed, 1), GL.INVALID_OPERATION, 0, "empty"],
+    ["changed index type", ({ draw }) => draw(indexed, 0, 3, GL.TRIANGLES, GL.UNSIGNED_INT),
+      indexed ? GL.INVALID_ENUM : GL.NO_ERROR, indexed ? 0 : 1, indexed ? "empty" : "same"],
+    ["shorter storage", ({ core, draw }) => {
+      core.bufferData(indexed ? GL.ELEMENT_ARRAY_BUFFER : GL.ARRAY_BUFFER, 2, GL.STATIC_DRAW);
+      draw(indexed);
+    }, GL.INVALID_OPERATION, 0, "empty"],
+    ["new buffer contents", ({ core, draw }) => {
+      core.bufferSubData(indexed ? GL.ELEMENT_ARRAY_BUFFER : GL.ARRAY_BUFFER, 0,
+        new Uint8Array([indexed ? 1 : 7]));
+      draw(indexed);
+    }, GL.NO_ERROR, 1, "rearmed"],
+    ["index maximum after sub-data", ({ core, draw }) => {
+      core.bufferSubData(GL.ELEMENT_ARRAY_BUFFER, 1, new Uint8Array([9]));
+      if (!indexed) core.invoke("vertexAttribPointer", [0, 2, GL.FLOAT, false, 0, 8]);
+      draw(indexed);
+    }, GL.INVALID_OPERATION, 0, "empty"],
+    ["different VAO", ({ core, draw, element }) => {
+      core.invoke("bindVertexArrayOES", [core.invoke("createVertexArrayOES", [])]);
+      core.bindBuffer(GL.ELEMENT_ARRAY_BUFFER, element); draw(indexed);
+    }, GL.NO_ERROR, 1, "rearmed"],
+    ["different element buffer", ({ core, draw }) => {
+      core.bindBuffer(GL.ELEMENT_ARRAY_BUFFER, core.createBuffer());
+      core.bufferData(GL.ELEMENT_ARRAY_BUFFER, new Uint8Array([0, 9, 2]), GL.STATIC_DRAW);
+      draw(indexed);
+    }, indexed ? GL.INVALID_OPERATION : GL.NO_ERROR, indexed ? 0 : 1, indexed ? "empty" : "rearmed"],
+    ["changed index extension", ({ core, draw }) => {
+      core.invoke("enableElementIndexUint", []); draw(indexed);
+    }, GL.NO_ERROR, 1, "rearmed"],
+    ["stale location after relink", ({ core, program, draw }) => {
+      const old = core.invoke("getUniformLocation", [program, "u_color"]);
+      core.invoke("linkProgram", [program]);
+      core.invoke("uniform4f", [old, 0, 0, 0, 0]);
+      draw(indexed);
+    }, GL.INVALID_OPERATION, 1, "rearmed"],
+    ["failed relink", ({ core, program, fragment, draw }) => {
+      core.invoke("shaderSource", [fragment, "compile-failure"]);
+      core.invoke("compileShader", [fragment]);
+      core.invoke("linkProgram", [program]); draw(indexed);
+    }, GL.INVALID_OPERATION, 0, "empty"],
+    ["stencil mismatch", ({ core, draw }) => {
+      core.invoke("enable", [GL.STENCIL_TEST]);
+      core.invoke("stencilMaskSeparate", [GL.BACK, 0x52]); draw(indexed);
+    }, GL.INVALID_OPERATION, 0, "empty"],
+    ["non-default incomplete target", ({ core, draw }) => {
+      core.invoke("bindFramebuffer", [GL.FRAMEBUFFER, core.invoke("createFramebuffer", [])]); draw(indexed);
+    }, GL.INVALID_FRAMEBUFFER_OPERATION, 0, "empty"],
+    ["zero count", ({ draw }) => draw(indexed, 0, 0), GL.NO_ERROR, 0, "empty"],
+    ["negative count", ({ draw }) => draw(indexed, 0, -1), GL.INVALID_VALUE, 0, "empty"],
+    ["NaN count", ({ draw }) => draw(indexed, 0, NaN), GL.INVALID_VALUE, 0, "empty"],
+    ["non-integer first/offset", ({ draw }) => draw(indexed, 0.5),
+      indexed ? GL.INVALID_OPERATION : GL.INVALID_VALUE, 0, "empty"],
+    ["non-triangle topology", ({ draw }) => draw(indexed, 0, 3, GL.LINES), GL.NO_ERROR, 1, "empty"],
+    ["cull no-op", ({ core, draw }) => {
+      core.invoke("enable", [GL.CULL_FACE]); core.invoke("cullFace", [GL.FRONT_AND_BACK]); draw(indexed);
+    }, GL.NO_ERROR, 0, "empty"],
+    ["empty target", ({ surface, draw }) => { surface.width = 0; draw(indexed); }, GL.NO_ERROR, 0, "empty"],
+    ["host-clipped viewport", ({ core, draw }) => {
+      core.invoke("viewport", [64, 0, 4, 4]); draw(indexed);
+    }, GL.NO_ERROR, 1, "empty"],
+    ["clipped scissor", ({ core, draw }) => {
+      core.invoke("enable", [GL.SCISSOR_TEST]); core.invoke("scissor", [0, 0, 0, 32]); draw(indexed);
+    }, GL.NO_ERROR, 1, "empty"],
+    ["context loss", ({ core, draw }) => {
+      expect(core.markLost()).toBe(true); draw(indexed);
+    }, GL.CONTEXT_LOST_WEBGL, 0, "empty"],
+    ["saturated geometry revision", ({ internal, draw }) => {
+      internal.geometryRevision = Number.MAX_SAFE_INTEGER; draw(indexed);
+    }, GL.NO_ERROR, 1, "empty"],
+    ["saturated texture revision", ({ internal, draw }) => {
+      internal.textureStateRevision = Number.MAX_SAFE_INTEGER; draw(indexed);
+    }, GL.NO_ERROR, 1, "empty"],
+  ];
+  it.each(scenarios)("%s", (_name, change, error, emitted, result) => {
+    const f = repeatFixture();
+    try {
+      f.draw(indexed);
+      const first = f.last(), originalProof = f.internal.lastDrawProof;
+      expect(originalProof).toBeDefined();
+      f.draw(indexed);
+      expect(f.internal.lastDrawProof).toBe(originalProof);
+      expect(f.last()).not.toBe(first);
+      change(f);
+      expect(f.core.getError()).toBe(error);
+      expect(f.core.getError()).toBe(GL.NO_ERROR);
+      expect(f.host.draw).toHaveBeenCalledTimes(2 + emitted);
+      if (result === "empty") expect(f.internal.lastDrawProof).toBeUndefined();
+      else if (result === "same") expect(f.internal.lastDrawProof).toBe(originalProof);
+      else {
+        expect(f.internal.lastDrawProof).toBeDefined();
+        expect(f.internal.lastDrawProof).not.toBe(originalProof);
+      }
+      expect(first.attributes[0]!.data![0]).toBe(1);
+      expect(first.indices && [...first.indices.data]).toEqual(indexed ? [0, 1, 2, 8, 0, 0] : null);
+    } finally { f.core.dispose(); }
+  });
+
+  it("checks texture conflicts and default-to-FBO feedback before emitting", () => {
+    const f = repeatFixture([
+      { name: "image", type: GL.SAMPLER_2D, size: 1, textureBinding: 0, samplerBinding: 1 },
+      { name: "cube", type: GL.SAMPLER_CUBE, size: 1, textureBinding: 2, samplerBinding: 3 },
+    ]);
+    const { core, program, draw, host, internal } = f;
+    const cube = core.invoke("getUniformLocation", [program, "cube"]);
+    const texture = core.invoke("createTexture", []);
+    core.invoke("bindTexture", [GL.TEXTURE_2D, texture]);
+    core.invoke("texImage2D", [GL.TEXTURE_2D, 0, GL.RGBA, 1, 1, 0, GL.RGBA, GL.UNSIGNED_BYTE, new Uint8Array(4)]);
+    core.invoke("uniform1i", [cube, 1]);
+    draw(indexed); draw(indexed);
+    expect(internal.lastDrawProof).toBeDefined();
+    core.invoke("uniform1i", [cube, 0]);
+    draw(indexed);
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    expect(internal.lastDrawProof).toBeUndefined();
+    core.invoke("uniform1i", [cube, 1]);
+    draw(indexed);
+    core.invoke("bindFramebuffer", [GL.FRAMEBUFFER, core.invoke("createFramebuffer", [])]);
+    core.invoke("framebufferTexture2D", [GL.FRAMEBUFFER, GL.COLOR_ATTACHMENT0, GL.TEXTURE_2D, texture, 0]);
+    draw(indexed);
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    expect(host.draw).toHaveBeenCalledTimes(3);
+    expect(internal.lastDrawProof).toBeUndefined();
+    core.dispose();
+  });
+
+  it("preserves resize observation order and retained uniforms with nested getters and host callbacks", () => {
+    const f = repeatFixture();
+    const { core, surface, program, draw, host, internal, last } = f;
+    const loc = core.invoke("getUniformLocation", [program, "u_color"]);
+    const uniform = (n: number) => core.invoke("uniform4f", [loc, n, 0, 0, 0]);
+    const values = () => host.draw.mock.calls.map(([row]) => new DataView(
+      row.vertexUniforms.buffer, row.vertexUniforms.byteOffset).getFloat32(0, true));
+    uniform(1); draw(indexed);
+    const before = last();
+    uniform(2); draw(indexed);
+    expect(last().fragmentUniformUnchanged).toBe(false);
+    draw(indexed);
+    expect(last().fragmentUniformUnchanged).toBe(true);
+    const observations: string[] = [];
+    let width = 64, reenter = true;
+    Object.defineProperties(surface, {
+      width: { get() {
+        observations.push("width");
+        if (reenter) {
+          reenter = false;
+          width = 65;
+          uniform(3); draw(indexed);
+          width = 64;
+          uniform(4);
+        }
+        return width;
+      } },
+      height: { get() { observations.push("height"); return 32; } },
+    });
+    draw(indexed);
+    expect(observations).toEqual(["width", "width", "height", "height"]);
+    expect(internal.lastDrawProof).toBeUndefined();
+    expect(last().target).not.toBe(before.target); // Same dimensions, new semantic target identity.
+    expect(last().target).toEqual(before.target);
+    expect(values()).toEqual([1, 2, 2, 3, 4]);
+    expect(new DataView(before.fragmentUniforms.buffer, before.fragmentUniforms.byteOffset).getFloat32(0, true)).toBe(1);
+
+    draw(indexed);
+    expect(internal.lastDrawProof).toBeDefined();
+    host.draw.mockImplementationOnce(() => {
+      core.invoke("enableVertexAttribArray", [3]);
+      draw(indexed);
+    });
+    draw(indexed);
+    expect(internal.lastDrawProof).toBeUndefined();
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    expect(host.draw).toHaveBeenCalledTimes(7);
+    draw(indexed);
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    expect(host.draw).toHaveBeenCalledTimes(7);
+    core.dispose();
+  });
+
+  it("does not arm from a reentrant sampler mutation or a throwing getter", () => {
+    const { core, surface, program, draw, host, internal } = repeatFixture([
+      { name: "image", type: GL.SAMPLER_2D, size: 1, textureBinding: 0, samplerBinding: 1 },
+      { name: "cube", type: GL.SAMPLER_CUBE, size: 1, textureBinding: 2, samplerBinding: 3 },
+    ]);
+    const cube = core.invoke("getUniformLocation", [program, "cube"]);
+    core.invoke("uniform1i", [cube, 1]);
+    draw(indexed);
+    const failure = new Error("width getter");
+    Object.defineProperty(surface, "width", { configurable: true, get() { throw failure; } });
+    expect(() => draw(indexed)).toThrow(failure);
+    expect(internal.lastDrawProof).toBeUndefined();
+    expect(host.draw).toHaveBeenCalledTimes(1);
+
+    Object.defineProperty(surface, "width", { value: 64, configurable: true });
+    draw(indexed);
+    expect(internal.lastDrawProof).toBeDefined();
+    const width = vi.fn(() => { core.invoke("uniform1i", [cube, 0]); return 64; });
+    Object.defineProperty(surface, "width", { get: width });
+    draw(indexed);
+    expect(host.draw).toHaveBeenCalledTimes(3); // Conflict check preceded the getter.
+    expect(internal.lastDrawProof).toBeUndefined();
+    expect(core.getError()).toBe(GL.NO_ERROR);
+    draw(indexed);
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    expect(width).toHaveBeenCalledTimes(1);
+    expect(host.draw).toHaveBeenCalledTimes(3);
+    core.dispose();
+  });
+
+  it("uses exactly one getter pair and the old validation prefix if geometry changes in a getter", () => {
+    const { core, surface, draw, host, internal, last } = repeatFixture();
+    draw(indexed);
+    const first = last();
+    let calls = 0;
+    Object.defineProperty(surface, "width", { get() {
+      if (calls++ === 0) core.invoke("enableVertexAttribArray", [3]);
+      return 64;
+    } });
+    draw(indexed);
+    expect(calls).toBe(1);
+    expect(core.getError()).toBe(GL.NO_ERROR);
+    expect(last().attributes).toBe(first.attributes);
+    expect(internal.lastDrawProof).toBeUndefined();
+    draw(indexed);
+    expect(calls).toBe(1);
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    expect(host.draw).toHaveBeenCalledTimes(2);
+    core.dispose();
+  });
+});
+
+it("writes aligned one-stage f32 scalar arrays with exact bits and snapshot versions", () => {
+  const { core, host } = createContext([], {
+    uniforms: [{ name: "u_value[0]", type: GL.FLOAT, size: 2, vertexOffset: null, fragmentOffset: 4,
+      arrayStride: 16, matrixStride: 0 }],
+    vertexUniformBufferSize: 16, fragmentUniformBufferSize: 32,
+  });
+  const { program } = createLinkedProgram(core);
+  core.invoke("useProgram", [program]);
+  const first = core.invoke("getUniformLocation", [program, "u_value[0]"]);
+  const second = core.invoke("getUniformLocation", [program, "u_value[1]"]);
+  const floatBits = new Uint32Array([0xffa12345]);
+  const signal = new Float32Array(floatBits.buffer)[0];
+  for (const value of [-0, signal, 1 / 3, 1 / 3]) {
+    core.invoke("uniform1f", [first, value]);
+    core.invoke("uniform1f", [second, Infinity]);
+    core.drawArrays!(GL.TRIANGLES, 0, 3);
+  }
+  const rounds = host.draw.mock.calls.map(([row]) => {
+    expect(row.fragmentUniformUnchanged).toBe(false);
+    return [...new Uint32Array(row.fragmentUniforms.buffer, row.fragmentUniforms.byteOffset, 8)];
+  });
+  const rounded = new Uint32Array(Float32Array.of(1 / 3).buffer)[0];
+  expect(rounds).toEqual([0x8000_0000, 0xffe1_2345, rounded, rounded].map(word =>
+    [0, word, 0, 0, 0, 0x7f80_0000, 0, 0]));
+  expect(core.invoke("getUniform", [program, first])).toBe(Math.fround(1 / 3));
+  expect(core.invoke("getUniform", [program, second])).toBe(Infinity);
+  core.dispose();
 });
 
 describe("JS draw plans", () => {

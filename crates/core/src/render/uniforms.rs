@@ -34,7 +34,37 @@ pub(super) struct UniformWrite {
     fragment: Option<usize>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct FixedWrite {
+    width: u8,
+    query: usize,
+    vertex: Option<usize>,
+    fragment: Option<usize>,
+}
+
+#[inline]
+fn quiet_float(bits: u32) -> u32 {
+    if bits & 0x7fff_ffff > 0x7f80_0000 {
+        bits | 0x0040_0000
+    } else {
+        bits
+    }
+}
+
 impl UniformWrite {
+    pub(super) fn fixed(&self, element: usize) -> Option<FixedWrite> {
+        (self.kind == ScalarKind::Float
+            && self.dimension == 0
+            && matches!(self.width, 1 | 3)
+            && element < self.size)
+            .then(|| FixedWrite {
+                width: self.width,
+                query: element * usize::from(self.width),
+                vertex: self.vertex.map(|start| start + (element * self.stride)),
+                fragment: self.fragment.map(|start| start + (element * self.stride)),
+            })
+    }
+
     pub(super) fn new(
         uniform: &UniformInfo,
         vertex_bytes: usize,
@@ -294,6 +324,7 @@ impl ContextCore {
         self.apply_uniform(setter, location, transpose, input)
     }
 
+    #[inline]
     pub fn set_uniform_typed(
         &mut self,
         location: Option<ObjectHandle>,
@@ -301,10 +332,93 @@ impl ContextCore {
         transpose: bool,
         input: UniformInput<'_>,
     ) -> Reply {
+        // The fixed FIFO shapes are already length-checked by the reader.
+        // All other inputs keep the original validation and error precedence.
+        let written = match (setter, &input) {
+            (UniformSetter::Float(UniformWidth::One), UniformInput::Scalar(values)) => {
+                self.try_uniform_fixed::<1, 4>(location, [(values[0] as f32).to_bits()])
+            }
+            (UniformSetter::FloatList(UniformWidth::Three), UniformInput::ListWords([x, y, z])) => {
+                self.try_uniform_fixed::<3, 12>(
+                    location,
+                    [x, y, z].map(|word| u32::from_le_bytes(*word)),
+                )
+            }
+            _ => false,
+        };
+        if written {
+            return Reply::Null;
+        }
         let Some(location) = self.uniform_write_location(location) else {
             return Reply::Null;
         };
         self.apply_uniform(setter.shape(), location, transpose, input)
+    }
+
+    // The offsets belong to a location in this exact link. Resolve the
+    // executable on each write rather than retaining any movable storage.
+    #[inline]
+    fn try_uniform_fixed<const N: usize, const BYTES: usize>(
+        &mut self,
+        handle: Option<ObjectHandle>,
+        words: [u32; N],
+    ) -> bool {
+        let Some(handle) = handle.filter(|_| !self.is_context_lost()) else {
+            return true;
+        };
+        let Some(index) = slot_index(
+            &self.render.locations,
+            handle,
+            ObjectKind::UniformLocation,
+            self.context_id,
+        ) else {
+            self.record_error(INVALID_OPERATION);
+            return true;
+        };
+        let location = self.render.locations[index].value.as_ref().unwrap();
+        let Some(write) = location
+            .fixed_write
+            .filter(|write| usize::from(write.width) == N)
+        else {
+            return false;
+        };
+        if self.render.current != Some(location.program) {
+            self.record_error(INVALID_OPERATION);
+            return true;
+        }
+        let Some(program_index) = slot_index(
+            &self.render.programs,
+            location.program,
+            ObjectKind::Program,
+            self.context_id,
+        ) else {
+            self.record_error(INVALID_OPERATION);
+            return true;
+        };
+        let program = self.render.programs[program_index].value.as_mut().unwrap();
+        if !program.linked || program.link_generation != location.link_generation {
+            self.record_error(INVALID_OPERATION);
+            return true;
+        }
+        let executable = program.executable.as_mut().unwrap();
+        if write.fragment.is_some() {
+            executable.fragment_uniform_version =
+                executable.fragment_uniform_version.saturating_add(1);
+        }
+        let query = &mut executable.values[location.uniform][write.query..write.query + N];
+        let mut bytes = [0; BYTES];
+        for (i, bits) in words.into_iter().enumerate() {
+            let word = quiet_float(bits);
+            query[i] = word;
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        if let Some(start) = write.vertex {
+            executable.vertex[start..start + BYTES].copy_from_slice(&bytes);
+        }
+        if let Some(start) = write.fragment {
+            executable.fragment[start..start + BYTES].copy_from_slice(&bytes);
+        }
+        true
     }
 
     fn uniform_write_location(
@@ -372,11 +486,7 @@ impl ContextCore {
                 };
                 // The old widening conversion quieted signaling NaNs. Preserve
                 // sign, payload, infinities and signed zero without a round trip.
-                return if bits & 0x7fff_ffff > 0x7f80_0000 {
-                    bits | 0x0040_0000
-                } else {
-                    bits
-                };
+                return quiet_float(bits);
             }
             let numeric = match &input {
                 UniformInput::Scalar(values) => values[index],
@@ -486,5 +596,209 @@ impl ContextCore {
             executable.sampler_epoch = executable.sampler_epoch.saturating_add(1);
         }
         Reply::Null
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use UniformSetter::{Float, FloatList};
+    use UniformWidth::{One, Three};
+
+    #[test]
+    fn fixed_writes_match_generic_versions_and_bits_across_locations_and_relinks() {
+        let (mut core, program, ..) = crate::render_tests::scene();
+        let layout = ProgramLayout {
+            uniforms: vec![
+                UniformInfo {
+                    active: ActiveInfo {
+                        name: "scalar[0]".into(),
+                        size: 6,
+                        ty: FLOAT,
+                    },
+                    vertex_offset: Some(0),
+                    fragment_offset: None,
+                    array_stride: 16,
+                    matrix_stride: 0,
+                },
+                UniformInfo {
+                    active: ActiveInfo {
+                        name: "vector[0]".into(),
+                        size: 2,
+                        ty: FLOAT_VEC3,
+                    },
+                    vertex_offset: Some(96),
+                    fragment_offset: Some(0),
+                    array_stride: 16,
+                    matrix_stride: 0,
+                },
+            ],
+            vertex_bytes: 128,
+            fragment_bytes: 32,
+            ..Default::default()
+        };
+        let link = |core: &mut ContextCore, id, success| {
+            let Reply::Link(request) = core.prepare_link(Some(program)) else {
+                panic!("no link request")
+            };
+            assert!(core.commit_link(
+                program,
+                request.request_id,
+                LinkOutcome {
+                    artifact_id: id,
+                    success,
+                    log: String::new(),
+                    layout: layout.clone(),
+                }
+            ));
+        };
+        link(&mut core, 200, true);
+        let location = |core: &mut ContextCore, name: &str| {
+            let Reply::Handle(location) = core.render_invoke(
+                "getUniformLocation",
+                &[
+                    Argument::Handle(program),
+                    Argument::Text(name.encode_utf16().collect()),
+                ],
+            ) else {
+                panic!("no uniform location")
+            };
+            location
+        };
+        let scalars = [0, 1, 2, 3, 4, 5].map(|i| location(&mut core, &format!("scalar[{i}]")));
+        let vectors = ["vector[0]", "vector[1]"].map(|name| location(&mut core, name));
+        let packed = [0x7fa12345_u32, 0x80000000, 0xffc01234].map(u32::to_le_bytes);
+        let read = |core: &ContextCore| {
+            let exe = core.render.programs[program.slot as usize - 1]
+                .value
+                .as_ref()
+                .unwrap()
+                .executable
+                .as_ref()
+                .unwrap();
+            (
+                exe.vertex.clone(),
+                exe.fragment.clone(),
+                exe.values.clone(),
+                exe.fragment_uniform_version,
+            )
+        };
+        let mut version = 0;
+        for fast in [true, false] {
+            for (i, scalar) in scalars.into_iter().enumerate() {
+                let val = if i == 0 { -0.0 } else { i as f64 / 7.0 };
+                let vector = vectors[i % 2];
+                if fast {
+                    core.set_uniform_typed(
+                        Some(scalar),
+                        Float(One),
+                        false,
+                        UniformInput::Scalar([val; 4]),
+                    );
+                    core.set_uniform_typed(
+                        Some(vector),
+                        FloatList(Three),
+                        false,
+                        UniformInput::ListWords(&packed),
+                    );
+                } else {
+                    core.set_uniform(
+                        "uniform1f",
+                        &[Argument::Handle(scalar), Argument::Number(val)],
+                    );
+                    core.set_uniform(
+                        "uniform3fv",
+                        &[
+                            Argument::Handle(vector),
+                            Argument::Floats(packed.map(f32::from_le_bytes).into()),
+                        ],
+                    );
+                }
+                version += 1;
+                assert_eq!(read(&core).3, version);
+            }
+            assert_eq!(core.get_error(), NO_ERROR);
+            let (v, f, query, _) = read(&core);
+            let expected = [0x7fe12345, 0x80000000, 0xffc01234];
+            assert_eq!(query[1], expected.repeat(2));
+            assert_eq!(
+                query[0],
+                [
+                    0x80000000_u32,
+                    (1.0_f32 / 7.0).to_bits(),
+                    (2.0_f32 / 7.0).to_bits(),
+                    (3.0_f32 / 7.0).to_bits(),
+                    (4.0_f32 / 7.0).to_bits(),
+                    (5.0_f32 / 7.0).to_bits()
+                ]
+            );
+            for i in 0..2 {
+                let row = i * 16;
+                assert_eq!(
+                    f[row..row + 12],
+                    expected.map(u32::to_le_bytes).as_flattened()[..]
+                );
+                assert_eq!(f[row + 12..row + 16], [0; 4]);
+            }
+            assert_eq!(v[96..], f);
+        }
+
+        let initial_error = core.error_revision();
+        for invalid in [
+            ObjectHandle {
+                context_id: 2,
+                ..vectors[0]
+            },
+            ObjectHandle {
+                generation: vectors[0].generation + 1,
+                ..vectors[0]
+            },
+            scalars[0], // valid identity but wrong reflected shape
+        ] {
+            core.set_uniform_typed(
+                Some(invalid),
+                FloatList(Three),
+                false,
+                UniformInput::ListWords(&packed),
+            );
+            assert_eq!(core.get_error(), INVALID_OPERATION);
+        }
+        assert_eq!(core.error_revision(), initial_error + 3);
+        assert_eq!(read(&core).3, 12);
+        link(&mut core, 201, false);
+        core.set_uniform_typed(
+            Some(scalars[0]),
+            Float(One),
+            false,
+            UniformInput::Scalar([1.0; 4]),
+        );
+        assert_eq!(core.get_error(), INVALID_OPERATION);
+        link(&mut core, 202, true);
+        let fresh = location(&mut core, "vector[0]");
+        core.set_uniform_typed(
+            Some(vectors[0]),
+            FloatList(Three),
+            false,
+            UniformInput::ListWords(&packed),
+        );
+        assert_eq!(core.get_error(), INVALID_OPERATION);
+        assert_eq!(read(&core).3, 0);
+        core.set_uniform_typed(
+            Some(fresh),
+            FloatList(Three),
+            false,
+            UniformInput::ListWords(&packed[..2]),
+        );
+        assert_eq!(core.get_error(), INVALID_VALUE);
+        assert_eq!(read(&core).3, 0);
+        assert!(core.mark_lost());
+        assert_eq!(core.get_error(), CONTEXT_LOST_WEBGL);
+        core.set_uniform_typed(
+            Some(fresh),
+            FloatList(Three),
+            false,
+            UniformInput::ListWords(&packed),
+        );
+        assert_eq!(core.get_error(), NO_ERROR);
     }
 }

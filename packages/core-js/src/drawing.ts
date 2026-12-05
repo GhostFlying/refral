@@ -6,15 +6,17 @@ import type {
   ReadPixelsPlan, ReadPixelsRequest, DomTextureUploadPlan, DomTextureUploadRequest,
 } from "@refral/core-api";
 import { JsBufferCore } from "./buffers.js";
-import { SemanticContext } from "./context.js";
+import { SemanticContext, UniformLocation } from "./context.js";
 import { framebufferAttachmentPoint } from "./resources.js";
+import type { LogicalObject } from "./resources.js";
 
 type ShaderObject = NonNullable<ReturnType<SemanticContext["createShader"]>>;
 type ProgramObject = NonNullable<ReturnType<SemanticContext["createProgram"]>>;
-type LocationObject = NonNullable<ReturnType<SemanticContext["getUniformLocation"]>>;
+type LocationObject = UniformLocation;
 type TextureObject = NonNullable<ReturnType<SemanticContext["createTexture"]>>;
 type RenderbufferObject = NonNullable<ReturnType<SemanticContext["createRenderbuffer"]>>;
 type FramebufferObject = NonNullable<ReturnType<SemanticContext["createFramebuffer"]>>;
+type DrawingObject = LogicalObject | LocationObject;
 type DrawingHandle = ShaderHandle | ProgramHandle | UniformLocationHandle | TextureHandle | RenderbufferHandle | FramebufferHandle | VertexArrayHandle;
 type ObjectKind = DrawingHandle["kind"];
 type ResourceKind = "texture" | "renderbuffer" | "framebuffer";
@@ -22,7 +24,7 @@ type ResourceKind = "texture" | "renderbuffer" | "framebuffer";
 interface ObjectSlot {
   kind: ObjectKind;
   generation: number;
-  value: object | null;
+  value: DrawingObject | null;
 }
 
 const MAX_U32 = 0xffff_ffff;
@@ -32,7 +34,6 @@ const bufferOperations = new Set([
 ]);
 type UniformOperation = (gl: SemanticContext, location: LocationObject | null, args: unknown[]) => void;
 const uniformOperations: Record<string, UniformOperation> = Object.assign(Object.create(null), {
-  uniform1f: (gl, loc, a) => gl.uniform1f(loc, a[1] as number),
   uniform2f: (gl, loc, a) => gl.uniform2f(loc, a[1] as number, a[2] as number),
   uniform3f: (gl, loc, a) => gl.uniform3f(loc, a[1] as number, a[2] as number, a[3] as number),
   uniform4f: (gl, loc, a) => gl.uniform4f(loc, a[1] as number, a[2] as number, a[3] as number, a[4] as number),
@@ -42,7 +43,6 @@ const uniformOperations: Record<string, UniformOperation> = Object.assign(Object
   uniform4i: (gl, loc, a) => gl.uniform4i(loc, a[1] as number, a[2] as number, a[3] as number, a[4] as number),
   uniform1fv: (gl, loc, a) => gl.uniform1fv(loc, a[1] as ArrayLike<number>),
   uniform2fv: (gl, loc, a) => gl.uniform2fv(loc, a[1] as ArrayLike<number>),
-  uniform3fv: (gl, loc, a) => gl.uniform3fv(loc, a[1] as ArrayLike<number>),
   uniform4fv: (gl, loc, a) => gl.uniform4fv(loc, a[1] as ArrayLike<number>),
   uniform1iv: (gl, loc, a) => gl.uniform1iv(loc, a[1] as ArrayLike<number>),
   uniform2iv: (gl, loc, a) => gl.uniform2iv(loc, a[1] as ArrayLike<number>),
@@ -136,6 +136,7 @@ export class JsDrawingCore extends JsBufferCore implements DrawingCore {
   private readonly objectSlots = new Map<number, ObjectSlot>();
   private readonly reusableSlots: number[] = [];
   private readonly objectHandles = new WeakMap<object, DrawingHandle>();
+  private canonicalHandles = new WeakMap<object, DrawingObject>();
   private readonly locations = new Map<ProgramObject, Set<number>>();
   private nextObjectSlot = 1;
   private drawingDisposed = false;
@@ -186,7 +187,7 @@ export class JsDrawingCore extends JsBufferCore implements DrawingCore {
     return found.slot.value;
   }
 
-  private wrap(value: object | null, kind: ObjectKind): DrawingHandle | null {
+  private wrap(value: DrawingObject | null, kind: ObjectKind): DrawingHandle | null {
     if (value === null) return null;
     const previous = this.objectHandles.get(value);
     if (previous) return previous;
@@ -204,6 +205,7 @@ export class JsDrawingCore extends JsBufferCore implements DrawingCore {
     const handle = Object.freeze({ kind, contextId: this.contextId, slot: number, generation }) as DrawingHandle;
     this.objectSlots.set(number, { kind, generation, value });
     this.objectHandles.set(value, handle);
+    this.canonicalHandles.set(handle, value);
     if (kind === "texture") (value as TextureObject).handle = handle as TextureHandle;
     else if (kind === "renderbuffer") (value as RenderbufferObject).handle = handle as RenderbufferHandle;
     if (kind === "uniform-location") {
@@ -221,6 +223,7 @@ export class JsDrawingCore extends JsBufferCore implements DrawingCore {
     const slot = this.objectSlots.get(handle.slot)!;
     slot.value = null;
     this.objectHandles.delete(value);
+    this.canonicalHandles.delete(handle);
     if (slot.generation < MAX_U32) this.reusableSlots.push(handle.slot);
   }
 
@@ -261,6 +264,17 @@ export class JsDrawingCore extends JsBufferCore implements DrawingCore {
     if (operation === "drawElements") {
       return context.drawElements(args[0] as number, args[1] as number, args[2] as number, args[3] as number);
     }
+    if (operation === "uniform1f" || operation === "uniform3fv") {
+      if (this.isContextLost()) return;
+      const handle = args[0];
+      if (handle === null) return;
+      const canonical = this.canonicalHandles.get(handle as object);
+      const location = canonical instanceof UniformLocation ? canonical
+        : this.resolveObject(handle, "uniform-location") as LocationObject | null;
+      if (!location) return;
+      if (operation === "uniform1f") return context.uniform1f(location, args[1] as number);
+      return context.uniform3fv(location, args[1] as ArrayLike<number>);
+    }
     const uniform = uniformOperations[operation];
     if (uniform) {
       if (this.isContextLost()) return;
@@ -292,7 +306,7 @@ export class JsDrawingCore extends JsBufferCore implements DrawingCore {
       return;
     }
     if (Object.hasOwn(resourceCreates, operation)) {
-      return this.wrap(this.context.invoke(operation, args) as object | null, resourceCreates[operation]);
+      return this.wrap(this.context.invoke(operation, args) as DrawingObject | null, resourceCreates[operation]);
     }
     if (Object.hasOwn(resourceChecks, operation)) {
       const value = this.resolveObject(args[0], resourceChecks[operation], false);
@@ -328,7 +342,7 @@ export class JsDrawingCore extends JsBufferCore implements DrawingCore {
       return result;
     }
     if (operation === "createShader" || operation === "createProgram") {
-      return this.wrap(this.context.invoke(operation, args) as object | null,
+      return this.wrap(this.context.invoke(operation, args) as DrawingObject | null,
         operation === "createShader" ? "shader" : "program");
     }
     if (operation === "isShader" || operation === "isProgram") {
@@ -381,22 +395,22 @@ export class JsDrawingCore extends JsBufferCore implements DrawingCore {
       if (operation === "getAttachedShaders") {
         return (result as ShaderObject[] | null)?.map(shader => this.wrap(shader, "shader")) ?? null;
       }
-      if (operation === "getUniformLocation") return this.wrap(result as object | null, "uniform-location");
+      if (operation === "getUniformLocation") return this.wrap(result as LocationObject | null, "uniform-location");
       return result;
     }
     const result = this.context.invoke(operation, args);
     if (operation === "getParameter") {
-      if (args[0] === VERTEX_ARRAY_BINDING_OES) return this.wrap(result as object | null, 'vertex-array');
-      if (args[0] === GL.CURRENT_PROGRAM) return this.wrap(result as object | null, "program");
+      if (args[0] === VERTEX_ARRAY_BINDING_OES) return this.wrap(result as DrawingObject | null, 'vertex-array');
+      if (args[0] === GL.CURRENT_PROGRAM) return this.wrap(result as DrawingObject | null, "program");
       if (args[0] === GL.ARRAY_BUFFER_BINDING || args[0] === GL.ELEMENT_ARRAY_BUFFER_BINDING) return this.toHandle(result, true);
       if (args[0] === GL.TEXTURE_BINDING_2D || args[0] === GL.TEXTURE_BINDING_CUBE_MAP) {
-        return this.wrap(result as object | null, "texture");
+        return this.wrap(result as DrawingObject | null, "texture");
       }
-      if (args[0] === GL.RENDERBUFFER_BINDING) return this.wrap(result as object | null, "renderbuffer");
-      if (args[0] === GL.FRAMEBUFFER_BINDING) return this.wrap(result as object | null, "framebuffer");
+      if (args[0] === GL.RENDERBUFFER_BINDING) return this.wrap(result as DrawingObject | null, "renderbuffer");
+      if (args[0] === GL.FRAMEBUFFER_BINDING) return this.wrap(result as DrawingObject | null, "framebuffer");
     }
     if (operation === "getFramebufferAttachmentParameter" && args[2] === GL.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME) {
-      return this.wrap(result as object | null, args[1] === GL.COLOR_ATTACHMENT0 ? "texture" : "renderbuffer");
+      return this.wrap(result as DrawingObject | null, args[1] === GL.COLOR_ATTACHMENT0 ? "texture" : "renderbuffer");
     }
     if (operation === "getVertexAttrib" && args[1] === GL.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING) return this.toHandle(result, true);
     return result;
@@ -418,6 +432,7 @@ export class JsDrawingCore extends JsBufferCore implements DrawingCore {
     super.dispose();
     this.context.dispose();
     this.registryCompiler.dispose();
+    this.canonicalHandles = new WeakMap();
     this.objectSlots.clear();
     this.reusableSlots.length = 0;
     this.locations.clear();

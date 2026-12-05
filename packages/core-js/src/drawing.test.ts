@@ -16,7 +16,7 @@ function createContext(attributes: LinkedProgram['attributes'] = [
   uniforms: [{ name: "u_color", type: GL.FLOAT_VEC4, size: 1, vertexOffset: 0, fragmentOffset: 0,
     arrayStride: 0, matrixStride: 0 }],
   vertexUniformBufferSize: 16, fragmentUniformBufferSize: 16,
-}) {
+}, samplers: LinkedProgram["samplers"] = []) {
   const host = {
     limits: { maxTextureDimension2D: 4096, maxBufferSize: 4096 },
     draw: vi.fn<SemanticHost["draw"]>(), clear: vi.fn<SemanticHost["clear"]>(),
@@ -36,7 +36,7 @@ function createContext(attributes: LinkedProgram['attributes'] = [
         success: vertex.success && fragment.success, log: "",
         vertexWGSL: `vertex-${nextExecutable++}`, fragmentWGSL: "fragment",
         vertexEntryPoint: "main", fragmentEntryPoint: "main",
-        attributes, ...uniformLayout, samplers: [], driverUniformBufferSize: 32,
+        attributes, ...uniformLayout, samplers, driverUniformBufferSize: 32,
       };
     },
   };
@@ -45,13 +45,14 @@ function createContext(attributes: LinkedProgram['attributes'] = [
   const dispose = vi.spyOn(registry, "dispose");
   const contextId = allocateContextId();
   const resources = new ExecutionResources(contextId, host);
+  const surface = { width: 64, height: 32 };
   const core = createJsDrawingCore({
     contextId, maxBufferBytes: 4096,
-    surface: { width: 64, height: 32 }, attributes: { depth: true },
+    surface, attributes: { alpha: true, depth: true },
     profile: { vertexAttributes: 4, vertexUniformVectors: 128, fragmentUniformVectors: 64,
       varyingVectors: 8, vertexTextureUnits: 4, fragmentTextureUnits: 4, combinedTextureUnits: 4 },
   }, { host, compiler: registry, resources });
-  return { core, host, registry, release, dispose, resources };
+  return { core, host, registry, release, dispose, resources, surface };
 }
 
 function createLinkedProgram(core: DrawingCore) {
@@ -145,6 +146,8 @@ describe("JS DrawingCore logical boundary", () => {
     expect(core.getError()).toBe(GL.INVALID_VALUE);
     core.bufferSubData(GL.ELEMENT_ARRAY_BUFFER, 3, new Uint8Array());
     const unchanged = draw();
+    expect(unchanged.attributes).toBe(earlier.attributes);
+    expect(unchanged.indices).toBe(earlier.indices);
     expect(unchanged.attributes[0]!.bufferVersion).toBe(earlier.attributes[0]!.bufferVersion);
     expect(unchanged.indices!.bufferVersion).toBe(earlier.indices!.bufferVersion);
 
@@ -153,6 +156,7 @@ describe("JS DrawingCore logical boundary", () => {
     const updated = draw();
     expect(updated.attributes[0]!.bufferVersion).toMatch(/:1:2$/);
     expect(updated.indices!.bufferVersion).toMatch(/:1:2$/);
+    expect(updated.indices).not.toBe(earlier.indices);
     expect(updated.vertexCount).toBe(2);
 
     core.bufferData(GL.ARRAY_BUFFER, new Uint8Array(24).fill(8), GL.STATIC_DRAW);
@@ -538,5 +542,364 @@ describe("JS DrawingCore logical boundary", () => {
     expect(core.captureTarget()).toMatchObject({ width: 2, height: 2, isDefault: false });
     core.invoke("clear", [GL.COLOR_BUFFER_BIT]);
     expect(core.getError()).toBe(GL.NO_ERROR);
+  });
+});
+
+describe("JS draw plans", () => {
+  it("reuses only current vertex descriptors and keeps the published bytes and constants", () => {
+    const { core, host } = createContext([
+      { name: "position", type: GL.FLOAT_VEC2, size: 1, location: 0 },
+      { name: "other", type: GL.FLOAT, size: 1, location: 1 },
+    ]);
+    const { program } = createLinkedProgram(core);
+    const draw = (first = 0, count = 3, error: number = GL.NO_ERROR) => {
+      const before = host.draw.mock.calls.length;
+      core.invoke("drawArrays", [GL.TRIANGLES, first, count]);
+      expect(core.getError()).toBe(error);
+      expect(host.draw.mock.calls).toHaveLength(before + Number(!error && count > 0));
+      return host.draw.mock.lastCall![0];
+    };
+    core.invoke("useProgram", [program]);
+    const vao = core.invoke("createVertexArrayOES", []);
+    core.invoke("bindVertexArrayOES", [vao]);
+    const vertices = core.createBuffer()!;
+    core.bindBuffer(GL.ARRAY_BUFFER, vertices);
+    core.bufferData(GL.ARRAY_BUFFER, new Uint8Array(36).fill(11), GL.STATIC_DRAW);
+    core.invoke("vertexAttribPointer", [0, 2, GL.FLOAT, false, 12, 4]); // Exactly 3 vertices.
+    core.invoke("enableVertexAttribArray", [0]);
+    const first = draw();
+    expect(draw(1, 2).attributes).toBe(first.attributes);
+    draw(1, 3, GL.INVALID_OPERATION);
+    core.invoke("vertexAttribPointer", [1, 1, GL.FLOAT, false, 16, 16]); // Just 2 vertices.
+    core.invoke("enableVertexAttribArray", [1]);
+    draw(0, 3, GL.INVALID_OPERATION);
+    core.invoke("disableVertexAttribArray", [1]);
+    expect(draw().attributes[1]!.data).toBeNull();
+    core.invoke("vertexAttribPointer", [0, 2, GL.FLOAT, false, 12, 8]);
+    draw(0, 3, GL.INVALID_OPERATION);
+    const strided = draw(0, 2);
+    expect(strided.attributes[0]!.offset).toBe(8);
+    core.bufferData(GL.ARRAY_BUFFER, new Uint8Array(16).fill(22), GL.STATIC_DRAW);
+    draw(0, 2, GL.INVALID_OPERATION);
+    expect(draw(0, 1).attributes[0]!.data![0]).toBe(22);
+    core.invoke("vertexAttrib2f", [1, 2, 3]);
+    const constant = draw(0, 1);
+    expect(constant.attributes[1]!.constant).toEqual([2, 3, 0, 1]);
+    expect(first.attributes[1]!.constant).toEqual([0, 0, 0, 1]);
+    expect(first.attributes[0]).toMatchObject({ offset: 4, stride: 12 });
+    expect(first.attributes[0]!.data![0]).toBe(11);
+
+    core.invoke("bindVertexArrayOES", [null]);
+    const defaults = draw();
+    expect(defaults.attributes[0]!.data).toBeNull();
+    expect(defaults.attributes[1]!.constant).toBe(constant.attributes[1]!.constant);
+    core.deleteBuffer(vertices);
+    core.invoke("bindVertexArrayOES", [vao]);
+    const retained = draw(0, 1);
+    expect(retained.attributes[0]!.data).toBe(constant.attributes[0]!.data);
+    expect(retained.attributes[0]!.bufferVersion).toBe(constant.attributes[0]!.bufferVersion);
+    core.invoke("linkProgram", [program]);
+    const relinked = draw(0, 1);
+    expect(relinked.program).not.toBe(retained.program);
+    expect(relinked.attributes).not.toBe(retained.attributes);
+    core.invoke("deleteVertexArrayOES", [vao]);
+    expect(draw().attributes[0]!.data).toBeNull();
+    expect(core.markLost()).toBe(true);
+    expect(core.getError()).toBe(GL.CONTEXT_LOST_WEBGL);
+    core.invoke("drawArrays", [-1, -1, -1]);
+    expect(core.getError()).toBe(GL.NO_ERROR);
+    expect(host.draw.mock.lastCall![0].attributes[0]!.data).toBeNull();
+  });
+
+  it("revalidates index byte end and range max even when the descriptor can be reused", () => {
+    const { core, host } = createContext();
+    core.invoke("useProgram", [createLinkedProgram(core).program]);
+    core.bindBuffer(GL.ARRAY_BUFFER, core.createBuffer());
+    core.bufferData(GL.ARRAY_BUFFER, 24, GL.STATIC_DRAW);
+    core.invoke("vertexAttribPointer", [0, 2, GL.FLOAT, false, 0, 0]);
+    const index = core.createBuffer();
+    core.bindBuffer(GL.ELEMENT_ARRAY_BUFFER, index);
+    core.bufferData(GL.ELEMENT_ARRAY_BUFFER, new Uint8Array([0, 1, 2, 7]), GL.STATIC_DRAW);
+    const invoke = (count: number, type: number = GL.UNSIGNED_BYTE, offset = 0) =>
+      core.invoke("drawElements", [GL.TRIANGLES, count, type, offset]);
+    const draw = (count: number, type?: number, offset?: number) => {
+      invoke(count, type, offset);
+      expect(core.getError()).toBe(GL.NO_ERROR);
+      return host.draw.mock.lastCall![0];
+    };
+    core.invoke("enableVertexAttribArray", [0]);
+    const first = draw(2);
+    const larger = draw(3);
+    expect(larger.indices).toBe(first.indices);
+    expect([first.vertexCount, larger.vertexCount]).toEqual([2, 3]);
+    expect(draw(2, GL.UNSIGNED_BYTE, 1).indices).not.toBe(first.indices);
+    for (const count of [4, 5]) {
+      invoke(count);
+      expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    }
+    invoke(0, 0);
+    expect(core.getError()).toBe(GL.INVALID_ENUM);
+    core.bufferSubData(GL.ELEMENT_ARRAY_BUFFER, 3, new Uint8Array([1]));
+    const updated = draw(4);
+    expect(updated.indices).not.toBe(larger.indices);
+    expect(larger.indices!.data[3]).toBe(7);
+
+    core.invoke("enableElementIndexUint", []);
+    core.bufferData(GL.ELEMENT_ARRAY_BUFFER, new Uint8Array([0xff, 0xff, 0xff, 0xff]), GL.STATIC_DRAW);
+    invoke(1, GL.UNSIGNED_INT);
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    core.invoke("disableVertexAttribArray", [0]);
+    expect(draw(1, GL.UNSIGNED_INT)).toMatchObject({ vertexCount: 1, indices: null });
+    invoke(2, GL.UNSIGNED_INT);
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    const bytes = draw(1);
+    const shorts = draw(1, GL.UNSIGNED_SHORT);
+    expect(shorts.indices).not.toBe(bytes.indices);
+    expect(draw(1, GL.UNSIGNED_SHORT).indices).toBe(shorts.indices);
+    core.bindBuffer(GL.ELEMENT_ARRAY_BUFFER, core.createBuffer());
+    core.bufferData(GL.ELEMENT_ARRAY_BUFFER, new Uint8Array([0xff, 0xff, 0xff, 0xff]), GL.STATIC_DRAW);
+    expect(draw(1, GL.UNSIGNED_SHORT).indices).not.toBe(shorts.indices);
+  });
+
+  it("reads the live default dimensions and validates before zero-count or culled draws", () => {
+    const { core, host, surface } = createContext();
+    core.invoke("useProgram", [createLinkedProgram(core).program]);
+    const draw = (count = 3) => core.invoke("drawArrays", [GL.TRIANGLES, 0, count]);
+    draw();
+    const first = host.draw.mock.lastCall![0];
+    draw();
+    expect(host.draw.mock.lastCall![0].target).toBe(first.target);
+    surface.width = 0;
+    draw();
+    expect(host.draw).toHaveBeenCalledTimes(2);
+    surface.width = 65;
+    surface.height = 33;
+    draw();
+    const resized = host.draw.mock.lastCall![0];
+    expect(resized.target).toMatchObject({ width: 65, height: 33 });
+    expect(first.target).toMatchObject({ width: 64, height: 32 });
+    expect(resized.textures).toBe(first.textures);
+    core.invoke("bindFramebuffer", [GL.FRAMEBUFFER, core.invoke("createFramebuffer", [])]);
+    core.invoke("enableVertexAttribArray", [3]); // Enabled even though there is no active input at 3.
+    draw(0);
+    expect(core.getError()).toBe(GL.INVALID_OPERATION); // Missing binding comes before incomplete FBO.
+    core.invoke("disableVertexAttribArray", [3]);
+    core.bindBuffer(GL.ARRAY_BUFFER, core.createBuffer());
+    core.invoke("vertexAttribPointer", [0, 2, GL.FLOAT, false, 0, 0]);
+    core.invoke("enableVertexAttribArray", [0]);
+    core.invoke("enable", [GL.CULL_FACE]);
+    core.invoke("cullFace", [GL.FRONT_AND_BACK]);
+    draw();
+    expect(core.getError()).toBe(GL.INVALID_FRAMEBUFFER_OPERATION); // Before active bounds.
+    draw(0);
+    expect(core.getError()).toBe(GL.INVALID_FRAMEBUFFER_OPERATION);
+    core.invoke("bindFramebuffer", [GL.FRAMEBUFFER, null]);
+    draw();
+    expect(core.getError()).toBe(GL.INVALID_OPERATION); // Bounds before culling.
+    draw(0);
+    expect(core.getError()).toBe(GL.NO_ERROR);
+    expect(host.draw).toHaveBeenCalledTimes(3);
+  });
+
+  it("invalidates default sampling on texture mutations and never skips FBO feedback checks", () => {
+    const { core, host, resources } = createContext([], undefined, [
+      { name: "image", type: GL.SAMPLER_2D, size: 1, textureBinding: 0, samplerBinding: 1 },
+    ]);
+    const { program } = createLinkedProgram(core);
+    core.invoke("useProgram", [program]);
+    const uniform = () => core.invoke("getUniformLocation", [program, "image"]);
+    const draw = (count = 3) => core.invoke("drawArrays", [GL.TRIANGLES, 0, count]);
+    const sample = () => {
+      draw();
+      expect(core.getError()).toBe(GL.NO_ERROR);
+      return host.draw.mock.lastCall![0].textures;
+    };
+    const minify = (filter: number) => core.invoke("texParameteri", [GL.TEXTURE_2D, GL.TEXTURE_MIN_FILTER, filter]);
+    const define = (type: number = GL.UNSIGNED_BYTE) => core.invoke("texImage2D",
+      [GL.TEXTURE_2D, 0, GL.RGBA, 2, 2, 0, GL.RGBA, type, null]);
+    const bind = (texture: unknown) => core.invoke("bindTexture", [GL.TEXTURE_2D, texture]);
+    const empty = sample();
+    expect(sample()).toBe(empty);
+    const texture = core.invoke("createTexture", []);
+    bind(texture);
+    const undefinedImage = sample();
+    expect(undefinedImage).not.toBe(empty);
+    expect(undefinedImage[0]!.storage).toBeNull();
+    define();
+    expect(sample()).not.toBe(undefinedImage);
+    minify(GL.NEAREST);
+    const original = sample();
+    expect(original[0]!.storage?.width).toBe(2);
+    core.invoke("texSubImage2D", [GL.TEXTURE_2D, 0, 0, 0, 1, 1, GL.RGBA, GL.UNSIGNED_BYTE, new Uint8Array([1, 2, 3, 4])]);
+    const updated = sample();
+    expect(updated[0]!.storage).not.toBe(original[0]!.storage);
+    expect(updated[0]!.storage!.update!.data).toEqual(new Uint8Array([1, 2, 3, 4]));
+    core.invoke("copyTexSubImage2D", [GL.TEXTURE_2D, 0, 0, 0, 0, 0, 1, 1]);
+    expect(sample()[0]!.storage?.copy).toMatchObject({ width: 1, height: 1 });
+    core.invoke("copyTexImage2D", [GL.TEXTURE_2D, 0, GL.RGBA, 0, 0, 2, 2, 0]);
+    expect(sample()[0]!.storage?.copy).toMatchObject({ width: 2, height: 2 });
+
+    minify(GL.NEAREST_MIPMAP_NEAREST);
+    const incomplete = sample();
+    expect(incomplete[0]!.storage).toBeNull();
+    core.invoke("generateMipmap", [GL.TEXTURE_2D]);
+    const mipped = sample();
+    expect(mipped[0]!.mipImages).toHaveLength(2);
+    expect(sample()).toBe(mipped);
+    core.invoke("uniform1i", [uniform(), 1]);
+    const otherUnit = sample();
+    expect(otherUnit[0]!.mipImages).toBeUndefined();
+    core.invoke("uniform1iv", [uniform(), new Int32Array([0])]);
+    const rebound = sample();
+    expect(rebound[0]!.mipImages).toBe(mipped[0]!.mipImages);
+    expect(rebound).not.toBe(mipped);
+    core.invoke("uniform1i", [uniform(), 99]);
+    expect(core.getError()).toBe(GL.INVALID_VALUE);
+    expect(sample()).toBe(rebound);
+
+    const fbo = core.invoke("createFramebuffer", []);
+    core.invoke("bindFramebuffer", [GL.FRAMEBUFFER, fbo]);
+    core.invoke("framebufferTexture2D", [GL.FRAMEBUFFER, GL.COLOR_ATTACHMENT0, GL.TEXTURE_2D, texture, 0]);
+    const draws = host.draw.mock.calls.length;
+    for (const count of [0, 3]) {
+      draw(count);
+      expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    }
+    expect(host.draw).toHaveBeenCalledTimes(draws);
+    const apply = vi.spyOn(resources, "apply");
+    core.invoke("clear", [GL.COLOR_BUFFER_BIT]);
+    const write = apply.mock.lastCall?.[0];
+    expect(write?.kind).toBe("write-texture");
+    if (write?.kind === "write-texture") expect(write.version.contentVersion).toBe(write.previous.contentVersion + 1);
+    core.invoke("bindFramebuffer", [GL.FRAMEBUFFER, null]);
+    const afterClear = sample();
+    expect(afterClear).not.toBe(rebound);
+    expect(afterClear[0]!.mipImages).not.toBe(rebound[0]!.mipImages);
+    expect(afterClear[0]!.mipImages).toEqual(rebound[0]!.mipImages); // Target writes retain GPU storage.
+    core.invoke("linkProgram", [program]);
+    expect(sample()).not.toBe(afterClear);
+    core.invoke("deleteTexture", [texture]);
+    expect(sample()[0]).toMatchObject({ storage: null });
+
+    bind(core.invoke("createTexture", []));
+    core.invoke("enableFloatTextures", []);
+    define(GL.FLOAT);
+    core.invoke("texParameterf", [GL.TEXTURE_2D, GL.TEXTURE_MIN_FILTER, GL.LINEAR]);
+    expect(sample()[0]!.storage).toBeNull();
+    core.invoke("enableFloatLinearTextures", []);
+    expect(sample()[0]!.storage?.texelFormat).toBe("rgba32float");
+    expect(original[0]!.parameters.minFilter).toBe(GL.NEAREST);
+  });
+});
+
+describe("JS hot uniform setters", () => {
+  it("takes the canonical handle shortcut while retaining structural fallback and slot retirement", () => {
+    const layout = {
+      uniforms: [{ name: "u", type: GL.FLOAT, size: 1, vertexOffset: 0, fragmentOffset: null,
+        arrayStride: 0, matrixStride: 0 }],
+      vertexUniformBufferSize: 16, fragmentUniformBufferSize: 0,
+    };
+    const { core } = createContext([], layout);
+    const { core: foreignCore } = createContext([], layout);
+    const { program: foreignProgram } = createLinkedProgram(foreignCore);
+    const foreign = foreignCore.invoke("getUniformLocation", [foreignProgram, "u"]);
+    const { program } = createLinkedProgram(core);
+    core.invoke("useProgram", [program]);
+    const loc = () => core.invoke("getUniformLocation", [program, "u"]) as UniformLocationHandle;
+    const old = loc();
+    const lookup = vi.spyOn(core as unknown as { findObjectSlot: (...args: unknown[]) => unknown }, "findObjectSlot");
+    const set = (location: unknown, value = 1) => core.invoke("uniform1f", [location, value]);
+    set(old, 2);
+    set(null);
+    expect(lookup).not.toHaveBeenCalled();
+    set({ ...old }, 3);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(core.invoke("getUniform", [program, old])).toBe(3);
+    set(foreign);
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    set(7);
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    set(program);
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    core.invoke("linkProgram", [program]);
+    const fresh = loc();
+    expect(fresh).toMatchObject({ slot: old.slot, generation: old.generation + 1 });
+    lookup.mockClear();
+    for (const stale of [old, { ...old }]) {
+      set(stale);
+      expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    }
+    expect(lookup).toHaveBeenCalledTimes(2);
+    set(fresh, 4);
+    expect(lookup).toHaveBeenCalledTimes(2);
+    expect(core.invoke("getUniform", [program, fresh])).toBe(4);
+    core.invoke("deleteProgram", [program]);
+    set(fresh, 5);
+    expect(core.invoke("getUniform", [program, fresh])).toBe(5);
+    core.invoke("useProgram", [null]);
+    lookup.mockClear();
+    set(fresh);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    core.markLost();
+    expect(core.getError()).toBe(GL.CONTEXT_LOST_WEBGL);
+    lookup.mockClear();
+    const poison = { get kind() { throw new Error("lost context inspected a handle"); } };
+    set(poison);
+    core.invoke("uniform3fv", [poison, null]);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(core.getError()).toBe(GL.NO_ERROR);
+    foreignCore.dispose();
+    core.dispose();
+  });
+
+  it("preserves signed zero, NaN, arrays, bools, types and both packed stages", () => {
+    const { core, host } = createContext([], {
+      uniforms: [
+        { name: "single[0]", type: GL.FLOAT, size: 2, vertexOffset: 0, fragmentOffset: null, arrayStride: 16, matrixStride: 0 },
+        { name: "both", type: GL.FLOAT, size: 1, vertexOffset: 32, fragmentOffset: 0, arrayStride: 0, matrixStride: 0 },
+        { name: "flag", type: GL.BOOL, size: 1, vertexOffset: 36, fragmentOffset: null, arrayStride: 0, matrixStride: 0 },
+        { name: "vec", type: GL.FLOAT_VEC3, size: 1, vertexOffset: 48, fragmentOffset: 16, arrayStride: 0, matrixStride: 0 },
+      ],
+      vertexUniformBufferSize: 64, fragmentUniformBufferSize: 32,
+    });
+    const { program } = createLinkedProgram(core);
+    core.invoke("useProgram", [program]);
+    const location = (name: string) => core.invoke("getUniformLocation", [program, name]);
+    const single = location("single[1]"), both = location("both"), flag = location("flag"), vec = location("vec");
+    const query = (where: unknown) => core.invoke("getUniform", [program, where]);
+    core.invoke("uniform1f", [single, -0]);
+    core.invoke("uniform1f", [both, NaN]);
+    core.invoke("uniform1f", [flag, -2]);
+    core.invoke("uniform3fv", [vec, new Float32Array([NaN, -0, 3])]);
+    core.invoke("uniform3fv", [null, null]);
+    expect(core.getError()).toBe(GL.NO_ERROR);
+    expect(query(single)).toBe(-0);
+    expect(query(both)).toBeNaN();
+    expect(query(flag)).toBe(true);
+    expect(query(vec)).toEqual(new Float32Array([NaN, -0, 3]));
+    core.invoke("uniform1f", [vec, 7]);
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    core.invoke("uniform3fv", [single, new Float32Array(3)]);
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    core.invoke("uniform3fv", [single, new Float32Array(2)]);
+    expect(core.getError()).toBe(GL.INVALID_VALUE);
+    core.invoke("drawArrays", [GL.TRIANGLES, 0, 3]);
+    const { vertexUniforms, fragmentUniforms } = host.draw.mock.lastCall![0];
+    const view = (bytes: Uint8Array) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const vertex = view(vertexUniforms), fragment = view(fragmentUniforms);
+    expect(vertex.getFloat32(0, true)).toBe(0);
+    expect(vertex.getFloat32(16, true)).toBe(-0);
+    expect(vertex.getFloat32(32, true)).toBeNaN();
+    expect(fragment.getFloat32(0, true)).toBeNaN();
+    expect(vertex.getInt32(36, true)).toBe(1);
+    for (const [stage, offset] of [[vertex, 48], [fragment, 16]] as const) {
+      expect(stage.getFloat32(offset, true)).toBeNaN();
+      expect(stage.getFloat32(offset + 4, true)).toBe(-0);
+      expect(stage.getFloat32(offset + 8, true)).toBe(3);
+    }
+    core.invoke("uniform1f", [single, NaN]);
+    expect(query(single)).toBeNaN();
+    expect(vertex.getFloat32(16, true)).toBe(-0);
   });
 });

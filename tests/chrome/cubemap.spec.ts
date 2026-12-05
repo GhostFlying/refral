@@ -107,3 +107,52 @@ for (const name of cubemapCaseNames) {
     }
   });
 }
+
+test('distinct scissored clears retain values across an overflowing encoder and readback', async ({ page }) => {
+  await page.goto('/tests/fixtures/runner.html');
+  const results = await page.evaluate(async () => {
+    const path = '/packages/webgl/src/index.ts';
+    const { createWebGLOnWebGPU, getTestingHooks }: typeof import('@refral/webgl') = await import(/* @vite-ignore */ path);
+    const results = [];
+    for (const core of ['native', 'js', 'rust'] as const) {
+      const canvas = document.createElement('canvas');
+      canvas.width = 18;
+      canvas.height = 1;
+      const attributes = { alpha: false, depth: false, antialias: false, preserveDrawingBuffer: true };
+      const gl = core === 'native' ? canvas.getContext('webgl', attributes) as WebGLRenderingContext | null
+        : await createWebGLOnWebGPU(canvas, { version: 1, core, attributes });
+      if (!gl) throw new Error('Missing WebGL context.');
+      const hooks = core === 'native' ? null : getTestingHooks(gl);
+      const read = () => {
+        const pixels = new Uint8Array(canvas.width * 4);
+        gl.readPixels(0, 0, canvas.width, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        return Array.from(pixels);
+      };
+      try {
+        gl.clearColor(0, 0, 1, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.enable(gl.SCISSOR_TEST);
+        for (let x = 0; x < canvas.width; x++) {
+          gl.scissor(x, 0, 1, 1);
+          gl.colorMask(true, true, x % 2 === 0, true);
+          gl.clearColor(x % 2 === 0 ? 1 : 0, x % 2, 0, 0);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+        }
+        const first = read();
+        gl.scissor(0, 0, 1, 1);
+        gl.clearColor(1, 1, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        const second = read();
+        await hooks?.device.queue.onSubmittedWorkDone();
+        results.push({ core: hooks?.core ?? core, first, second, error: gl.getError(), validation: hooks?.errors ?? [] });
+      } finally {
+        if (hooks) await hooks.dispose();
+        else gl.getExtension('WEBGL_lose_context')?.loseContext();
+      }
+    }
+    return results;
+  });
+  const first = Array.from({ length: 18 }, (_, x) => x % 2 === 0 ? [255, 0, 0, 255] : [0, 255, 255, 255]).flat();
+  const second = [255, 255, 0, 255, ...first.slice(4)];
+  expect(results).toEqual(['native', 'js', 'rust'].map(core => ({ core, first, second, error: 0, validation: [] })));
+});

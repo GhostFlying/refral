@@ -6,6 +6,7 @@ import { CanvasReadback } from './canvas-readback.js';
 import { GeometryCache, VertexPrefixPlanner, vertexStreamKey } from './geometry-cache.js';
 import type { VertexPrefix } from './geometry-cache.js';
 import { UniformArena } from './uniform-arena.js';
+import { ClearParameters } from './clear-parameters.js';
 import { DrawRunStorage, drawRunCutoff, drawRunTesting, drawRunWindowDraws, scopedOptional } from './draw-runs.js';
 import type { DrawRunTestOptions } from './draw-runs.js';
 import { samplerKey } from './sampler-key.js';
@@ -19,6 +20,9 @@ export type { TextureBinding, DrawOperation } from "@refral/core-api";
 const littleEndian = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 const geometryCacheBytes = 32 * 1024 * 1024;
 const geometryCacheEntries = 512;
+const driverCacheEntries = 32;
+const driverCacheBytes = 64 * 1024;
+const sampledCacheEntries = 64;
 
 // Captured in the module's realm. Foreign documents, detached trees and shadow
 // trees use the observer directly. No author DOM methods run on a clean hit.
@@ -338,6 +342,31 @@ interface ProgramResources {
   pipelines: Map<string, GPURenderPipeline>;
 }
 
+interface DriverBinding {
+  layout: GPUBindGroupLayout;
+  size: number;
+  near: number;
+  far: number;
+  dimensions: number;
+  pointWidth: number;
+  pointHeight: number;
+  buffer: GPUBuffer;
+  group: GPUBindGroup;
+}
+
+interface SampledBinding {
+  layout: GPUBindGroupLayout;
+  textures: GPUTexture[];
+  samplers: GPUSampler[];
+  group: GPUBindGroup;
+}
+
+interface RetirementBatch {
+  id: number;
+  buffers: Set<GPUBuffer>;
+  textures: Set<GPUTexture>;
+}
+
 interface PassBindings {
   pipeline: GPURenderPipeline | null;
   textureGroup: GPUBindGroup | null;
@@ -426,11 +455,26 @@ function errorListener(errors: string[]) {
   return (event: Event) => { errors.push((event as GPUUncapturedErrorEvent).error.message); };
 }
 
+// A rejected queue fence is not proof that submitted work has stopped. Retry
+// without a busy loop, or allow definitive device loss to release ownership.
+async function waitForRetirement(device: GPUDevice): Promise<void> {
+  let finish = false;
+  const lost = device.lost.then(() => { finish = true; });
+  while (!finish) {
+    try {
+      await Promise.race([device.queue.onSubmittedWorkDone(), lost]);
+      return;
+    } catch {
+      if (!finish) await Promise.race([new Promise<void>(resolve => setTimeout(resolve, 16)), lost]);
+    }
+  }
+}
+
 const abandonedHosts = new FinalizationRegistry<{
   device: GPUDevice; listener: EventListener; textures: Set<GPUTexture>; buffers: Set<GPUBuffer>; ownsDevice: boolean;
 }>(resources => {
   resources.device.removeEventListener('uncapturederror', resources.listener);
-  void resources.device.queue.onSubmittedWorkDone().catch(() => {}).then(() => {
+  void waitForRetirement(resources.device).then(() => {
     for (const buffer of resources.buffers) buffer.destroy();
     for (const texture of resources.textures) texture.destroy();
     if (resources.ownsDevice) resources.device.destroy();
@@ -490,7 +534,14 @@ export class BrowserHost implements SemanticHost {
   private depthCache = new Map<string, GPUTexture>();
   private targetCache = new WeakMap<GPUTexture, Target>();
   private initialized = new WeakSet<GPUTexture>();
-  private readonly transientBuffers = new Set<GPUBuffer>();
+  private transientBuffers = new Set<GPUBuffer>();
+  private retiredTextures = new Set<GPUTexture>();
+  private readonly retiringTextures = new WeakSet<GPUTexture>();
+  private readonly retirementBatches = new Set<RetirementBatch>();
+  private retirementId = 0;
+  private retirementFence?: Promise<void>;
+  private retirementFenceId = 0;
+  private deviceLost = false;
   private previousIndexVersionOrVertexCount: string | number | undefined;
   private residentGeometry: ResidentGeometry | null = null;
   private readonly geometryCache = new GeometryCache(geometryCacheBytes, geometryCacheEntries,
@@ -499,24 +550,29 @@ export class BrowserHost implements SemanticHost {
     buffer => { this.transientBuffers.add(buffer); });
   private readonly vertexPrefixes: VertexPrefixPlanner;
   private readonly uniforms: UniformArena;
-  private lastSampledGroup?: {
-    layout: GPUBindGroupLayout;
-    textures: GPUTexture[];
-    samplers: GPUSampler[];
-    group: GPUBindGroup;
-  };
+  private lastSampledGroup?: SampledBinding;
+  private readonly sampledGroupCache = new Set<SampledBinding>();
+  private readonly sampledByLayout = new WeakMap<GPUBindGroupLayout, Set<SampledBinding>>();
+  private readonly sampledViews2D = new WeakMap<GPUTexture, GPUTextureView>();
+  private readonly sampledViewsCube = new WeakMap<GPUTexture, GPUTextureView>();
+  private readonly sampledTextures: GPUTexture[] = [];
+  private readonly sampledSamplers: GPUSampler[] = [];
   private readonly emptyTextureGroups = new WeakMap<GPUBindGroupLayout, GPUBindGroup>();
+  private emptyTextureLayout?: GPUBindGroupLayout;
   private readonly filterablePrograms = new WeakMap<LinkedProgram, ProgramResources>();
   private readonly programVariants = new WeakMap<LinkedProgram, Map<string, ProgramResources>>();
   private samplers = new Map<number, GPUSampler>();
   private clearPipelines = new Map<string, GPURenderPipeline>();
+  private clearResources?: { module: GPUShaderModule; layout: GPUPipelineLayout; parameters: ClearParameters };
   private textures = new Set<GPUTexture>();
   private buffers = new Set<GPUBuffer>();
-  private retiredTextures = new Set<GPUTexture>();
-  private lastDriverGroup: {
-    layout: GPUBindGroupLayout; width: number; height: number; near: number; far: number;
-    pointWidth: number; pointHeight: number; group: GPUBindGroup;
-  } | undefined;
+  // All ordinary and run pipelines on this host use the identical slot 2 layout.
+  private driverLayout?: GPUBindGroupLayout;
+  private readonly driverWords = new Uint32Array(new Float32Array(2).buffer);
+  private readonly driverFloats = new Float32Array(this.driverWords.buffer);
+  private readonly driverCache = new Set<DriverBinding>();
+  private driverBytes = 0;
+  private lastDriverGroup?: DriverBinding;
   private mipPipelines = new Map<GPUTextureFormat, GPURenderPipeline>();
   private textureCopyPipeline: GPURenderPipeline | null = null;
   private presentationConfigured = false;
@@ -615,6 +671,8 @@ export class BrowserHost implements SemanticHost {
     device.addEventListener("uncapturederror", this.handleError);
     abandonedHosts.register(this, { device, listener: this.handleError, textures: this.textures,
       buffers: this.buffers, ownsDevice }, this);
+    const owner = new WeakRef(this);
+    void device.lost.then(() => owner.deref()?.releaseLostRetirements());
   }
 
   static async create(canvas: HTMLCanvasElement | OffscreenCanvas, attributes: HostContextAttributes): Promise<BrowserHost> {
@@ -913,7 +971,7 @@ export class BrowserHost implements SemanticHost {
     this.initialized.add(texture);
     if (cached) {
       this.textureWriteEpoch++;
-      this.retiredTextures.add(cached.texture);
+      this.retireTexture(cached.texture);
     }
     this.sampledImageCache.set(first, {
       texture, layers, imagesRef: images, versions: images.map(image => image.reference),
@@ -1044,8 +1102,8 @@ export class BrowserHost implements SemanticHost {
         this.offscreenDiscard?.forget();
         if (this.defaultTarget) {
           this.textureWriteEpoch++;
-          this.retiredTextures.add(this.defaultTarget.color);
-          if (this.defaultTarget.depth) this.retiredTextures.add(this.defaultTarget.depth);
+          this.retireTexture(this.defaultTarget.color);
+          if (this.defaultTarget.depth) this.retireTexture(this.defaultTarget.depth);
         }
         const depthFormat = this.hasStencil ? (this.hasDepth ? "depth24plus-stencil8" : "stencil8") : "depth24plus";
         this.defaultTarget = {
@@ -1161,13 +1219,13 @@ export class BrowserHost implements SemanticHost {
     for (const [first, sampled] of this.sampledImageCache) {
       if (sampled.imagesRef.includes(storage)) {
         this.sampledImageCache.delete(first);
-        this.retiredTextures.add(sampled.texture);
+        this.retireTexture(sampled.texture);
       }
     }
     const texture = this.textureCache.get(storage);
     if (!texture) return;
     this.textureCache.delete(storage);
-    this.retiredTextures.add(texture);
+    this.retireTexture(texture);
   }
 
   retireDepth(id: number, generation: number): void {
@@ -1178,7 +1236,7 @@ export class BrowserHost implements SemanticHost {
       this.lastPassDraw = null;
       this.textureWriteEpoch++;
       this.depthCache.delete(key);
-      this.retiredTextures.add(texture);
+      this.retireTexture(texture);
     }
   }
 
@@ -1220,10 +1278,11 @@ export class BrowserHost implements SemanticHost {
         visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
         texture: { sampleType: unfilterable ? "unfilterable-float" : "float", viewDimension: sampler.type === GL.SAMPLER_CUBE ? 'cube' : '2d' } });
     }
-    const textureLayout = this.device.createBindGroupLayout({ entries: textureEntries });
-    const driverLayout = this.device.createBindGroupLayout({ entries: [
+    const textureLayout = textureEntries.length ? this.device.createBindGroupLayout({ entries: textureEntries })
+      : this.emptyTextureLayout ??= this.device.createBindGroupLayout({ entries: [] });
+    const driverLayout = this.driverLayout ??= this.device.createBindGroupLayout({ entries: [
       { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-        buffer: { type: "uniform" } },
+        buffer: { type: "uniform", minBindingSize: 32 } },
     ] });
     const groups: [GPUBindGroupLayout, GPUBindGroupLayout, GPUBindGroupLayout] =
       [uniformLayout, textureLayout, driverLayout];
@@ -1379,39 +1438,101 @@ export class BrowserHost implements SemanticHost {
       return group;
     }
     const last = this.lastSampledGroup;
-    const previous = last?.layout === layout && last.textures.length === elements.length ? last : undefined;
-    let textures: GPUTexture[] | undefined;
-    let samplers: GPUSampler[] | undefined;
-    for (let i = 0; i < elements.length; i++) {
-      const binding = bindings[i]!;
-      const cube = elements[i]!.type === GL.SAMPLER_CUBE;
-      if (cube !== (binding.dimension === 'cube')) throw new Error('Sampler and execution texture dimensions differ.');
-      const images = binding.mipImages ?? binding.cubeFaces;
-      const texture = images ? this.materializeSampledImages(images, cube ? 6 : 1)
-        : cube ? this.getBlackCubeTexture()
-          : binding.storage ? this.materializeTexture(binding.storage) : this.getBlackTexture();
-      const sampler = this.sampler(binding.parameters);
-      if (!textures) {
-        if (previous?.textures[i] === texture && previous.samplers[i] === sampler) continue;
-        // Keep the already-resolved prefix and collect the rest only on a miss.
-        textures = i ? previous!.textures.slice(0, i) : [];
-        samplers = i ? previous!.samplers.slice(0, i) : [];
+    const previous = last?.layout === layout ? last : undefined;
+    const textures = this.sampledTextures;
+    const samplers = this.sampledSamplers;
+    try {
+      for (let i = 0; i < elements.length; i++) {
+        const binding = bindings[i]!;
+        const cube = elements[i]!.type === GL.SAMPLER_CUBE;
+        if (cube !== (binding.dimension === 'cube')) throw new Error('Sampler and execution texture dimensions differ.');
+        const images = binding.mipImages ?? binding.cubeFaces;
+        const texture = images ? this.materializeSampledImages(images, cube ? 6 : 1)
+          : cube ? this.getBlackCubeTexture()
+            : binding.storage ? this.materializeTexture(binding.storage) : this.getBlackTexture();
+        const sampler = this.sampler(binding.parameters);
+        if (!textures.length) {
+          if (previous?.textures[i] === texture && previous.samplers[i] === sampler) continue;
+          for (let j = 0; j < i; j++) {
+            textures.push(previous!.textures[j]!);
+            samplers.push(previous!.samplers[j]!);
+          }
+        }
+        textures.push(texture);
+        samplers.push(sampler);
       }
-      textures.push(texture);
-      samplers!.push(sampler);
+      if (!textures.length) return previous!.group;
+      let bucket = this.sampledByLayout.get(layout);
+      // Layout identity fixes the order, bindings, sample type and view dimension.
+      if (bucket) {
+        candidates: for (const entry of bucket) {
+          for (let i = 0; i < elements.length; i++) {
+            if (textures[i] !== entry.textures[i] || samplers[i] !== entry.samplers[i]) continue candidates;
+          }
+          this.sampledGroupCache.delete(entry);
+          this.sampledGroupCache.add(entry);
+          this.lastSampledGroup = entry;
+          return entry.group;
+        }
+      }
+
+      const entries: GPUBindGroupEntry[] = [];
+      let reusable = true;
+      for (let i = 0; i < elements.length; i++) {
+        const element = elements[i]!;
+        const texture = textures[i]!;
+        const retiring = this.retiringTextures.has(texture);
+        if (retiring) reusable = false;
+        const dimension = element.type === GL.SAMPLER_CUBE ? 'cube' : '2d';
+        const views = dimension === 'cube' ? this.sampledViewsCube : this.sampledViews2D;
+        let view = views.get(texture);
+        if (!view) {
+          view = texture.createView({ dimension });
+          if (!retiring) views.set(texture, view);
+        }
+        entries.push({ binding: element.samplerBinding, resource: samplers[i]! },
+          { binding: element.textureBinding, resource: view });
+      }
+      const group = this.device.createBindGroup({ layout, entries });
+      this.stats.bindGroups++;
+      if (!reusable) return group;
+      if (!bucket) this.sampledByLayout.set(layout, bucket = new Set());
+      const entry = { layout, textures: textures.slice(), samplers: samplers.slice(), group };
+      bucket.add(entry);
+      if (this.sampledGroupCache.size === sampledCacheEntries) {
+        this.dropSampledGroup(this.sampledGroupCache.values().next().value!);
+      }
+      this.sampledGroupCache.add(entry);
+      this.lastSampledGroup = entry;
+      return group;
+    } finally {
+      textures.length = samplers.length = 0;
     }
-    if (!textures) return previous!.group;
-    const entries: GPUBindGroupEntry[] = [];
-    for (let i = 0; i < elements.length; i++) {
-      const element = elements[i]!;
-      entries.push({ binding: element.samplerBinding, resource: samplers![i]! });
-      const dimension = element.type === GL.SAMPLER_CUBE ? 'cube' : '2d';
-      entries.push({ binding: element.textureBinding, resource: textures[i]!.createView({ dimension }) });
+  }
+
+  private dropSampledGroup(entry: SampledBinding): void {
+    this.sampledGroupCache.delete(entry);
+    const bucket = this.sampledByLayout.get(entry.layout)!;
+    if (bucket.delete(entry) && !bucket.size) this.sampledByLayout.delete(entry.layout);
+    if (this.lastSampledGroup === entry) this.lastSampledGroup = undefined;
+  }
+
+  private retireTexture(texture: GPUTexture): void {
+    if (!this.textures.has(texture) || this.retiringTextures.has(texture)) return;
+    this.retiringTextures.add(texture);
+    this.sampledViews2D.delete(texture);
+    this.sampledViewsCube.delete(texture);
+    for (const entry of this.sampledGroupCache) {
+      if (entry.textures.includes(texture)) this.dropSampledGroup(entry);
     }
-    const group = this.device.createBindGroup({ layout, entries });
-    this.stats.bindGroups++;
-    this.lastSampledGroup = { layout, textures, samplers: samplers!, group };
-    return group;
+    if (this.deviceLost) this.destroyTexture(texture);
+    else this.retiredTextures.add(texture);
+  }
+
+  private destroyTexture(texture: GPUTexture): void {
+    if (!this.textures.delete(texture)) return;
+    this.stats.allocatedTextureBytes -= textureAllocationBytes(texture);
+    texture.destroy();
   }
 
   private sampler(parameters: TextureParameters): GPUSampler {
@@ -1941,32 +2062,61 @@ export class BrowserHost implements SemanticHost {
     const depthRange = state.depthRange;
     const near = depthRange[0], far = depthRange[1];
     const pointWidth = points ? width : 0, pointHeight = points ? height : 0;
-    const driverLayout = resources.groups[2];
-    const lastDriver = this.lastDriverGroup;
-    let driverGroup: GPUBindGroup;
-    if (lastDriver && lastDriver.layout === driverLayout && lastDriver.width === target.width &&
-        lastDriver.height === target.height && lastDriver.near === near && lastDriver.far === far &&
-        lastDriver.pointWidth === pointWidth && lastDriver.pointHeight === pointHeight) {
-      driverGroup = lastDriver.group;
-    } else {
-      const data = new ArrayBuffer(Math.max(32, program.driverUniformBufferSize));
-      const floats = new Float32Array(data);
-      const uints = new Uint32Array(data);
-      floats[0] = near; floats[1] = far;
-      uints[2] = ((target.height & 0xffff) << 16) | (target.width & 0xffff);
-      uints[3] = 0x817f7f7f;
-      uints[4] = 1 << 20;
-      uints[6] = pointWidth; uints[7] = pointHeight;
-      const buffer = this.createBuffer(new Uint8Array(data), GPUBufferUsage.UNIFORM);
-      driverGroup = this.device.createBindGroup({ layout: driverLayout, entries: [
-        { binding: 0, resource: { buffer } },
-      ] });
-      this.lastDriverGroup = { layout: driverLayout, width: target.width, height: target.height,
-        near, far, pointWidth, pointHeight, group: driverGroup };
-      this.stats.bindGroups++;
-    }
+    const driverGroup = this.driverGroup(resources.groups[2], Math.max(32, program.driverUniformBufferSize),
+      near, far, target.width, target.height, pointWidth, pointHeight);
     const draw: DrawBindings = { pipeline, textureGroup, driverGroup, vertexBuffers, indexBuffer, indexFormat, stencil: !!stencil };
     return { draw, resources, geometry };
+  }
+
+  private driverGroup(layout: GPUBindGroupLayout, size: number, near: number, far: number,
+    width: number, height: number, pointWidth: number, pointHeight: number): GPUBindGroup {
+    // Encode before comparing so f32 rounding, signed zero and NaN payloads
+    // are compared exactly as uploaded. The remaining words are u32.
+    this.driverFloats[0] = near;
+    this.driverFloats[1] = far;
+    const nearBits = this.driverWords[0]!;
+    const farBits = this.driverWords[1]!;
+    const dimensions = (((height & 0xffff) << 16) | (width & 0xffff)) >>> 0;
+    pointWidth >>>= 0;
+    pointHeight >>>= 0;
+    const last = this.lastDriverGroup;
+    if (last && last.layout === layout && last.size === size && last.near === nearBits && last.far === farBits &&
+        last.dimensions === dimensions && last.pointWidth === pointWidth && last.pointHeight === pointHeight) return last.group;
+    // The layout identity is implicit: every caller uses this host's driver layout.
+    for (const entry of this.driverCache) {
+      if (entry.layout === layout && entry.size === size && entry.near === nearBits && entry.far === farBits && entry.dimensions === dimensions &&
+          entry.pointWidth === pointWidth && entry.pointHeight === pointHeight) {
+        this.driverCache.delete(entry);
+        this.driverCache.add(entry);
+        this.lastDriverGroup = entry;
+        return entry.group;
+      }
+    }
+    const data = new ArrayBuffer(aligned(size, 4));
+    const words = new Uint32Array(data);
+    words[0] = nearBits; words[1] = farBits; words[2] = dimensions;
+    words[3] = 0x817f7f7f; words[4] = 1 << 20;
+    words[6] = pointWidth; words[7] = pointHeight;
+    const buffer = this.allocateBuffer(data.byteLength, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    this.writeBuffer(buffer, new Uint8Array(data));
+    const group = this.device.createBindGroup({ layout, entries: [{ binding: 0, resource: { buffer } }] });
+    this.stats.bindGroups++;
+    if (buffer.size > driverCacheBytes) {
+      this.transientBuffers.add(buffer);
+      return group;
+    }
+    while (this.driverCache.size >= driverCacheEntries || this.driverBytes + buffer.size > driverCacheBytes) {
+      const oldest = this.driverCache.values().next().value!;
+      this.driverCache.delete(oldest);
+      if (this.lastDriverGroup === oldest) this.lastDriverGroup = undefined;
+      this.driverBytes -= oldest.buffer.size;
+      this.transientBuffers.add(oldest.buffer);
+    }
+    const entry = { layout, size, near: nearBits, far: farBits, dimensions, pointWidth, pointHeight, buffer, group };
+    this.driverCache.add(entry);
+    this.driverBytes += buffer.size;
+    this.lastDriverGroup = entry;
+    return group;
   }
 
   private bindDrawState(pass: GPURenderPassEncoder, state: RasterState, target: Target,
@@ -2073,17 +2223,11 @@ export class BrowserHost implements SemanticHost {
     if (!writesColor && !writesDepth && !stencilWriteMask) return;
     const writeMask = colorBits & (target.opaque ? 7 : 15);
     const key = `${target.color.format}:${target.depth?.format}:${writesDepth}:${writeMask}:${stencilWriteMask}`;
+    const clearResources = this.clearResources ??= this.createClearResources();
     let pipeline = this.clearPipelines.get(key);
     if (!pipeline) {
-      const code = `struct Clear { color: vec4f, depth: f32 };
-        @group(0) @binding(0) var<uniform> value: Clear;
-        @vertex fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
-          var p = array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3));
-          return vec4f(p[index],value.depth,1);
-        }
-        @fragment fn fs() -> @location(0) vec4f { return value.color; }`;
-      const module = this.device.createShaderModule({ code });
-      pipeline = this.device.createRenderPipeline({ layout: "auto", vertex: { module, entryPoint: "vs" },
+      const { layout, module } = clearResources;
+      pipeline = this.device.createRenderPipeline({ layout, vertex: { module, entryPoint: "vs" },
         fragment: { module, entryPoint: "fs", targets: [{ format: target.color.format, writeMask }] },
         primitive: { topology: "triangle-list" },
         depthStencil: target.depth ? { format: target.depth.format,
@@ -2094,11 +2238,6 @@ export class BrowserHost implements SemanticHost {
       this.clearPipelines.set(key, pipeline);
       this.stats.pipelines++;
     }
-    const values = new Float32Array(8);
-    values.set(color, 0); values[4] = depth;
-    const buffer = this.createBuffer(new Uint8Array(values.buffer), GPUBufferUsage.UNIFORM, true);
-    const group = this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0),
-      entries: [{ binding: 0, resource: { buffer } }] });
     const pass = this.beginPass(target);
     this.runLayoutActive = false;
     this.resetPassBindings();
@@ -2111,10 +2250,28 @@ export class BrowserHost implements SemanticHost {
       pass.setStencilReference(this.passBindings.stencilReference);
     }
     this.applyScissor(pass, state, target);
-    pass.setBindGroup(0, group);
+    clearResources.parameters.stage(pass, color, depth);
     pass.draw(3);
-    this.stats.bindGroups++;
     if (snapshot.isDefault && (writeMask || this.offscreenDiscard && (writesDepth || stencilWriteMask))) this.defaultDirty = true;
+  }
+
+  private createClearResources() {
+    const group = this.device.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+        buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 32 } },
+    ] });
+    const layout = this.device.createPipelineLayout({ bindGroupLayouts: [group] });
+    const code = `struct Clear { color: vec4f, depth: f32 };
+        @group(0) @binding(0) var<uniform> value: Clear;
+        @vertex fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+          var p = array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3));
+          return vec4f(p[index],value.depth,1);
+        }
+        @fragment fn fs() -> @location(0) vec4f { return value.color; }`;
+    return { layout, module: this.device.createShaderModule({ code }),
+      parameters: new ClearParameters(this.device, group,
+        size => this.allocateBuffer(size, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST),
+        () => { this.stats.bindGroups++; }) };
   }
 
   private configurePresentation(): boolean {
@@ -2200,14 +2357,17 @@ export class BrowserHost implements SemanticHost {
     this.endPass();
     const presented = this.present();
     if (this.encoder) {
-      this.uniforms.upload((buffer, data, bytes) => {
+      const upload = (buffer: GPUBuffer, data: Uint8Array<ArrayBuffer>, bytes: number) => {
         this.device.queue.writeBuffer(buffer, 0, data, 0, bytes);
         this.completion.markIssued();
         this.stats.uploadedBytes += bytes;
-      }, buffer => { this.transientBuffers.add(buffer); });
+      };
+      this.uniforms.upload(upload, buffer => { this.transientBuffers.add(buffer); });
+      this.clearResources?.parameters.upload(upload);
       this.device.queue.submit([this.encoder.finish()]);
       this.completion.markIssued();
       this.encoder = null;
+      this.clearResources?.parameters.submitted(buffer => { this.transientBuffers.add(buffer); });
       this.runStorage.submitted();
       // Keep sub-threshold windows out of prediction entirely. After proving
       // a busy window, require a same-key streak before requesting a variant.
@@ -2219,6 +2379,7 @@ export class BrowserHost implements SemanticHost {
       this.submittedDraws = draws;
       this.stats.submits++;
     }
+    this.fenceRetirements();
     if (presented && this.retained) {
       this.retained.destination.transferFromImageBitmap(this.retained.producer.transferToImageBitmap());
     }
@@ -2239,21 +2400,45 @@ export class BrowserHost implements SemanticHost {
   flush(): void {
     if (this.disposed) return;
     this.submitEncoded();
-    this.lastDriverGroup = undefined;
+    this.completion.observe();
+  }
+
+  private fenceRetirements(): void {
+    if (this.transientBuffers.size || this.retiredTextures.size) {
+      this.retirementBatches.add({ id: ++this.retirementId, buffers: this.transientBuffers, textures: this.retiredTextures });
+      this.transientBuffers = new Set();
+      this.retiredTextures = new Set();
+    }
+    if (!this.retirementBatches.size) return;
+    if (this.deviceLost) {
+      this.releaseRetirements(this.retirementId);
+      return;
+    }
     const fence = this.completion.observe();
-    if (!this.transientBuffers.size && !this.retiredTextures.size) return;
-    const completed = [...this.transientBuffers];
+    const covered = this.retirementId;
+    if (fence === this.retirementFence && covered === this.retirementFenceId) return;
+    this.retirementFence = fence;
+    this.retirementFenceId = covered;
+    // A newer successful fence also covers any earlier rejected batch.
+    void fence.then(() => this.releaseRetirements(covered), () => {});
+  }
+
+  private releaseRetirements(covered: number): void {
+    for (const batch of this.retirementBatches) {
+      if (batch.id > covered) break;
+      this.retirementBatches.delete(batch);
+      for (const buffer of batch.buffers) this.destroyBuffer(buffer);
+      for (const texture of batch.textures) this.destroyTexture(texture);
+    }
+  }
+
+  private releaseLostRetirements(): void {
+    this.deviceLost = true;
+    this.releaseRetirements(this.retirementId);
+    for (const buffer of this.transientBuffers) this.destroyBuffer(buffer);
     this.transientBuffers.clear();
-    const retired = [...this.retiredTextures];
+    for (const texture of this.retiredTextures) this.destroyTexture(texture);
     this.retiredTextures.clear();
-    void fence.then(() => {
-      for (const buffer of completed) this.destroyBuffer(buffer);
-      for (const texture of retired) {
-        this.stats.allocatedTextureBytes -= textureAllocationBytes(texture);
-        this.textures.delete(texture);
-        texture.destroy();
-      }
-    }).catch(() => {});
   }
 
   finish(): void {
@@ -2290,9 +2475,10 @@ export class BrowserHost implements SemanticHost {
       this.canvasReadback ??= new CanvasReadback(this.device, this.stats, this.completion);
       return this.canvasReadback.capture(texture, width, height, () => this.getEncoder(), () => this.flush());
     } finally {
-      this.textures.delete(texture);
-      this.stats.allocatedTextureBytes -= width * height * 4;
-      texture.destroy();
+      this.retireTexture(texture);
+      // The synchronous capture submitted its copy. If it failed before submit,
+      // leave retirement queued for the encoder that still owns the texture.
+      if (!this.encoder) this.fenceRetirements();
     }
   }
 
@@ -2357,12 +2543,13 @@ export class BrowserHost implements SemanticHost {
     this.sizeObserver?.disconnect();
     this.beforeCanvasResize = undefined;
     abandonedHosts.unregister(this);
-    await this.device.queue.onSubmittedWorkDone().catch(() => {});
+    for (const texture of this.textures) this.retireTexture(texture);
+    await waitForRetirement(this.device);
     this.offscreenDiscard?.dispose();
     this.canvasReadback?.dispose();
     this.canvasReadback = null;
-    for (const buffer of this.buffers) buffer.destroy();
-    for (const texture of this.textures) texture.destroy();
+    for (const buffer of this.buffers) this.destroyBuffer(buffer);
+    for (const texture of this.textures) this.destroyTexture(texture);
     this.context.unconfigure();
     this.device.removeEventListener("uncapturederror", this.handleError);
     if (this.ownsDevice) this.device.destroy();
@@ -2374,10 +2561,17 @@ export class BrowserHost implements SemanticHost {
     this.geometryCache.clear();
     this.uniforms.clear();
     this.runStorage.clear();
-    this.textures.clear();
+    this.retiredTextures.clear();
+    this.retirementBatches.clear();
+    this.driverCache.clear();
+    this.driverBytes = 0;
+    this.lastDriverGroup = undefined;
+    this.clearResources?.parameters.clear();
+    this.clearResources = undefined;
+    this.clearPipelines.clear();
     this.sampledImageCache.clear();
-    this.lastSampledGroup = undefined;
-    this.stats.allocatedBufferBytes = 0;
-    this.stats.allocatedTextureBytes = 0;
+    this.depthCache.clear();
+    this.defaultTarget = this.blackTexture = this.blackCubeTexture = this.lastPresentedTexture = null;
+    this.resetPassBindings();
   }
 }

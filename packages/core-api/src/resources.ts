@@ -31,6 +31,7 @@ export type ResourceOperation =
   | { kind: 'generate-texture-mip'; version: TextureVersion; source: TextureVersion; width: number; height: number }
   | { kind: 'copy-texture'; version: TextureVersion; previous: TextureVersion | null;
       width: number; height: number; copy: TextureCopy }
+  /** Advance the reference in place without replacing the canonical TextureStorage. */
   | { kind: 'write-texture'; version: TextureVersion; previous: TextureVersion }
   | { kind: 'retire-texture'; version: TextureVersion }
   | { kind: 'retire-renderbuffer'; renderbuffer: RenderbufferHandle; storageGeneration: number };
@@ -54,12 +55,15 @@ export function textureImageKey(version: TextureVersion): string {
 }
 
 interface TextureRecord { version: TextureVersion; storage: TextureStorage }
+type TextureLevels = Map<number, TextureRecord>;
+type TextureFaces = (TextureLevels | undefined)[];
+type TextureGenerations = Map<number, TextureFaces>;
 interface DepthRecord { id: number; generations: Set<number> }
 let nextDepthId = 1;
 
 /** Canonical CPU execution records over the ordered operations from either core. */
 export class ExecutionResources implements ResourceRegistry {
-  private readonly textures = new Map<string, TextureRecord>();
+  private readonly textures = new Map<number, TextureGenerations>();
   private readonly depths = new Map<string, DepthRecord>();
   private readonly colors = new Map<string, Map<number, TextureStorage>>();
   private disposed = false;
@@ -79,28 +83,63 @@ export class ExecutionResources implements ResourceRegistry {
     }
   }
 
-  private version(version: TextureVersion): string {
+  private face(version: TextureVersion): number {
     if (version.texture.kind !== 'texture' || !Number.isSafeInteger(version.storageGeneration)
       || version.storageGeneration <= 0 || !Number.isSafeInteger(version.contentVersion)
       || version.contentVersion <= 0) throw new Error('Invalid texture execution version.');
     const target = version.imageTarget ?? GL.TEXTURE_2D;
+    const face = target === GL.TEXTURE_2D ? 0
+      : Number.isInteger(target) ? target - GL.TEXTURE_CUBE_MAP_POSITIVE_X + 1 : -1;
     const level = version.level ?? 0;
-    if ((target !== GL.TEXTURE_2D && !CUBE_FACES.some(face => face === target))
-      || !Number.isInteger(level) || level < 0 || level > 0x7fff_ffff) {
+    if (face < 0 || face > 6
+      || (face === 0 && target !== GL.TEXTURE_2D) || !Number.isSafeInteger(level) || level < 0) {
       throw new Error('Invalid texture image subresource.');
     }
     this.validateHandle(version.texture);
-    return textureImageKey(version);
+    return face;
+  }
+
+  private levels(version: TextureVersion, face: number): TextureLevels | undefined {
+    const { slot, generation } = version.texture;
+    return this.textures.get(slot)?.get(generation)?.[face];
   }
 
   private current(version: TextureVersion): TextureRecord {
-    const record = this.textures.get(this.version(version));
-    // The map key already identifies the context, object generation, face and level.
+    return this.requireVersion(this.levels(version, this.face(version))?.get(version.level ?? 0), version);
+  }
+
+  private requireVersion(record: TextureRecord | undefined, version: TextureVersion): TextureRecord {
     if (!record || record.version.storageGeneration !== version.storageGeneration
       || record.version.contentVersion !== version.contentVersion) {
       throw new Error('Texture execution operation refers to a stale version.');
     }
     return record;
+  }
+
+  private install(version: TextureVersion, face: number, storage: TextureStorage): void {
+    const { slot, generation } = version.texture;
+    let generations = this.textures.get(slot);
+    if (!generations) this.textures.set(slot, generations = new Map());
+    let faces = generations.get(generation);
+    if (!faces) generations.set(generation, faces = []);
+    (faces[face] ??= new Map()).set(version.level ?? 0, { version, storage });
+  }
+
+  private retire(version: TextureVersion, face: number, level: number): void {
+    const { slot, generation } = version.texture;
+    const generations = this.textures.get(slot);
+    const faces = generations?.get(generation);
+    const levels = faces?.[face];
+    const record = levels?.get(level);
+    if (!record) return; // Idempotent once the image has been retired.
+    this.requireVersion(record, version);
+    this.host.retireStorage(record.storage);
+    levels!.delete(level);
+    if (levels!.size) return;
+    delete faces![face];
+    for (const entries of faces!) if (entries) return;
+    generations!.delete(generation);
+    if (!generations!.size) this.textures.delete(slot);
   }
 
   private pixels(width: number, height: number, data: Uint8Array, texelFormat?: TextureStorage['texelFormat']): void {
@@ -114,6 +153,8 @@ export class ExecutionResources implements ResourceRegistry {
   apply(operation: ResourceOperation): void {
     if (operation.kind === 'retire-renderbuffer') {
       this.validateHandle(operation.renderbuffer);
+      if (operation.renderbuffer.kind !== 'renderbuffer' || !Number.isSafeInteger(operation.storageGeneration)
+        || operation.storageGeneration <= 0) throw new Error('Invalid renderbuffer storage identity.');
       const key = resourceHandleKey(operation.renderbuffer);
       const record = this.depths.get(key);
       if (record?.generations.delete(operation.storageGeneration)) {
@@ -128,47 +169,44 @@ export class ExecutionResources implements ResourceRegistry {
       }
       return;
     }
-    const key = this.version(operation.version);
+    const { version } = operation;
+    const face = this.face(version);
+    const level = version.level ?? 0;
     if (operation.kind === 'retire-texture') {
-      const record = this.textures.get(key);
-      if (!record) return;
-      this.current(operation.version);
-      this.host.retireStorage(record.storage);
-      this.textures.delete(key);
+      this.retire(version, face, level);
       return;
     }
+    const current = this.levels(version, face)?.get(level);
     if (operation.kind === 'write-texture') {
-      const record = this.current(operation.previous);
-      this.advance(operation.version, operation.previous);
+      const record = this.advance(version, operation.previous, current);
       // A rendered image stays in its GPU allocation through this version step.
-      record.version = operation.version;
-      record.storage.reference = operation.version;
+      record.version = version;
+      record.storage.reference = version;
       return;
     }
     if (operation.kind === 'generate-texture-mip') {
       const source = this.current(operation.source).storage;
-      if (resourceHandleKey(operation.source.texture) !== resourceHandleKey(operation.version.texture)
+      if (operation.source.texture.slot !== version.texture.slot
+        || operation.source.texture.generation !== version.texture.generation
         || (operation.source.imageTarget ?? GL.TEXTURE_2D) !== (operation.version.imageTarget ?? GL.TEXTURE_2D)
-        || (operation.source.level ?? 0) + 1 !== operation.version.level
+        || (operation.source.level ?? 0) !== level - 1
         || !source.width || !source.height || (source.width === 1 && source.height === 1)
         || operation.width !== Math.max(1, source.width >> 1)
         || operation.height !== Math.max(1, source.height >> 1)) {
         throw new Error('Invalid generated texture level.');
       }
-      const current = this.textures.get(key);
       this.validateDefinition(operation.version, current?.version);
       const storage = { reference: operation.version, generation: operation.version.storageGeneration,
         width: operation.width, height: operation.height, ...(source.texelFormat ? { texelFormat: source.texelFormat } : {}), mipSource: source };
       this.host.replaceStorage(current?.storage ?? null, storage);
-      this.textures.set(key, { version: operation.version, storage });
+      this.install(version, face, storage);
       return;
     }
     if (operation.kind === 'copy-texture') {
-      const previous = this.textures.get(key);
+      const previous = current;
       const { copy, width, height } = operation;
       if (operation.previous) {
-        const parent = this.current(operation.previous).storage;
-        this.advance(operation.version, operation.previous);
+        const parent = this.advance(version, operation.previous, current).storage;
         if (parent.width !== width || parent.height !== height) throw new Error('Invalid texture copy size.');
       } else this.validateDefinition(operation.version, previous?.version);
       if (![width, height, copy.x, copy.y, copy.width, copy.height].every(value =>
@@ -181,17 +219,16 @@ export class ExecutionResources implements ResourceRegistry {
         width, height, copy };
       if (operation.previous) storage.parent = previous!.storage;
       this.host.replaceStorage(previous?.storage ?? null, storage);
-      this.textures.set(key, { version: operation.version, storage });
+      this.install(version, face, storage);
       return;
     }
-    let previous = this.textures.get(key)?.storage ?? null;
+    let previous = current?.storage ?? null;
     const storage: TextureStorage = {
       reference: operation.version, generation: operation.version.storageGeneration,
       width: operation.width, height: operation.height,
     };
     if (operation.kind === 'update-texture') {
-      previous = this.current(operation.previous).storage;
-      this.advance(operation.version, operation.previous);
+      previous = this.advance(version, operation.previous, current).storage;
       if (!Number.isSafeInteger(operation.x) || !Number.isSafeInteger(operation.y)
         || operation.x < 0 || operation.y < 0 || operation.x + operation.width > previous.width
         || operation.y + operation.height > previous.height) throw new Error('Invalid texture update region.');
@@ -203,13 +240,13 @@ export class ExecutionResources implements ResourceRegistry {
       storage.update = { x: operation.x, y: operation.y, width: operation.width,
         height: operation.height, data: operation.data };
     } else {
-      this.validateDefinition(operation.version, this.textures.get(key)?.version);
+      this.validateDefinition(version, current?.version);
       this.pixels(operation.width, operation.height, operation.data, operation.texelFormat);
       if (operation.texelFormat) storage.texelFormat = operation.texelFormat;
       storage.data = operation.data;
     }
     this.host.replaceStorage(previous, storage);
-    this.textures.set(key, { version: operation.version, storage });
+    this.install(version, face, storage);
   }
 
   private validateDefinition(next: TextureVersion, previous?: TextureVersion): void {
@@ -219,10 +256,19 @@ export class ExecutionResources implements ResourceRegistry {
     }
   }
 
-  private advance(next: TextureVersion, previous: TextureVersion): void {
-    if (textureImageKey(next) !== textureImageKey(previous)
+  private advance(next: TextureVersion, previous: TextureVersion, record: TextureRecord | undefined): TextureRecord {
+    // next has already been validated and looked up. Exact identity and version
+    // comparisons also validate previous without a second registry lookup.
+    const handle = previous.texture;
+    if (handle.kind !== 'texture' || handle.contextId !== this.contextId) {
+      throw new Error('Execution resource refers to an invalid or foreign handle.');
+    }
+    if (next.texture.slot !== handle.slot || next.texture.generation !== handle.generation
+      || (next.imageTarget ?? GL.TEXTURE_2D) !== (previous.imageTarget ?? GL.TEXTURE_2D)
+      || (next.level ?? 0) !== (previous.level ?? 0)
       || next.storageGeneration !== previous.storageGeneration
       || next.contentVersion <= previous.contentVersion) throw new Error('Invalid texture content transition.');
+    return this.requireVersion(record, previous);
   }
 
   texture(version: TextureVersion): TextureStorage { return this.current(version).storage; }
@@ -266,7 +312,11 @@ export class ExecutionResources implements ResourceRegistry {
 
   dispose(): void {
     if (this.disposed) return;
-    for (const record of this.textures.values()) this.host.retireStorage(record.storage);
+    for (const generations of this.textures.values()) for (const faces of generations.values()) {
+      for (const levels of faces) if (levels) {
+        for (const record of levels.values()) this.host.retireStorage(record.storage);
+      }
+    }
     for (const record of this.depths.values()) {
       for (const generation of record.generations) this.host.retireDepth(record.id, generation);
     }

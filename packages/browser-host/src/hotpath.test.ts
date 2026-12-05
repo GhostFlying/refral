@@ -30,12 +30,20 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
 function fixture(float32Filterable = true, canvas: object = { width: 4, height: 4 },
   options?: DrawRunTestOptions) {
   if (options) drawRunTesting.set(canvas as OffscreenCanvas, options);
   const pass = {
     end: vi.fn(), setPipeline: vi.fn(), setViewport: vi.fn(), setScissorRect: vi.fn(), setBlendConstant: vi.fn(),
-    setBindGroup: vi.fn(), setVertexBuffer: vi.fn(), setIndexBuffer: vi.fn(), draw: vi.fn(), drawIndexed: vi.fn(),
+    setBindGroup: vi.fn((_slot: number, _group: GPUBindGroup, _offsets?: number[] | Uint32Array,
+      _start?: number, _length?: number) => {}), setStencilReference: vi.fn(), setVertexBuffer: vi.fn(), setIndexBuffer: vi.fn(), draw: vi.fn(), drawIndexed: vi.fn(),
   };
   const encoder = {
     beginRenderPass: vi.fn(() => pass), copyTextureToTexture: vi.fn(), copyBufferToTexture: vi.fn(), finish: vi.fn(),
@@ -47,8 +55,9 @@ function fixture(float32Filterable = true, canvas: object = { width: 4, height: 
   const createBindGroup = vi.fn((descriptor: GPUBindGroupDescriptor) => ({ descriptor }));
   const features = new Set(float32Filterable ? ['float32-filterable'] : []);
   const hasFeature = vi.spyOn(features, 'has');
+  const loss = deferred<void>();
   const device = {
-    features, limits: { maxBufferSize: 1 << 24, maxTextureDimension2D: 1024,
+    lost: loss.promise, features, limits: { maxBufferSize: 1 << 24, maxTextureDimension2D: 1024,
       minUniformBufferOffsetAlignment: 256, maxUniformBufferBindingSize: 65536,
       maxStorageBuffersInVertexStage: 1, maxStorageBufferBindingSize: 65536, minStorageBufferOffsetAlignment: 256,
       maxBindGroups: 4, maxBindingsPerBindGroup: 16, maxDynamicUniformBuffersPerPipelineLayout: 8,
@@ -63,14 +72,16 @@ function fixture(float32Filterable = true, canvas: object = { width: 4, height: 
     createShaderModule: vi.fn(() => ({ getCompilationInfo: vi.fn(async () => ({ messages: [] })) })),
     pushErrorScope: vi.fn(), popErrorScope: vi.fn(async (): Promise<GPUError | null> => null),
     createRenderPipelineAsync: vi.fn(async (_descriptor: GPURenderPipelineDescriptor) => ({ instanced: true })) ,
-    createRenderPipeline: vi.fn(() => ({ getBindGroupLayout: () => ({}) })), createSampler: vi.fn(() => ({})),
+    createRenderPipeline: vi.fn((_descriptor: GPURenderPipelineDescriptor) => ({ getBindGroupLayout: () => ({}) })), createSampler: vi.fn(() => ({})),
   };
   const context = { configure: vi.fn(), unconfigure: vi.fn(), getCurrentTexture: vi.fn(() =>
     texture({ size: { width: 4, height: 4 }, format: 'bgra8unorm', usage: 16 })) };
   const MockHost = BrowserHost as unknown as new (...args: unknown[]) => BrowserHost;
-  const host = new MockHost(canvas, device, context, 'bgra8unorm',
-    { info: {}, features: new Set() }, true, false, false, true, null);
-  return { host, device, pass, encoder, createBindGroup, hasFeature };
+  const createHost = (surface = canvas, ownsDevice = true, alpha = true, depth = false, stencil = false) =>
+    new MockHost(surface, device, context, 'bgra8unorm',
+      { info: {}, features: new Set() }, alpha, depth, stencil, true, null, ownsDevice);
+  const host = createHost();
+  return { host, createHost, loss, device, pass, encoder, createBindGroup, hasFeature };
 }
 
 function attribute(bufferVersion = 'v1', vertices = 64): AttributeSnapshot {
@@ -563,7 +574,7 @@ it('retains a separate unfilterable layout variant only on devices that require 
   expect(hasFeature).toHaveBeenCalledOnce();
 });
 
-it('reuses driver groups only for identical fields and within the current submission', async () => {
+it('reuses exact driver words across values, program switches, passes and submissions', async () => {
   const { host, pass } = fixture();
   let op = operation();
   const draw = () => {
@@ -582,7 +593,7 @@ it('reuses driver groups only for identical fields and within the current submis
   op = { ...op, state: { ...op.state, depthRange: [0.25, 0.75] } };
   const far = draw();
   expect(far).not.toBe(near);
-  expect(far).toMatchObject({ near: 0.25, far: 0.75 });
+  expect(far).toMatchObject({ near: 0x3e800000, far: 0x3f400000 });
   op = { ...op, mode: GL.POINTS };
   const points = draw();
   expect(points).not.toBe(far);
@@ -595,14 +606,25 @@ it('reuses driver groups only for identical fields and within the current submis
   op = { ...op, target: { ...op.target, width: 5 } };
   const resizedTarget = draw();
   expect(resizedTarget).not.toBe(resizedPoints);
+  const executable = op.program;
+  const slot2 = () => pass.setBindGroup.mock.calls.filter(([slot]) => slot === 2);
+  const bindingsBefore = slot2().length;
   op = { ...op, program: program() };
-  const newLayout = draw();
-  expect(newLayout).not.toBe(resizedTarget);
-  expect(draw()).toBe(newLayout);
+  expect(draw()).toBe(resizedTarget);
+  expect(host['programResources'](op.program, []).groups[2]).toBe(host['programResources'](executable, []).groups[2]);
+  expect(slot2()).toHaveLength(bindingsBefore);
+
+  op = { ...op, program: { ...program(), driverUniformBufferSize: 48 } };
+  const larger = draw();
+  expect(larger.buffer.size).toBe(48);
+  expect(larger).not.toBe(resizedTarget);
+  op = { ...op, program: executable };
+  expect(draw()).toBe(resizedTarget);
 
   host.flush();
-  expect(host['lastDriverGroup']).toBeUndefined();
-  expect(draw().group).not.toBe(newLayout.group);
+  await host['completion'].observe();
+  expect(resizedTarget.buffer.destroy).not.toHaveBeenCalled();
+  expect(draw()).toBe(resizedTarget);
   await host.dispose();
   expect(host['lastDriverGroup']).toBeUndefined();
 });
@@ -871,4 +893,283 @@ it('uploads a validated slab in chunks, including row zero exactly once and an o
     [...new Array(16).fill(3), ...new Array(16).fill(4)]]);
   expect(host.stats).toMatchObject({ draws: 10, physicalDraws: 8, fusedDraws: 4, fusedRuns: 2, ordinaryDraws: 6 });
   await host.dispose();
+});
+
+it('keys driver bindings by uploaded f32/u32 words, exact layout and binding size', async () => {
+  const { host, device } = fixture();
+  const a = host['programResources'](program(), []).groups[2];
+  const b = device.createBindGroupLayout({ entries: [] }) as unknown as GPUBindGroupLayout;
+  const get = (layout = a, near = 0, far = 1, size = 32) => host['driverGroup'](layout, size, near, far, 5, 6, 7, 8);
+  const initial = get();
+  expect(get(b)).not.toBe(initial);
+  expect(get()).toBe(initial);
+  const signed = get(a, -0);
+  expect(signed).not.toBe(initial);
+  expect(get(a, -0, 1 + 2 ** -25)).toBe(signed);
+  const nan = get(a, NaN);
+  expect(get(a, NaN)).toBe(nan);
+  const padded = get(a, -0, 1, 40);
+  expect(padded).not.toBe(signed);
+  const words = (index: number) => {
+    const data = device.queue.writeBuffer.mock.calls[index]![2] as Uint8Array;
+    return Array.from(new Uint32Array(data.buffer, data.byteOffset, data.byteLength / 4));
+  };
+  expect(words(0)).toEqual([0, 0x3f800000, 0x60005, 0x817f7f7f, 1 << 20, 0, 7, 8]);
+  expect(words(2)[0]).toBe(0x80000000);
+  expect(words(3)[0]).toBe(new Uint32Array(new Float32Array([NaN]).buffer)[0]);
+  expect(words(4)).toEqual([...words(2), 0, 0]);
+  await host.dispose();
+});
+
+it('fences driver LRU eviction between encodes and bounds resident bytes independently of pending bytes', async () => {
+  const { host, device } = fixture();
+  const op = operation();
+  const layout = host['programResources'](op.program, []).groups[2];
+  const get = (near: number, size = 32) => {
+    const group = host['driverGroup'](layout, size, near, 1, 4, 4, 0, 0);
+    return (group as unknown as { descriptor: { entries: { resource: GPUBufferBinding }[] } })
+      .descriptor.entries[0]!.resource.buffer;
+  };
+  const one = deferred<void>(), two = deferred<void>();
+  device.queue.onSubmittedWorkDone.mockReturnValueOnce(one.promise).mockReturnValueOnce(two.promise);
+  host.draw(op);
+  const evicted = get(0);
+  const kept = get(1);
+  for (let i = 2; i < 32; i++) get(i);
+  expect(get(1)).toBe(kept);
+  host.flush();
+  for (let i = 32; i < 34; i++) get(i);
+  host.draw({ ...op, state: { ...op.state, depthRange: [1, 1] } });
+  host['submitEncoded']();
+  expect(host['driverCache'].size).toBe(32);
+  expect(host['driverBytes']).toBe(1024);
+  one.resolve();
+  await one.promise;
+  await Promise.resolve();
+  expect(evicted.destroy).not.toHaveBeenCalled();
+  two.resolve();
+  await host['completion'].observe();
+  expect(evicted.destroy).toHaveBeenCalledOnce();
+  expect(kept.destroy).not.toHaveBeenCalled();
+
+  const half = get(4, 32 * 1024);
+  get(5, 32 * 1024);
+  expect(host['driverCache'].size).toBe(2);
+  expect(host['driverBytes']).toBe(64 * 1024);
+  const oversized = get(6, 64 * 1024 + 4);
+  expect(host['driverCache'].size).toBe(2);
+  host.flush();
+  await host['completion'].observe();
+  expect(oversized.destroy).toHaveBeenCalledOnce();
+  expect(half.destroy).not.toHaveBeenCalled();
+  await host.dispose();
+  expect(kept.destroy).toHaveBeenCalledOnce();
+  expect(half.destroy).toHaveBeenCalledOnce();
+  expect(host.stats.allocatedBufferBytes).toBe(0);
+});
+
+it('drains distinct clear snapshots on internal submit, rewinds after submit and fences overflow', async () => {
+  const { host, device, pass } = fixture();
+  const op = operation(storage());
+  const masked: DrawOperation['state'] = { ...op.state, colorMask: [true, false, true, false] };
+  const offsets: number[] = [];
+  pass.setBindGroup.mockImplementation((_slot, _group, values) => offsets.push(values![0]!));
+  const fence1 = deferred<void>(), fence2 = deferred<void>();
+  device.queue.onSubmittedWorkDone.mockReturnValueOnce(fence1.promise).mockReturnValueOnce(fence2.promise);
+  const color = [0, 0.5, 1, -0];
+  const writes: { buffer: GPUBuffer; data: Uint8Array; order: number }[] = [];
+  device.queue.writeBuffer.mockImplementation((buffer, _offset, data: Uint8Array, _start, bytes) => {
+    writes.push({ buffer, data: data.slice(0, bytes), order: device.queue.submit.mock.calls.length });
+  });
+  for (let i = 0; i < 17; i++) {
+    color[0] = i / 16;
+    host.clear(op.target, i & 1 ? masked : op.state, GL.COLOR_BUFFER_BIT, color, i & 1 ? 0.25 : 0.75);
+  }
+  color.fill(77);
+  expect(writes).toHaveLength(0);
+  host['submitEncoded']();
+  expect(offsets).toEqual([...Array.from({ length: 16 }, (_, i) => i * 256), 0]);
+  expect(writes.map(({ data, order }) => [data.length, order])).toEqual([[3872, 0], [32, 0]]);
+  for (let i = 0; i < 17; i++) {
+    const { data } = writes[i < 16 ? 0 : 1]!;
+    expect(Array.from(new Float32Array(data.buffer, (i % 16) * 256, 8)))
+      .toEqual([i / 16, 0.5, 1, -0, i & 1 ? 0.25 : 0.75, 0, 0, 0]);
+  }
+  const [firstPipeline, secondPipeline] = device.createRenderPipeline.mock.calls.map(([desc]) => desc);
+  expect(firstPipeline!.layout).toBe(secondPipeline!.layout);
+  expect(firstPipeline!.vertex.module).toBe(secondPipeline!.vertex.module);
+  expect(device.createBindGroupLayout.mock.calls[0]![0].entries).toEqual([
+    { binding: 0, visibility: 3, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 32 } },
+  ]);
+
+  host.clear(op.target, op.state, GL.COLOR_BUFFER_BIT, [0, 0, 0, 1], 1);
+  host.flush();
+  expect(offsets.at(-1)).toBe(0);
+  expect(writes.at(-1)).toMatchObject({ buffer: writes[0]!.buffer, order: 1 });
+  expect(writes[1]!.buffer.destroy).not.toHaveBeenCalled();
+  // The earlier submission can complete while the rewound page is still in use.
+  fence1.resolve();
+  await fence1.promise;
+  await Promise.resolve();
+  expect(writes[0]!.buffer.destroy).not.toHaveBeenCalled();
+  expect(writes[1]!.buffer.destroy).toHaveBeenCalledOnce();
+  fence2.resolve();
+  await host.dispose();
+  expect(writes[0]!.buffer.destroy).toHaveBeenCalledOnce();
+  expect(host.stats.allocatedBufferBytes).toBe(0);
+});
+
+it('keeps rejected retirements owned through retry, device loss and disposal', async () => {
+  const { host, device, loss } = fixture();
+  const one = deferred<void>(), two = deferred<void>(), three = deferred<void>();
+  device.queue.onSubmittedWorkDone.mockReturnValueOnce(one.promise)
+    .mockReturnValueOnce(two.promise).mockReturnValueOnce(three.promise);
+  const original = storage();
+  host.draw(operation(original));
+  const a = host['materializeTexture'](original);
+  host.retireStorage(original);
+  host.flush();
+  one.reject(new Error('no fence proof'));
+  await host['completion'].observe().catch(() => {});
+  expect(a.destroy).not.toHaveBeenCalled();
+  host.flush(); // Retry with no new GPU work.
+  two.resolve();
+  await host['completion'].observe();
+  expect(a.destroy).toHaveBeenCalledOnce();
+
+  const replacement = storage(8);
+  host.draw(operation(replacement));
+  const b = host['materializeTexture'](replacement);
+  host.retireStorage(replacement);
+  host.flush();
+  three.reject(new Error('device loss pending'));
+  await host['completion'].observe().catch(() => {});
+  expect(b.destroy).not.toHaveBeenCalled();
+  loss.resolve();
+  await loss.promise;
+  expect(b.destroy).toHaveBeenCalledOnce();
+  await host.dispose();
+  expect(a.destroy).toHaveBeenCalledOnce();
+  expect(b.destroy).toHaveBeenCalledOnce();
+  expect(host.stats.allocatedTextureBytes).toBe(0);
+});
+
+it('keeps clear, driver and sampled state isolated on a shared device and waits for a valid disposal fence', async () => {
+  const { createHost, device } = fixture();
+  const a = createHost({ width: 4, height: 4 }, false);
+  const b = createHost({ width: 4, height: 4 }, false);
+  const op = operation(storage());
+  a.draw(op); b.draw(op);
+  a.clear(op.target, op.state, GL.COLOR_BUFFER_BIT, [1, 0, 0, 1], 1);
+  b.clear(op.target, op.state, GL.COLOR_BUFFER_BIT, [0, 0, 1, 1], 1);
+  a.flush(); b.flush();
+  const driverA = a['lastDriverGroup']!;
+  const driverB = b['lastDriverGroup']!;
+  expect(driverA.layout).not.toBe(driverB.layout);
+  expect(driverA.buffer).not.toBe(driverB.buffer);
+  expect(a['clearResources']!.layout).not.toBe(b['clearResources']!.layout);
+
+  const executable = program([{ name: 'tex', type: GL.SAMPLER_2D, size: 1, samplerBinding: 0, textureBinding: 1 }]);
+  const bindings = [{ storage: null, parameters }];
+  const aGroup = a['sampledGroup'](a['programResources'](executable, bindings), bindings);
+  const bResources = b['programResources'](executable, bindings);
+  const bGroup = b['sampledGroup'](bResources, bindings);
+  expect(aGroup).not.toBe(bGroup);
+  device.queue.onSubmittedWorkDone.mockRejectedValueOnce(new Error('transient failure'));
+  const fence = deferred<void>();
+  device.queue.onSubmittedWorkDone.mockReturnValueOnce(fence.promise);
+  const disposing = a.dispose();
+  expect(driverA.buffer.destroy).not.toHaveBeenCalled();
+  fence.resolve();
+  await disposing;
+  expect(driverA.buffer.destroy).toHaveBeenCalledOnce();
+  expect(driverB.buffer.destroy).not.toHaveBeenCalled();
+  expect(device.destroy).not.toHaveBeenCalled();
+  expect(b['sampledGroup'](bResources, bindings)).toBe(bGroup);
+  await b.dispose();
+  expect(b.stats.allocatedBufferBytes).toBe(0);
+  expect(b.stats.allocatedTextureBytes).toBe(0);
+});
+
+it('bounds sampled tuple LRU across relinks and keeps view, dimension, order and fallback identities', async () => {
+  const { host, device } = fixture();
+  const executable = program([{ name: 'tex', type: GL.SAMPLER_2D, size: 2, samplerBinding: 0, textureBinding: 1 }]);
+  const image = storage();
+  const bindings = [{ storage: image, parameters }, { storage: null, parameters }];
+  const resources = host['programResources'](executable, bindings);
+  const group = (input = bindings) => host['sampledGroup'](resources, input);
+  const first = group();
+  const reversed = group([bindings[1]!, bindings[0]!]);
+  expect(reversed).not.toBe(first);
+  expect(group()).toBe(first);
+  const concrete = host['materializeTexture'](image);
+  expect(concrete.createView).toHaveBeenCalledExactlyOnceWith({ dimension: '2d' });
+  const cubeExecutable = program([{ name: 'cube', type: GL.SAMPLER_CUBE, size: 1, samplerBinding: 0, textureBinding: 1 }]);
+  const cube = [{ storage: null, dimension: 'cube' as const, parameters }];
+  const cubeResources = host['programResources'](cubeExecutable, cube);
+  const cubeGroup = host['sampledGroup'](cubeResources, cube);
+  expect(host['sampledGroup'](cubeResources, cube)).toBe(cubeGroup);
+  expect(host['blackCubeTexture']!.createView).toHaveBeenCalledExactlyOnceWith({ dimension: 'cube' });
+  expect(host['blackCubeTexture']).not.toBe(host['blackTexture']);
+
+  for (let i = 0; i < 64; i++) {
+    const res = host['programResources']({ ...executable }, bindings);
+    host['sampledGroup'](res, bindings);
+  }
+  expect(host['sampledGroupCache'].size).toBe(64);
+  expect(group()).not.toBe(first);
+  expect(concrete.createView).toHaveBeenCalledOnce(); // Group eviction is not view invalidation.
+  expect(device.createTexture).toHaveBeenCalledTimes(3); // One real 2D, one fallback per dimension.
+  host.retireStorage(image);
+  expect(host['sampledGroupCache'].size).toBe(0); // All remaining tuples referenced that concrete image.
+  expect(host['lastSampledGroup']).toBeUndefined();
+  expect(host['sampledViews2D'].has(concrete)).toBe(false);
+  expect(concrete.destroy).not.toHaveBeenCalled();
+  host.flush();
+  await host['completion'].observe();
+  expect(concrete.destroy).toHaveBeenCalledOnce();
+  await host.dispose();
+});
+
+it('reuses sampled groups across RTT writes in place but invalidates replacements and reused handles', async () => {
+  const { host } = fixture();
+  const registry = new ExecutionResources(1, host);
+  const version: TextureVersion = { texture: { kind: 'texture', contextId: 1, slot: 7, generation: 1 },
+    storageGeneration: 1, contentVersion: 1 };
+  const data = new Uint8Array(16);
+  const define = (version: TextureVersion) => registry.apply({ kind: 'define-texture', version, width: 2, height: 2, data });
+  define(version);
+  const executable = program([{ name: 'tex', type: GL.SAMPLER_2D, size: 1, samplerBinding: 0, textureBinding: 1 }]);
+  const sampled = (version: TextureVersion) => {
+    const bindings = [{ storage: registry.texture(version), parameters }];
+    return host['sampledGroup'](host['programResources'](executable, bindings), bindings);
+  };
+  const first = sampled(version);
+  const image = registry.texture(version);
+  const op = operation(image);
+  host.clear(op.target, op.state, GL.COLOR_BUFFER_BIT, [1, 0, 0, 1], 1);
+  const written = { ...version, contentVersion: 2 };
+  registry.apply({ kind: 'write-texture', previous: version, version: written });
+  expect(sampled(written)).toBe(first);
+  const oldTexture = host['materializeTexture'](image);
+  const updated = { ...version, contentVersion: 3 };
+  registry.apply({ kind: 'update-texture', previous: written, version: updated, x: 1, y: 1,
+    width: 1, height: 1, data: new Uint8Array([5, 9, 10, 255]) });
+  expect(host['lastSampledGroup']).toBeUndefined();
+  const second = sampled(updated);
+  expect(second).not.toBe(first);
+  const defined = { ...updated, storageGeneration: 2, contentVersion: 4 };
+  define(defined);
+  expect(host['lastSampledGroup']).toBeUndefined();
+  const third = sampled(defined);
+  expect(third).not.toBe(second);
+  registry.apply({ kind: 'retire-texture', version: defined });
+  expect(host['sampledGroupCache'].size).toBe(0);
+  const reused = { ...version, texture: { ...version.texture, generation: 2 } };
+  define(reused);
+  expect(sampled(reused)).not.toBe(third);
+  expect(oldTexture.destroy).not.toHaveBeenCalled();
+  registry.dispose();
+  await host.dispose();
+  expect(oldTexture.destroy).toHaveBeenCalledOnce();
 });

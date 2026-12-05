@@ -18,6 +18,72 @@ const littleEndian = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 const geometryCacheBytes = 32 * 1024 * 1024;
 const geometryCacheEntries = 512;
 
+// Captured in the module's realm. Foreign documents, detached trees and shadow
+// trees use the observer directly. No author DOM methods run on a clean hit.
+function captureCanvasXPath() {
+  if (typeof document === 'undefined' || !/\b(?:Headless)?Chrome\/\d+/.test(navigator.userAgent)) return null;
+  const doc = document;
+  const canvasPrototype = HTMLCanvasElement.prototype;
+  const documentPrototype = Document.prototype;
+  const evaluate = Object.getOwnPropertyDescriptor(documentPrototype, 'evaluate')?.value as Document['evaluate'] | undefined;
+  const ownerDocument = Object.getOwnPropertyDescriptor(Node.prototype, 'ownerDocument')?.get;
+  const getRootNode = Object.getOwnPropertyDescriptor(Node.prototype, 'getRootNode')?.value as Node['getRootNode'] | undefined;
+  const xpathPrototype = globalThis.XPathResult?.prototype;
+  const invalid = xpathPrototype && Object.getOwnPropertyDescriptor(xpathPrototype, 'invalidIteratorState')?.get;
+  const native = (fn: unknown, name: string) => typeof fn === 'function' &&
+    Function.prototype.toString.call(fn) === `function ${name}() { [native code] }`;
+  if (!evaluate || !ownerDocument || !getRootNode || !invalid || !native(evaluate, 'evaluate') ||
+      !native(ownerDocument, 'get ownerDocument') || !native(getRootNode, 'getRootNode') ||
+      !native(invalid, 'get invalidIteratorState')) return null;
+
+  // UNORDERED_NODE_ITERATOR_TYPE. Evaluate a constant-size expression without
+  // walking the document or collecting any unrelated nodes.
+  const make = (owner: Document, canvas: HTMLCanvasElement) => evaluate.call(owner, 'self::node()', canvas, null, 4, null);
+  let verified: boolean | undefined;
+  function verify() {
+    // Qualify synchronous invalidation and the light-tree removal invariant
+    // without mutating the application document or scheduling an observer.
+    const sample = doc.implementation.createHTMLDocument();
+    const parent = sample.body.appendChild(sample.createElement('div'));
+    const canvas = parent.appendChild(sample.createElement('canvas'));
+    canvas.width = 4;
+    const attribute = sample.createAttribute('height');
+    attribute.value = '5';
+    const invalidates = (edit: () => void) => {
+      const result = make(sample, canvas);
+      if (invalid!.call(result)) return false;
+      edit();
+      return invalid!.call(result) === true;
+    };
+    return invalidates(() => { canvas.width = 5; }) &&
+      invalidates(() => { canvas.width = 5; }) &&
+      invalidates(() => canvas.setAttributeNS(null, 'width', '05')) &&
+      invalidates(() => canvas.attributes.setNamedItem(attribute)) &&
+      invalidates(() => { attribute.value = '6'; }) &&
+      invalidates(() => canvas.removeAttribute('width')) &&
+      invalidates(() => parent.remove());
+  }
+  return {
+    invalid: invalid as (this: XPathResult) => boolean,
+    arm(canvas: HTMLCanvasElement): XPathResult | null {
+      try {
+        if (Object.getPrototypeOf(canvas) !== canvasPrototype || ownerDocument.call(canvas) !== doc ||
+            getRootNode.call(canvas) !== doc || Object.hasOwn(doc, 'evaluate') ||
+            Object.getOwnPropertyDescriptor(documentPrototype, 'evaluate')?.value !== evaluate ||
+            Object.getOwnPropertyDescriptor(xpathPrototype!, 'invalidIteratorState')?.get !== invalid) return null;
+        if (!(verified ??= verify())) return null;
+        return make(doc, canvas);
+      } catch {
+        return null;
+      }
+    },
+  };
+}
+
+const canvasXPath = captureCanvasXPath();
+const resizeChurnThreshold = 4;
+const resizeChurnBackoffPolls = 64;
+
 export interface HostStats {
   draws: number;
   passes: number;
@@ -33,6 +99,13 @@ export interface HostStats {
   offscreenDiscardProbes: number;
   offscreenDiscards: number;
   offscreenDiscardIndeterminate: number;
+}
+
+interface CanvasResizeStats {
+  canvasResizeGuardHits: number;
+  canvasResizePolls: number;
+  canvasResizeFalseInvalidations: number;
+  canvasResizeRearms: number;
 }
 
 export interface CapturedPixels {
@@ -287,11 +360,12 @@ const abandonedHosts = new FinalizationRegistry<{
 });
 
 export class BrowserHost implements SemanticHost {
-  readonly stats: HostStats = {
+  readonly stats: HostStats & CanvasResizeStats = {
     draws: 0, passes: 0, submits: 0, copies: 0, uploadedBytes: 0,
     pipelines: 0, bindGroups: 0, allocatedBufferBytes: 0, allocatedTextureBytes: 0,
     peakAllocatedBufferBytes: 0, peakAllocatedTextureBytes: 0,
     offscreenDiscardProbes: 0, offscreenDiscards: 0, offscreenDiscardIndeterminate: 0,
+    canvasResizeGuardHits: 0, canvasResizePolls: 0, canvasResizeFalseInvalidations: 0, canvasResizeRearms: 0,
   };
   readonly environment: Record<string, unknown>;
   readonly limits: GPUSupportedLimits;
@@ -356,6 +430,12 @@ export class BrowserHost implements SemanticHost {
   private batchReplayDepth = 0;
   private beforeCanvasResize?: () => void;
   private readonly sizeObserver: MutationObserver | null;
+  private readonly sizeGuard = canvasXPath;
+  private canvasSizeToken: XPathResult | null = null;
+  private observingCanvasSize = false;
+  private resizeChurn = 0;
+  private resizeChurnHits = 0;
+  private resizeBackoff = 0;
   private readonly isDomCanvas: boolean;
   private readonly hasFloat32Filterable: boolean;
   private readonly offscreenDiscard: OffscreenDiscard | null;
@@ -412,11 +492,11 @@ export class BrowserHost implements SemanticHost {
     this.sizeObserver = null;
     if (this.isDomCanvas) {
       const domCanvas = canvas as HTMLCanvasElement;
-      this.sizeObserver = new MutationObserver(records => this.observeCanvasSize(domCanvas, records));
+      this.sizeObserver = new MutationObserver(records => this.observeCanvasSize(records));
       this.sizeObserver.observe(domCanvas, { attributes: true, attributeFilter: ['width', 'height'], attributeOldValue: true });
       this.surface.bindResizeBarrier = replay => {
         this.beforeCanvasResize = replay;
-        return () => this.observeCanvasSize(domCanvas, this.sizeObserver!.takeRecords());
+        return () => this.pollCanvasSize();
       };
       this.surface.runBatchReplay = consume => {
         this.batchReplayDepth++;
@@ -727,8 +807,70 @@ export class BrowserHost implements SemanticHost {
     return texture;
   }
 
-  private observeCanvasSize(canvas: HTMLCanvasElement, records: MutationRecord[]): void {
-    if (!records.length || this.disposed) return;
+  private pollCanvasSize(): void {
+    if (this.disposed) return;
+    const token = this.canvasSizeToken;
+    if (this.observingCanvasSize || this.batchReplayDepth) {
+      this.canvasSizeToken = null;
+      // An outer observation owns the record stream while it replays draws
+      // against the old attachments. Its final poll or the next boundary will
+      // see mutations made in that replay.
+      if (this.observingCanvasSize) return;
+    } else if (token && !this.sizeGuard!.invalid.call(token)) {
+      this.stats.canvasResizeGuardHits++;
+      return;
+    }
+    this.canvasSizeToken = null;
+    this.stats.canvasResizePolls++;
+    this.observeCanvasSize(this.sizeObserver!.takeRecords(), token !== null && !this.batchReplayDepth);
+  }
+
+  private observeCanvasSize(records: MutationRecord[], invalidated = false): void {
+    this.canvasSizeToken = null;
+    if (this.disposed) return;
+    this.observingCanvasSize = true;
+    try {
+      const canvas = this.canvas as HTMLCanvasElement;
+      if (records.length) {
+        this.resizeChurn = 0;
+        this.applyCanvasSizeRecords(canvas, records);
+      } else if (invalidated) {
+        this.stats.canvasResizeFalseInvalidations++;
+        const hits = this.stats.canvasResizeGuardHits;
+        if (hits !== this.resizeChurnHits) {
+          this.resizeChurnHits = hits;
+          this.resizeChurn = 0;
+        }
+        if (++this.resizeChurn === resizeChurnThreshold) {
+          this.resizeChurn = 0;
+          this.resizeBackoff = resizeChurnBackoffPolls;
+        }
+      }
+      if (this.disposed || this.batchReplayDepth) return;
+      if (this.resizeBackoff) {
+        this.resizeBackoff--;
+        return;
+      }
+      if (!this.sizeGuard) return;
+      const candidate = this.sizeGuard.arm(canvas);
+      if (!candidate) return;
+      this.stats.canvasResizeRearms++;
+      // Arm before checking for records created while handling the first
+      // drain. Do not publish if the queue or the document became dirty.
+      this.stats.canvasResizePolls++;
+      const pending = this.sizeObserver!.takeRecords();
+      if (pending.length) {
+        this.resizeChurn = 0;
+        this.applyCanvasSizeRecords(canvas, pending);
+      } else if (!this.disposed && !this.sizeGuard!.invalid.call(candidate)) {
+        this.canvasSizeToken = candidate;
+      }
+    } finally {
+      this.observingCanvasSize = false;
+    }
+  }
+
+  private applyCanvasSizeRecords(canvas: HTMLCanvasElement, records: MutationRecord[]): void {
     if (this.beforeCanvasResize) {
       // The assignment can replace the public texture in this frame. Earlier queued draws
       // still use the canonical attachments that were current before the assignment.
@@ -765,7 +907,7 @@ export class BrowserHost implements SemanticHost {
     if (snapshot.isDefault) {
       const canvas = this.canvas as HTMLCanvasElement;
       if (this.sizeObserver && this.batchReplayDepth === 0 && !this.replayingBeforeResize) {
-        this.observeCanvasSize(canvas, this.sizeObserver.takeRecords());
+        this.pollCanvasSize();
       }
       if (this.offscreenDiscard && this.defaultTarget?.width === snapshot.width &&
           this.defaultTarget.height === snapshot.height && this.offscreenDiscard.discarded()) {
@@ -1704,6 +1846,7 @@ export class BrowserHost implements SemanticHost {
 
   async dispose(): Promise<void> {
     if (this.disposed) return;
+    this.canvasSizeToken = null;
     this.textureWriteEpoch++;
     this.flush();
     this.disposed = true;

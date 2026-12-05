@@ -295,6 +295,141 @@ it('suppresses only replayed target polls, including nested replay and resize ba
   expect(host.stats.draws).toBe(6);
 });
 
+function canvasResizeFixture() {
+  let records: MutationRecord[] = [];
+  let version = 0;
+  let callback!: MutationCallback;
+  const takeRecords = vi.fn(() => {
+    const pending = records;
+    records = [];
+    return pending;
+  });
+  vi.stubGlobal('MutationObserver', class {
+    constructor(cb: MutationCallback) { callback = cb; }
+    takeRecords = takeRecords;
+    observe() {}
+    disconnect() {}
+  });
+  const canvas = {
+    width: 4, height: 4, isConnected: false, getAttribute: () => String(canvas.width),
+    ownerDocument: {
+      timeline: { currentTime: null },
+      createElement: () => ({ width: 300, setAttribute(_name: string, value: string) { this.width = +value; } }),
+    },
+  };
+  const { host } = fixture(true, canvas);
+  const guard = {
+    arm: vi.fn(() => ({ version })),
+    invalid(this: { version: number }) { return this.version !== version; },
+  };
+  Object.assign(host, { sizeGuard: guard });
+  return {
+    host, guard, takeRecords, canvas,
+    mutate(width?: number) {
+      version++;
+      if (width !== undefined) {
+        records.push({ attributeName: 'width', oldValue: String(canvas.width) } as MutationRecord);
+        canvas.width = width;
+      }
+    },
+    deliver() {
+      const pending = records;
+      records = [];
+      callback(pending, host['sizeObserver']!);
+    },
+  };
+}
+
+it('takes two real queue reads for 20,000 stable observations on either host route', async () => {
+  for (const route of ['direct', 'barrier'] as const) {
+    const { host, takeRecords, guard } = canvasResizeFixture();
+    const op = operation();
+    const poll = host.surface.bindResizeBarrier!(() => {});
+    for (let i = 0; i < 20_000; i++) {
+      if (route === 'direct') host.draw(op);
+      else poll();
+    }
+    expect(takeRecords).toHaveBeenCalledTimes(2);
+    expect(guard.arm).toHaveBeenCalledOnce();
+    expect(host.stats).toMatchObject({ canvasResizeGuardHits: 19_999, canvasResizePolls: 2,
+      canvasResizeFalseInvalidations: 0, canvasResizeRearms: 1 });
+    expect(host['canvasSizeToken']).not.toBeNull();
+    await host.dispose();
+    expect(host['canvasSizeToken']).toBeNull();
+    poll();
+    expect(takeRecords).toHaveBeenCalledTimes(2);
+  }
+});
+
+it('does not publish a token over nested replay writes or records arriving at the final drain', () => {
+  const { host, canvas, mutate, deliver, takeRecords } = canvasResizeFixture();
+  const op = operation();
+  host.draw(op);
+  const oldTarget = host['defaultTarget'];
+  const poll = host.surface.bindResizeBarrier!(() => {
+    expect(host['canvasSizeToken']).toBeNull();
+    if (canvas.width === 4) {
+      // An equal-size record starts this replay. A nested poll must not retire
+      // the old attachments or steal the real resize from the outer poll.
+      mutate(5);
+      host.surface.runBatchReplay!(() => {
+        poll();
+        host.draw(op);
+        expect(host['defaultTarget']).toBe(oldTarget);
+      });
+    }
+  });
+  mutate(4);
+  deliver();
+  expect(host['initialized'].has(oldTarget!.color)).toBe(false);
+  expect(host['canvasSizeToken']).toBeNull();
+  expect(takeRecords).toHaveBeenCalledTimes(3);
+  poll();
+  expect(host['canvasSizeToken']).not.toBeNull();
+  // Still-valid tokens must also be cleared by a nested FIFO drain.
+  host.surface.runBatchReplay!(() => poll());
+  expect(host['canvasSizeToken']).toBeNull();
+  expect(takeRecords).toHaveBeenCalledTimes(6);
+});
+
+it('never publishes a candidate invalidated during the final empty check', () => {
+  const { host, mutate, takeRecords } = canvasResizeFixture();
+  takeRecords.mockImplementationOnce(() => []).mockImplementationOnce(() => {
+    mutate();
+    return [];
+  });
+  const poll = host.surface.bindResizeBarrier!(() => {});
+  poll();
+  expect(host['canvasSizeToken']).toBeNull();
+  poll();
+  expect(host['canvasSizeToken']).not.toBeNull();
+  expect(takeRecords).toHaveBeenCalledTimes(4);
+});
+
+it('bounds churn rearming, keeps the same attachments, and sees resize during backoff', () => {
+  const { host, guard, mutate } = canvasResizeFixture();
+  const op = operation();
+  host.draw(op);
+  const attachment = host['defaultTarget'];
+  const poll = host.surface.bindResizeBarrier!(() => {});
+  for (let i = 0; i < 4; i++) { mutate(); poll(); }
+  expect(host['canvasSizeToken']).toBeNull();
+  expect(host.stats.canvasResizeFalseInvalidations).toBe(4);
+  mutate(5);
+  mutate(4);
+  poll();
+  expect(host['initialized'].has(attachment!.color)).toBe(false);
+  host.draw(op);
+  expect(host['initialized'].has(attachment!.color)).toBe(true);
+  for (let i = 0; i < 2_048; i++) { mutate(); poll(); }
+  expect(host['defaultTarget']).toBe(attachment);
+  expect(host['initialized'].has(attachment!.color)).toBe(true);
+  expect(guard.arm.mock.calls.length).toBeLessThan(140);
+  for (let i = 0; i < 70; i++) poll();
+  expect(host['canvasSizeToken']).not.toBeNull();
+  expect(host.stats.canvasResizeGuardHits).toBeGreaterThan(0);
+});
+
 it('skips the mip scan on identical snapshots and refreshes identity and epoch on a version match', () => {
   const { host, encoder } = fixture();
   const images = [storage(), storage(2)];

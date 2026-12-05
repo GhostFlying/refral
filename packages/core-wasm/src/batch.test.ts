@@ -1,4 +1,5 @@
 import { expect, it, vi } from 'vitest';
+import type { DrawingSurface } from '@refral/core-api';
 import { createCommandBatch } from './batch';
 
 function setup(version: number | undefined = 1, exportsToOmit: string[] = []) {
@@ -92,4 +93,46 @@ it('finishes a failed new reply exactly once', () => {
   expect(finish).toHaveBeenCalledTimes(1);
   batch.drain();
   expect(finish).toHaveBeenCalledTimes(1);
+});
+
+it('scopes reply application after polling on each drain and exits even when a nested reply throws', () => {
+  const events: string[] = [];
+  let depth = 0;
+  const surface: DrawingSurface = {
+    width: 2, height: 3,
+    bindResizeBarrier: () => () => events.push(`poll ${depth}`),
+    runBatchReplay(consume) {
+      events.push(`enter ${++depth}`);
+      try { return consume(); } finally { events.push(`exit ${depth--}`); }
+    },
+  };
+  const input = new Uint8Array(128 * 1024);
+  const reply = new Uint8Array(16);
+  const view = new DataView(reply.buffer);
+  const run = vi.fn(() => {
+    events.push(`run ${depth}`);
+    view.setUint32(0, 1, true);
+    view.setUint32(8, 2, true);
+    return reply.length;
+  });
+  const exports = {
+    rf_batch_protocol_version: () => 1, rf_batch_input_pointer: () => 8, rf_batch_output_pointer: () => 0,
+    rf_batch_run: run, rf_batch_run_state: run, rf_batch_state_opcodes: () => 1,
+    rf_batch_finish_state_reply: () => events.push(`finish ${depth}`),
+  };
+  const batch = createCommandBatch(exports, (pointer, length) => (pointer ? input : reply).subarray(0, length),
+    kind => {
+      events.push(`apply ${kind} at ${depth}`);
+      if (depth === 2) throw new Error('nested decode failure');
+      if (kind === 1) {
+        expect(batch.enqueue('drawArrays', [4, 0, 3])).toBe(true);
+        expect(() => batch.drain()).toThrow('nested decode failure');
+        expect(depth).toBe(1);
+      }
+    }, surface, 1)!;
+  expect(batch.enqueue('drawArrays', [4, 0, 3])).toBe(true);
+  batch.drain();
+  expect(depth).toBe(0);
+  expect(events).toEqual(['poll 0', 'run 0', 'enter 1', 'apply 1 at 1', 'poll 1', 'run 1', 'enter 2',
+    'apply 1 at 2', 'exit 2', 'finish 1', 'apply 2 at 1', 'exit 1', 'finish 0']);
 });

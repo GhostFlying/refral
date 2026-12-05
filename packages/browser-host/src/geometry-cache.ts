@@ -28,10 +28,15 @@ export class VertexPrefixPlanner {
     }
     const plans = first > 0 && first === this.previousEnd
       ? this.planContiguous(attributes, vertexCount) : undefined;
-    this.previousEnd = vertexCount;
+    this.advanceResident(vertexCount);
     for (let i = 0; i < attributes.length; i++) this.previousVersions[i] = attributes[i]!.bufferVersion;
     this.previousVersions.length = attributes.length;
     return plans;
+  }
+
+  /** The resident set already proved that the ordered stream versions did not change. */
+  advanceResident(vertexCount: number): void {
+    this.previousEnd = vertexCount;
   }
 
   private planContiguous(attributes: AttributeSnapshot[], requested: number): (VertexPrefix | undefined)[] | undefined {

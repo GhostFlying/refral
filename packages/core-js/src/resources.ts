@@ -67,7 +67,8 @@ export class TextureObject extends LogicalObject implements TextureImage {
   retired = false;
   target: number | null = null;
   readonly imageLevels = new Map<number, Map<number, TextureImage>>();
-  sampledImages?: TextureStorage[];
+  // Published sampler bindings may retain this chain after the texture changes.
+  sampledImages?: readonly TextureStorage[];
   // These fields retain the existing level-zero 2D image and direct CPU callers.
   storage: TextureStorage | null = null;
   generation = 0;

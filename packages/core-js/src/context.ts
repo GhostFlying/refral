@@ -22,6 +22,8 @@ export type {
 
 const littleEndian = new Uint8Array(Uint16Array.of(1).buffer)[0] === 1;
 const emptyUniforms = Object.freeze(new Uint8Array(0));
+const emptyTextures: TextureBinding[] = [];
+Object.freeze(emptyTextures);
 const fallbackTextureParameters = Object.freeze({
   minFilter: GL.NEAREST, magFilter: GL.NEAREST, wrapS: GL.CLAMP_TO_EDGE, wrapT: GL.CLAMP_TO_EDGE,
 });
@@ -76,7 +78,7 @@ class ProgramObject extends LogicalObject {
   samplerConflict: boolean | undefined;
 }
 
-class UniformLocation {
+export class UniformLocation {
   constructor(readonly owner: object, readonly program: ProgramObject,
     readonly generation: number, readonly target: LinkedUniform, readonly index: number) {}
 }
@@ -102,6 +104,25 @@ interface TextureUnit {
   cubeMap: TextureObject | null;
 }
 
+type IndexSnapshot = NonNullable<DrawOperation["indices"]>;
+type AttributeConstant = readonly [number, number, number, number];
+
+interface VertexInputPlan {
+  readonly array: VertexArrayObject;
+  readonly executable: LinkedProgram;
+  readonly revision: number;
+  readonly hasMissingEnabledBuffer: boolean;
+  readonly attributes: AttributeSnapshot[];
+  readonly minAddressableVertices: number;
+  readonly hasEnabledActiveInput: boolean;
+}
+
+interface SampledTexturePlan {
+  readonly executable: LinkedProgram;
+  readonly revision: number;
+  readonly textures: TextureBinding[];
+}
+
 export class SemanticContext {
   private readonly owner = {};
   private readonly uniformSnapshots = new UniformSnapshots();
@@ -120,6 +141,12 @@ export class SemanticContext {
   private arrayBuffer: BufferObject | null = null;
   private readonly defaultArray: VertexArrayObject;
   private currentArray: VertexArrayObject;
+  private geometryRevision = 0;
+  private lastVertexInputPlan?: VertexInputPlan;
+  private lastIndexSnapshot?: Readonly<IndexSnapshot>;
+  private lastDefaultTarget?: Readonly<TargetSnapshot>;
+  private textureStateRevision = 0;
+  private lastSampledTexturePlan?: SampledTexturePlan;
   private arraysEnabled = false;
   private polygonOffsetClampEnabled = false;
   private depthClampEnabled = false;
@@ -142,7 +169,11 @@ export class SemanticContext {
   supportsFloatTextures(): boolean { return true; }
   enableFloatTextures(): void { this.floatTextures = true; }
   supportsFloatLinearTextures(): boolean { return true; }
-  enableFloatLinearTextures(): void { this.floatLinearTextures = true; }
+  enableFloatLinearTextures(): void {
+    if (this.floatLinearTextures) return;
+    this.floatLinearTextures = true;
+    this.textureStateRevision++;
+  }
   private get elementBuffer() { return this.currentArray.element; }
   private set elementBuffer(buffer: BufferObject | null) { this.currentArray.element = buffer; }
   private get attributes(): VertexAttribute[] { return this.currentArray.attributes; }
@@ -151,7 +182,7 @@ export class SemanticContext {
   private renderbuffer: RenderbufferObject | null = null;
   private activeUnit = 0;
   private readonly textureUnits: TextureUnit[];
-  private readonly constants: [number, number, number, number][];
+  private readonly constants: AttributeConstant[];
   private clearColorValue: [number, number, number, number] = [0, 0, 0, 0];
   private clearDepthValue = 1;
   private unpackAlignment = 4;
@@ -254,10 +285,14 @@ export class SemanticContext {
     return undefined;
   }
   private target(): TargetSnapshot | null {
-    if (!this.framebuffer) return {
-      color: null, depth: null, depthGeneration: 0, width: this.canvas.width,
-      height: this.canvas.height, isDefault: true,
-    };
+    if (!this.framebuffer) {
+      const { width, height } = this.canvas;
+      const cached = this.lastDefaultTarget;
+      if (cached && cached.width === width && cached.height === height) return cached;
+      return this.lastDefaultTarget = Object.freeze({
+        color: null, depth: null, depthGeneration: 0, width, height, isDefault: true,
+      });
+    }
     if (this.checkFramebufferStatus(GL.FRAMEBUFFER) !== GL.FRAMEBUFFER_COMPLETE) {
       this.error(GL.INVALID_FRAMEBUFFER_OPERATION); return null;
     }
@@ -286,7 +321,9 @@ export class SemanticContext {
     const framebuffer = this.framebuffer;
     const texture = framebuffer?.colorTexture;
     const image = framebuffer?.colorImage;
-    if (!this.resources || !framebuffer || !texture || !image?.storage || !this.state.colorMask.some(Boolean)) return;
+    if (!framebuffer || !texture || !image?.storage || !this.state.colorMask.some(Boolean)) return;
+    this.textureStateRevision++;
+    if (!this.resources) return;
     const previous = this.textureVersion(texture, framebuffer.colorTarget, framebuffer.colorLevel);
     image.version++;
     const version = this.textureVersion(texture, framebuffer.colorTarget, framebuffer.colorLevel);
@@ -339,6 +376,7 @@ export class SemanticContext {
     if (byteLength > this.maxBufferBytes) return this.error(GL.OUT_OF_MEMORY);
     try {
       buffer.replaceStorage(typeof data === "number" ? new Uint8Array(data) : new Uint8Array(bytesOf(data)), usage);
+      this.geometryRevision++;
     } catch { this.error(GL.OUT_OF_MEMORY); }
   }
   bufferSubData(target: number, offset: number, data: ArrayBufferView | ArrayBuffer | null): void {
@@ -354,6 +392,7 @@ export class SemanticContext {
     try {
       const replacement = buffer.data.slice(); replacement.set(bytes, offset);
       buffer.replaceContents(replacement);
+      this.geometryRevision++;
     } catch { this.error(GL.OUT_OF_MEMORY); }
   }
   getBufferParameter(target: number, parameter: number): number | null {
@@ -372,6 +411,7 @@ export class SemanticContext {
     if (this.arrayBuffer === buffer) this.arrayBuffer = null;
     if (this.elementBuffer === buffer) this.elementBuffer = null;
     for (const attribute of this.attributes) if (attribute.buffer === buffer) attribute.buffer = null;
+    this.geometryRevision++;
     // Other vertex arrays retain this storage through their element/attribute references.
   }
   isBuffer(buffer: unknown): boolean {
@@ -465,6 +505,8 @@ export class SemanticContext {
   }
   linkProgram(program: ProgramObject): void {
     if (!this.valid(program, ProgramObject)) return;
+    this.geometryRevision++;
+    this.textureStateRevision++;
     program.generation++;
     program.validateStatus = false;
     program.linkStatus = false;
@@ -520,7 +562,11 @@ export class SemanticContext {
     if (program !== null && (program.deleted || !program.linkStatus)) return this.error(GL.INVALID_OPERATION);
     const previous = this.program;
     this.program = program;
-    if (previous && previous !== program) this.releaseProgram(previous);
+    this.geometryRevision++;
+    if (previous !== program) {
+      this.textureStateRevision++;
+      if (previous) this.releaseProgram(previous);
+    }
   }
   getProgramParameter(program: ProgramObject, parameter: number): unknown {
     if (!this.valid(program, ProgramObject, true)) return null;
@@ -640,6 +686,7 @@ export class SemanticContext {
       if (!this.validSamplerUnit(x)) return this.error(GL.INVALID_VALUE);
       state.units[location.index] = x;
       location.program.samplerConflict = undefined;
+      this.textureStateRevision++;
       return;
     }
     if ((!state.boolean && integer !== state.integer) || state.dimension !== 0 || state.components !== components) {
@@ -669,6 +716,7 @@ export class SemanticContext {
       }
       for (let i = 0; i < count; ++i) state.units[location.index + i] = values[i]!;
       location.program.samplerConflict = undefined;
+      this.textureStateRevision++;
       return;
     }
     const { uniform, dimension } = state;
@@ -689,7 +737,20 @@ export class SemanticContext {
       }
     }
   }
-  uniform1f(location: UniformLocation | null, x: number): void { this.uniformScalar(location, false, 1, x); }
+  uniform1f(location: UniformLocation | null, x: number): void {
+    if (this.lost || location === null || !this.validUniformLocation(location)) return;
+    const state = location.target;
+    if (state.kind !== "numeric" || (!state.boolean && state.integer) || state.dimension !== 0 ||
+        state.components !== 1) return this.error(GL.INVALID_OPERATION);
+    const index = location.index;
+    const offset = index * (state.uniform.arrayStride || 4);
+    if (!state.integer && state.stages.length === 1) {
+      state.values[index] = Number(x);
+      state.stages[0]!.setFloat32(offset, state.values[index]!, true);
+    } else {
+      this.writeUniformComponent(state, index, offset, Number(x));
+    }
+  }
   uniform2f(location: UniformLocation | null, x: number, y: number): void { this.uniformScalar(location, false, 2, x, y); }
   uniform3f(location: UniformLocation | null, x: number, y: number, z: number): void { this.uniformScalar(location, false, 3, x, y, z); }
   uniform4f(location: UniformLocation | null, x: number, y: number, z: number, w: number): void { this.uniformScalar(location, false, 4, x, y, z, w); }
@@ -736,6 +797,7 @@ export class SemanticContext {
   bindVertexArrayOES(array: VertexArrayObject | null): boolean {
     if (array) array.boundOnce = true;
     this.currentArray = array ?? this.defaultArray;
+    this.geometryRevision++;
     return true;
   }
   isVertexArrayOES(array: VertexArrayObject): boolean { return array.boundOnce && !array.deleted; }
@@ -745,15 +807,20 @@ export class SemanticContext {
     array.deleted = true;
     array.attributes.length = 0;
     array.element = null;
+    this.geometryRevision++;
   }
 
   enableVertexAttribArray(index: number): void {
     const attribute = this.attributes[index];
-    if (!attribute) return this.error(GL.INVALID_VALUE); attribute.enabled = true;
+    if (!attribute) return this.error(GL.INVALID_VALUE);
+    attribute.enabled = true;
+    this.geometryRevision++;
   }
   disableVertexAttribArray(index: number): void {
     const attribute = this.attributes[index];
-    if (!attribute) return this.error(GL.INVALID_VALUE); attribute.enabled = false;
+    if (!attribute) return this.error(GL.INVALID_VALUE);
+    attribute.enabled = false;
+    this.geometryRevision++;
   }
   vertexAttribPointer(index: number, size: number, type: number, normalized: boolean, stride: number, offset: number): void {
     const attribute = this.attributes[index];
@@ -763,13 +830,16 @@ export class SemanticContext {
     if (stride % componentBytes || offset % componentBytes) return this.error(GL.INVALID_OPERATION);
     if (!this.arrayBuffer && offset !== 0) return this.error(GL.INVALID_OPERATION);
     Object.assign(attribute, { buffer: this.arrayBuffer, size, type, normalized: !!normalized, stride, offset });
+    this.geometryRevision++;
   }
   private constantAttribute(index: number, values: ArrayLike<number>, components: number): void {
     const attribute = this.attributes[index];
     if (!attribute) return this.error(GL.INVALID_VALUE);
     if (values.length < components) return this.error(GL.INVALID_VALUE);
+    // Replace the tuple, since a published draw can still reference the previous value.
     this.constants[index] = [values[0] ?? 0, components > 1 ? values[1] ?? 0 : 0,
       components > 2 ? values[2] ?? 0 : 0, components > 3 ? values[3] ?? 1 : 1];
+    this.geometryRevision++;
   }
   vertexAttrib1f(index: number, x: number): void { this.constantAttribute(index, [x], 1); }
   vertexAttrib2f(index: number, x: number, y: number): void { this.constantAttribute(index, [x, y], 2); }
@@ -800,83 +870,76 @@ export class SemanticContext {
     return this.attributes[index]!.offset;
   }
 
-  drawArrays(mode: number, first: number, count: number): void { this.draw(mode, first, count, null); }
-  drawElements(mode: number, count: number, type: number, offset: number): void {
-    this.draw(mode, 0, count, { type, offset });
-  }
-  private draw(mode: number, first: number, count: number,
-    elements: { type: number; offset: number } | null): void {
-    if (this.lost) return;
-    if (!isDrawMode(mode)) return this.error(GL.INVALID_ENUM);
-    if (first < 0 || count < 0 || !Number.isInteger(first) || !Number.isInteger(count)) return this.error(GL.INVALID_VALUE);
-    let indices: DrawOperation['indices'] = null;
-    if (elements) {
-      const { type, offset } = elements;
-      if (type !== GL.UNSIGNED_BYTE && type !== GL.UNSIGNED_SHORT
-        && !(type === GL.UNSIGNED_INT && this.elementIndexUint)) return this.error(GL.INVALID_ENUM);
-      if (offset < 0) return this.error(GL.INVALID_VALUE);
-      if (!this.elementBuffer || !Number.isInteger(offset) || offset % elementIndexBytes(type)) {
-        return this.error(GL.INVALID_OPERATION);
-      }
-      indices = { data: this.elementBuffer.data, bufferVersion: this.elementBuffer.executionVersion, type, offset };
-    }
-    const program = this.program;
-    if (!program?.linkStatus || !program.executable) return this.error(GL.INVALID_OPERATION);
-    const executable = program.executable;
-    if (this.attributes.some(attribute => attribute.enabled && !attribute.buffer)) return this.error(GL.INVALID_OPERATION);
-    if (this.samplerTypeConflict(program)) return this.error(GL.INVALID_OPERATION);
-    const target = this.target(); if (!target) return;
-    if (this.state.stencilTest && (target.isDefault ? this.contextAttributes.stencil : isStencilRenderbufferFormat(target.depthFormat))) {
-      const { stencilFront: front, stencilBack: back } = this.state;
-      if (((front.writeMask ^ back.writeMask) & 0xff) || ((front.valueMask ^ back.valueMask) & 0xff)
-        || stencilReference(front.reference) !== stencilReference(back.reference)) return this.error(GL.INVALID_OPERATION);
-    }
-    let vertices = first + count;
-    if (indices && count) {
-      const bytes = elementIndexBytes(indices.type);
-      const end = indices.offset + count * bytes;
-      if (end > indices.data.byteLength) return this.error(GL.INVALID_OPERATION);
-      if (indices.type === GL.UNSIGNED_INT
-        && !program.vertexInputs.some(input => this.attributes[input.location]!.enabled)) {
-        // WebGL1 shaders cannot observe an index without an enabled vertex input.
-        indices = null;
-        vertices = count;
-      } else {
-        vertices = this.elementBuffer!.indexedVertexCount(indices.offset, end, bytes);
-      }
-    }
+  private vertexInputPlan(program: ProgramObject, executable: LinkedProgram): VertexInputPlan {
+    const array = this.currentArray;
+    const revision = this.geometryRevision;
+    const cached = this.lastVertexInputPlan;
+    if (cached && cached.array === array && cached.executable === executable && cached.revision === revision) return cached;
+
+    const hasMissingEnabledBuffer = array.attributes.some(attribute => attribute.enabled && !attribute.buffer);
     const attributes: AttributeSnapshot[] = [];
-    for (const active of program.vertexInputs) {
-      const attribute = this.attributes[active.location]!;
-      if (attribute.enabled) {
-        if (!attribute.buffer) return this.error(GL.INVALID_OPERATION);
-        const elementBytes = attribute.size * vertexComponentBytes(attribute.type);
-        const stride = attribute.stride || elementBytes;
-        const required = count ? attribute.offset + (vertices - 1) * stride + elementBytes : 0;
-        if (required > attribute.buffer.data.byteLength) return this.error(GL.INVALID_OPERATION);
+    let minAddressableVertices = Infinity;
+    let hasEnabledActiveInput = false;
+    // No active stream can be used until every enabled slot has a buffer, even inactive slots.
+    if (!hasMissingEnabledBuffer) {
+      for (const active of program.vertexInputs) {
+        const attribute = array.attributes[active.location]!;
+        const buffer = attribute.enabled ? attribute.buffer : null;
+        if (buffer) {
+          hasEnabledActiveInput = true;
+          const elementBytes = attribute.size * vertexComponentBytes(attribute.type);
+          const stride = attribute.stride || elementBytes;
+          const capacity = Math.max(0, 1 + Math.floor((buffer.data.byteLength - attribute.offset - elementBytes) / stride));
+          minAddressableVertices = Math.min(minAddressableVertices, capacity);
+        }
+        attributes.push({ location: active.location, shaderType: active.type,
+          size: attribute.size, type: attribute.type, normalized: attribute.normalized,
+          stride: attribute.stride, offset: attribute.offset, data: buffer?.data ?? null,
+          bufferVersion: buffer?.executionVersion, constant: this.constants[active.location]! });
       }
-      attributes.push({ location: active.location, shaderType: active.type,
-        size: attribute.size, type: attribute.type, normalized: attribute.normalized,
-        stride: attribute.stride, offset: attribute.offset,
-        data: attribute.enabled ? attribute.buffer!.data : null,
-        bufferVersion: attribute.enabled ? attribute.buffer!.executionVersion : undefined,
-        constant: [...this.constants[active.location]!] });
     }
+    // The host can retain these descriptors. Only replace the plan, never edit its published entries.
+    return this.lastVertexInputPlan = { array, executable, revision, hasMissingEnabledBuffer,
+      attributes, minAddressableVertices, hasEnabledActiveInput };
+  }
+
+  private indexSnapshot(buffer: BufferObject, type: number, offset: number): IndexSnapshot {
+    const bufferVersion = buffer.executionVersion;
+    const cached = this.lastIndexSnapshot;
+    if (cached && cached.bufferVersion === bufferVersion && cached.type === type && cached.offset === offset) return cached;
+    return this.lastIndexSnapshot = { data: buffer.data, bufferVersion, type, offset };
+  }
+
+  private sampledTextures(program: ProgramObject, executable: LinkedProgram): TextureBinding[] | null {
+    if (!program.samplers.length) return emptyTextures;
+    const framebuffer = this.framebuffer;
+    const revision = this.textureStateRevision;
+    const plan = this.lastSampledTexturePlan;
+    if (!framebuffer && plan && plan.executable === executable && plan.revision === revision) return plan.textures;
+
     const textures: TextureBinding[] = [];
     for (const { uniform: sampler, units, cube } of program.samplers) {
       for (const unit of units) {
         const binding = this.textureUnits[unit]!;
         if (!cube && sampler.type !== GL.SAMPLER_2D) return unsupported("sampler type");
         const texture = cube ? binding.cubeMap : binding.texture2D;
-        const cached = texture?.sampledImages;
-        const mipImages: TextureStorage[] = cached ?? [];
-        const levels = cached ? (cube ? cached.length / CUBE_FACES.length : cached.length)
-          : texture ? textureSamplingLevelCount(texture, this.floatLinearTextures, mipImages) : 0;
-        if (!cached && cube && levels === 1) {
-          for (const face of CUBE_FACES) mipImages.push(texture!.image(face)!.storage!);
+        let mipImages = texture?.sampledImages;
+        let levels: number;
+        if (mipImages) {
+          levels = cube ? mipImages.length / CUBE_FACES.length : mipImages.length;
+        } else {
+          const images: TextureStorage[] = [];
+          levels = texture ? textureSamplingLevelCount(texture, this.floatLinearTextures, images) : 0;
+          if (cube && levels === 1) {
+            for (const face of CUBE_FACES) images.push(texture!.image(face)!.storage!);
+          }
+          mipImages = images;
+          if ((levels > 1 || (levels === 1 && cube)) && this.resources && texture) texture.sampledImages = images;
         }
-        if (!cached && (levels > 1 || (levels === 1 && cube)) && this.resources && texture) texture.sampledImages = mipImages;
-        if (this.framebuffer?.color === texture && levels > this.framebuffer.colorLevel) return this.error(GL.INVALID_OPERATION);
+        if (framebuffer?.color === texture && levels > framebuffer.colorLevel) {
+          this.error(GL.INVALID_OPERATION);
+          return null;
+        }
         const parameters = texture?.parameters ?? fallbackTextureParameters;
         if (levels > 1 && texture) {
           textures.push({ dimension: cube ? "cube" : "2d", storage: null, parameters, mipImages });
@@ -887,10 +950,60 @@ export class SemanticContext {
         } else textures.push({ storage: levels ? texture!.storage : null, parameters });
       }
     }
+    if (!framebuffer) this.lastSampledTexturePlan = { executable, revision, textures };
+    return textures;
+  }
+
+  drawArrays(mode: number, first: number, count: number): void { this.draw(mode, first, count, undefined, 0); }
+  drawElements(mode: number, count: number, type: number, offset: number): void {
+    this.draw(mode, 0, count, type === undefined ? 0 : type, offset);
+  }
+  private draw(mode: number, first: number, count: number, indexType: number | undefined, indexOffset: number): void {
+    if (this.lost) return;
+    if (!isDrawMode(mode)) return this.error(GL.INVALID_ENUM);
+    if (first < 0 || count < 0 || !Number.isInteger(first) || !Number.isInteger(count)) return this.error(GL.INVALID_VALUE);
+    let element: BufferObject | null = null;
+    let indexBytes = 0;
+    if (indexType !== undefined) {
+      if (indexType !== GL.UNSIGNED_BYTE && indexType !== GL.UNSIGNED_SHORT
+        && !(indexType === GL.UNSIGNED_INT && this.elementIndexUint)) return this.error(GL.INVALID_ENUM);
+      if (indexOffset < 0) return this.error(GL.INVALID_VALUE);
+      element = this.elementBuffer;
+      indexBytes = elementIndexBytes(indexType);
+      if (!element || !Number.isInteger(indexOffset) || indexOffset % indexBytes) return this.error(GL.INVALID_OPERATION);
+    }
+    const program = this.program;
+    if (!program?.linkStatus || !program.executable) return this.error(GL.INVALID_OPERATION);
+    const executable = program.executable;
+    const plan = this.vertexInputPlan(program, executable);
+    if (plan.hasMissingEnabledBuffer) return this.error(GL.INVALID_OPERATION);
+    if (this.samplerTypeConflict(program)) return this.error(GL.INVALID_OPERATION);
+    const target = this.target(); if (!target) return;
+    if (this.state.stencilTest && (target.isDefault ? this.contextAttributes.stencil : isStencilRenderbufferFormat(target.depthFormat))) {
+      const { stencilFront: front, stencilBack: back } = this.state;
+      if (((front.writeMask ^ back.writeMask) & 0xff) || ((front.valueMask ^ back.valueMask) & 0xff)
+        || stencilReference(front.reference) !== stencilReference(back.reference)) return this.error(GL.INVALID_OPERATION);
+    }
+    let vertices = first + count;
+    if (element && count) {
+      const end = indexOffset + count * indexBytes;
+      if (end > element.data.byteLength) return this.error(GL.INVALID_OPERATION);
+      if (indexType === GL.UNSIGNED_INT && !plan.hasEnabledActiveInput) {
+        // WebGL1 shaders cannot observe an index without an enabled vertex input.
+        element = null;
+        vertices = count;
+      } else {
+        vertices = element.indexedVertexCount(indexOffset, end, indexBytes);
+      }
+    }
+    if (count > 0 && vertices > plan.minAddressableVertices) return this.error(GL.INVALID_OPERATION);
+    const textures = this.sampledTextures(program, executable);
+    if (!textures) return;
     if (!count || !target.width || !target.height ||
         (mode >= GL.TRIANGLES && this.state.cull && this.state.cullFace === GL.FRONT_AND_BACK)) return;
     this.host.draw({ program: executable, mode, target, state: this.captureRaster(),
-      attributes, vertexCount: vertices, first, count, indices,
+      attributes: plan.attributes, vertexCount: vertices, first, count,
+      indices: element ? this.indexSnapshot(element, indexType!, indexOffset) : null,
       vertexUniforms: this.uniformSnapshots.copy(program.vertexUniforms),
       fragmentUniforms: executable.fragmentUniformBufferSize === 0 ? emptyUniforms
         : this.uniformSnapshots.copy(program.fragmentUniforms),
@@ -915,6 +1028,7 @@ export class SemanticContext {
     const unit = this.textureUnits[this.activeUnit]!;
     if (target === GL.TEXTURE_2D) unit.texture2D = texture;
     else unit.cubeMap = texture;
+    this.textureStateRevision++;
   }
   texParameteri(target: number, parameter: number, value: number): void {
     const texture = this.boundTexture(target); if (texture === undefined) return;
@@ -926,6 +1040,7 @@ export class SemanticContext {
       [GL.REPEAT, GL.CLAMP_TO_EDGE, GL.MIRRORED_REPEAT].includes(value as 0x2901)) {
       if (parameter === GL.TEXTURE_WRAP_S) texture.setParameter("wrapS", value); else texture.setParameter("wrapT", value);
     } else return this.error(GL.INVALID_ENUM);
+    this.textureStateRevision++;
   }
   texParameterf(target: number, parameter: number, value: number): void { this.texParameteri(target, parameter, value); }
   getTexParameter(target: number, parameter: number): unknown {
@@ -1177,6 +1292,7 @@ export class SemanticContext {
     if (parent && (width === 0 || height === 0 || sourceX >= source.width || sourceY >= source.height
       || sourceX + width <= 0 || sourceY + height <= 0)) return;
     const type = parent?.type ?? GL.UNSIGNED_BYTE;
+    this.textureStateRevision++;
     const copy: TextureCopy = { source, sourceX, sourceY, x, y, width, height, format, type };
     const image = texture.image(target, level) ?? { storage: null, generation: 0, version: 0, format, type };
     const previous = image.storage;
@@ -1217,6 +1333,7 @@ export class SemanticContext {
     const texture = this.validateTextureImage(target!, level!, internalFormat!, width, height, border, format, type);
     if (!texture) return;
     const data = this.pixelData(width, height, format, type, source); if (!data) return;
+    this.textureStateRevision++;
     const image: TextureImage = texture.image(target!, level!) ?? { storage: null, generation: 0, version: 0, format, type };
     const previous = image.storage;
     image.generation++; image.version++; image.format = format; image.type = type;
@@ -1250,6 +1367,7 @@ export class SemanticContext {
     if (source === null) return this.error(GL.INVALID_VALUE);
     const data = this.pixelData(width, height, format, type, source); if (!data) return;
     if (width === 0 || height === 0) return;
+    this.textureStateRevision++;
     const image = texture.image(target!, level!)!;
     const previous = image.storage!;
     const previousVersion = this.resources ? this.textureVersion(texture, target!, level!) : null;
@@ -1309,10 +1427,12 @@ export class SemanticContext {
         }
       }
     }
+    this.textureStateRevision++;
     if (levels) this.schedule();
   }
   deleteTexture(texture: TextureObject | null): void {
     if (texture === null || !this.valid(texture, TextureObject, true) || texture.deleted) return;
+    this.textureStateRevision++;
     texture.deleted = true;
     this.objects.delete(texture);
     for (const unit of this.textureUnits) {
@@ -1845,6 +1965,12 @@ export class SemanticContext {
     if (this.lost) return false;
     this.lost = true;
     this.lastRasterSnapshot = undefined;
+    this.geometryRevision++;
+    this.textureStateRevision++;
+    this.lastVertexInputPlan = undefined;
+    this.lastIndexSnapshot = undefined;
+    this.lastDefaultTarget = undefined;
+    this.lastSampledTexturePlan = undefined;
     this.uniformSnapshots.clear();
     this.errors.clear();
     this.errors.set(GL.CONTEXT_LOST_WEBGL);

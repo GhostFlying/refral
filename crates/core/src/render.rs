@@ -205,6 +205,8 @@ pub struct DrawSnapshot<U = Vec<u8>> {
     pub mode: u32,
     pub program: ObjectHandle,
     pub link_generation: u64,
+    /// u64::MAX disables reuse for an absent fragment block or an exhausted version.
+    pub fragment_uniform_version: u64,
     pub state: RasterState,
     pub target: TargetSnapshot,
     pub attributes: Vec<AttributeDraw>,
@@ -265,6 +267,7 @@ struct Executable {
     uniform_writes: Vec<uniforms::UniformWrite>,
     vertex: Vec<u8>,
     fragment: Vec<u8>,
+    fragment_uniform_version: u64,
     sampler_units_valid: Cell<Option<bool>>,
     sampler_epoch: u64,
 }
@@ -884,6 +887,11 @@ impl ContextCore {
             self.record_error(OUT_OF_MEMORY);
             return None;
         };
+        let fragment_uniform_version = if layout.fragment_bytes == 0 {
+            u64::MAX
+        } else {
+            0
+        };
         Some(Executable {
             id,
             layout,
@@ -892,6 +900,7 @@ impl ContextCore {
             uniform_writes,
             vertex,
             fragment,
+            fragment_uniform_version,
             sampler_units_valid: Cell::new(None),
             sampler_epoch: 0,
         })
@@ -1709,6 +1718,7 @@ impl ContextCore {
             mode: plan.mode,
             program: plan.program,
             link_generation: plan.link_generation,
+            fragment_uniform_version: plan.fragment_uniform_version,
             state: plan.state,
             target: plan.target,
             attributes: plan.attributes,
@@ -1997,6 +2007,7 @@ impl ContextCore {
             mode,
             program: program_handle,
             link_generation: program.link_generation,
+            fragment_uniform_version: executable.fragment_uniform_version,
             state: self.render.raster,
             target,
             attributes: std::mem::take(attributes),

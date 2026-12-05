@@ -1,6 +1,6 @@
 import { createRasterState, GL, isDrawMode, vertexComponentBytes } from '@refral/core-api';
 import { createDirectCommands, noDirectCommand } from './direct.js';
-import { createCommandBatch, Reader, geometryReference, rasterReference, textureReference, type BatchDrawReferences } from './batch.js';
+import { createCommandBatch, Reader, compactFragmentUniforms, geometryReference, rasterReference, textureReference, type BatchDrawReferences } from './batch.js';
 import type {
   BufferHandle,
   BufferSnapshot,
@@ -300,7 +300,13 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     services.compiler.release(ids);
   }
   let batch = createCommandBatch(exports, memory, applyBatch, surface, contextId);
-  function drain(): void { batch?.drain(); }
+  // Keep only an identity token, not an owned reply arena. An outer reader can
+  // decode its wire reference after a nested drain, but cannot reuse host staging.
+  let lastFragmentToken: object | undefined;
+  function drain(): void {
+    lastFragmentToken = undefined;
+    batch?.drain();
+  }
   function enqueueVertexArrayBind(handle: VertexArrayHandle | null, acknowledged: (accepted: boolean) => void): boolean {
     if (!batch?.bindVertexArray(handle, acknowledged)) return false;
     schedule();
@@ -701,16 +707,24 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     if (!geometry) throw new Error('Missing Rust batch geometry reference.');
     const vertexUniforms = reader.bytes();
     let fragmentUniforms = emptyUniforms;
-    if (program.fragmentUniformBufferSize === 0) reader.skipBytes();
+    const fragmentReference = !!(flags & compactFragmentUniforms);
+    if (fragmentReference) {
+      if (!previous?.fragmentUniforms || program.fragmentUniformBufferSize === 0 || cached?.id !== id)
+        throw new Error('Missing Rust batch fragment uniform reference.');
+      fragmentUniforms = previous.fragmentUniforms;
+    } else if (program.fragmentUniformBufferSize === 0) reader.skipBytes();
     else fragmentUniforms = reader.bytes();
     const textures = flags & textureReference ? previous?.textures : readTextures(reader);
     if (!textures) throw new Error('Missing Rust batch texture reference.');
     reader.finish();
+    const fragmentUniformUnchanged = fragmentReference && lastFragmentToken === previous?.fragmentToken;
     if (previous) {
+      previous.fragmentUniforms = fragmentUniforms.byteLength ? fragmentUniforms : undefined;
       previous.raster = state;
       previous.geometry = geometry;
       previous.textures = textures.length ? textures : undefined;
     }
+    lastFragmentToken = previous && fragmentUniforms.byteLength ? previous.fragmentToken ??= {} : undefined;
     previousOversize = geometry.oversize;
     services.host.draw({
       program,
@@ -724,6 +738,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
       indices: geometry.indices,
       vertexUniforms,
       fragmentUniforms,
+      fragmentUniformUnchanged,
       textures,
     });
     schedule();

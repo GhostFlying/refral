@@ -1,5 +1,4 @@
 const pageBytes = 256 * 1024;
-const retainedPages = 2;
 
 function align(size: number, multiple: number): number {
   return Math.ceil(size / multiple) * multiple;
@@ -8,113 +7,149 @@ function align(size: number, multiple: number): number {
 interface UniformPage {
   buffer: GPUBuffer;
   data: Uint8Array<ArrayBuffer>;
-  groups: WeakMap<GPUBindGroupLayout, GPUBindGroup>;
+  groups?: WeakMap<GPUBindGroupLayout, GPUBindGroup>;
+  fragmentGroups?: WeakMap<UniformPage, WeakMap<GPUBindGroupLayout, GPUBindGroup>>;
   used: number;
   next: number;
 }
 
+interface Stream {
+  pages: UniformPage[];
+  current?: UniformPage | undefined;
+}
+
 export class UniformArena {
-  private readonly pages: UniformPage[] = [];
-  private current = 0;
+  private readonly vertex: Stream = { pages: [] };
+  private readonly fragment: Stream = { pages: [] };
   private readonly alignment: number;
-  private readonly pageSize: number;
   private sizing?: {
     layout: GPUBindGroupLayout; vertexLength: number; fragmentLength: number;
-    vertexSize: number; fragmentSize: number; fragmentStart: number; required: number; stride: number;
+    vertexSize: number; fragmentSize: number; vertexStride: number; fragmentStride: number;
   } | undefined;
-  private lastGroup?: { page: UniformPage; layout: GPUBindGroupLayout; group: GPUBindGroup } | undefined;
+  private lastGroup?: { vertex: UniformPage; fragment: UniformPage | undefined;
+    layout: GPUBindGroupLayout; group: GPUBindGroup } | undefined;
+  private lastFragment?: { layout: GPUBindGroupLayout; page: UniformPage; offset: number; byteLength: number } | undefined;
   private readonly vertexOffset = new Uint32Array(1);
   private readonly stageOffsets = new Uint32Array(2);
 
   constructor(private readonly device: GPUDevice, private readonly allocate: (size: number) => GPUBuffer,
     private readonly countGroup: () => void) {
     this.alignment = device.limits.minUniformBufferOffsetAlignment;
-    const limit = device.limits.maxUniformBufferBindingSize;
-    this.pageSize = Math.max(pageBytes, align(limit, this.alignment) + limit);
   }
 
-  stage(layout: GPUBindGroupLayout, vertex: Uint8Array, fragment: Uint8Array | null) {
-    const group = this.stageData(layout, vertex, fragment);
+  stage(layout: GPUBindGroupLayout, vertex: Uint8Array, fragment: Uint8Array | null, fragmentUnchanged = false) {
+    const group = this.stageData(layout, vertex, fragment, fragmentUnchanged);
     return { group, offsets: fragment ? [this.stageOffsets[0]!, this.stageOffsets[1]!] : [this.vertexOffset[0]!] };
   }
 
   stageBind(pass: GPURenderPassEncoder, layout: GPUBindGroupLayout, vertex: Uint8Array,
-    fragment: Uint8Array | null): void {
-    const group = this.stageData(layout, vertex, fragment);
+    fragment: Uint8Array | null, fragmentUnchanged = false): void {
+    const group = this.stageData(layout, vertex, fragment, fragmentUnchanged);
     const offsets = fragment ? this.stageOffsets : this.vertexOffset;
     // WebGPU consumes the dynamic offsets synchronously.
     pass.setBindGroup(0, group, offsets, 0, offsets.length);
   }
 
-  private stageData(layout: GPUBindGroupLayout, vertex: Uint8Array, fragment: Uint8Array | null): GPUBindGroup {
+  private stagePage(stream: Stream, data: Uint8Array, size: number, stride: number): UniformPage {
+    let page = stream.current;
+    if (!page || page.next + size > page.data.byteLength) {
+      const capacity = Math.max(pageBytes, size);
+      page = { buffer: this.allocate(capacity), data: new Uint8Array(capacity), used: 0, next: 0 };
+      stream.pages.push(page);
+      stream.current = page;
+    }
+    const start = page.next;
+    page.data.set(data, start);
+    // Only padding inside the binding is visible to shaders.
+    if (data.byteLength !== size) page.data.fill(0, start + data.byteLength, start + size);
+    page.used = start + size;
+    page.next = start + stride;
+    return page;
+  }
+
+  private stageData(layout: GPUBindGroupLayout, vertex: Uint8Array, fragment: Uint8Array | null,
+    fragmentUnchanged: boolean): GPUBindGroup {
     const vertexLength = vertex.byteLength;
     const fragmentLength = fragment?.byteLength ?? -1;
     let sizing = this.sizing;
     if (sizing?.layout !== layout || sizing.vertexLength !== vertexLength || sizing.fragmentLength !== fragmentLength) {
       const vertexSize = Math.max(4, align(vertexLength, 4));
       const fragmentSize = fragment ? Math.max(4, align(fragmentLength, 4)) : 0;
-      const fragmentStart = fragment ? align(vertexSize, this.alignment) : vertexSize;
-      const required = fragmentStart + fragmentSize;
-      this.sizing = sizing = { layout, vertexLength, fragmentLength, vertexSize, fragmentSize, fragmentStart,
-        required, stride: align(required, this.alignment) };
+      this.sizing = sizing = { layout, vertexLength, fragmentLength, vertexSize, fragmentSize,
+        vertexStride: align(vertexSize, this.alignment), fragmentStride: align(fragmentSize, this.alignment) };
     }
-    const { vertexSize, fragmentSize, fragmentStart, required, stride } = sizing;
-    let page: UniformPage | undefined = this.pages[this.current];
-    let start = page?.next ?? 0;
-    if (start + required > this.pageSize) {
-      page = this.pages[++this.current];
-      start = 0;
-    }
-    if (!page) {
-      page = { buffer: this.allocate(this.pageSize), data: new Uint8Array(this.pageSize), groups: new WeakMap(), used: 0, next: 0 };
-      this.pages.push(page);
-    }
-    const fragmentOffset = start + fragmentStart;
-    // Clear only padding within a binding. Unbound alignment gaps are never read by shaders.
-    page.data.set(vertex, start);
-    if (vertexLength !== vertexSize) page.data.fill(0, start + vertexLength, start + vertexSize);
+    const { vertexSize, fragmentSize, vertexStride, fragmentStride } = sizing;
+    const vertexPage = this.stagePage(this.vertex, vertex, vertexSize, vertexStride);
+    const vertexOffset = vertexPage.used - vertexSize;
+    let fragmentPage: UniformPage | undefined;
     if (fragment) {
-      page.data.set(fragment, fragmentOffset);
-      if (fragmentLength !== fragmentSize) page.data.fill(0, fragmentOffset + fragmentLength, start + required);
-      this.stageOffsets[0] = start;
+      const previous = this.lastFragment;
+      let fragmentOffset: number;
+      if (fragmentUnchanged && previous?.layout === layout && previous.byteLength === fragmentLength) {
+        fragmentPage = previous.page;
+        fragmentOffset = previous.offset;
+      } else {
+        fragmentPage = this.stagePage(this.fragment, fragment, fragmentSize, fragmentStride);
+        fragmentOffset = fragmentPage.used - fragmentSize;
+        this.lastFragment = { layout, page: fragmentPage, offset: fragmentOffset, byteLength: fragmentLength };
+      }
+      this.stageOffsets[0] = vertexOffset;
       this.stageOffsets[1] = fragmentOffset;
-    } else this.vertexOffset[0] = start;
-    page.used = start + required;
-    page.next = start + stride;
-    const last = this.lastGroup;
-    if (last?.page === page && last.layout === layout) return last.group;
-    let group = page.groups.get(layout);
-    if (!group) {
-      group = this.device.createBindGroup({ layout, entries: [
-        { binding: 0, resource: { buffer: page.buffer, size: vertexSize } },
-        ...(fragment ? [{ binding: 1, resource: { buffer: page.buffer, size: fragmentSize } }] : []),
-      ] });
-      this.countGroup();
-      page.groups.set(layout, group);
+    } else {
+      this.lastFragment = undefined;
+      this.vertexOffset[0] = vertexOffset;
     }
-    this.lastGroup = { page, layout, group };
+    const last = this.lastGroup;
+    if (last?.vertex === vertexPage && last.fragment === fragmentPage && last.layout === layout) return last.group;
+    let groups: WeakMap<GPUBindGroupLayout, GPUBindGroup>;
+    if (fragmentPage) {
+      const pairs = vertexPage.fragmentGroups ??= new WeakMap();
+      let pair = pairs.get(fragmentPage);
+      if (!pair) pairs.set(fragmentPage, pair = new WeakMap());
+      groups = pair;
+    } else groups = vertexPage.groups ??= new WeakMap();
+    let group = groups.get(layout);
+    if (!group) {
+      const entries: GPUBindGroupEntry[] = [{ binding: 0, resource: { buffer: vertexPage.buffer, size: vertexSize } }];
+      if (fragmentPage) entries.push({ binding: 1, resource: { buffer: fragmentPage.buffer, size: fragmentSize } });
+      group = this.device.createBindGroup({ layout, entries });
+      this.countGroup();
+      groups.set(layout, group);
+    }
+    this.lastGroup = { vertex: vertexPage, fragment: fragmentPage, layout, group };
     return group;
   }
 
+  /** An emitted draw can be clipped before staging, so its successor cannot assume adjacency here. */
+  invalidateFragment(): void { this.lastFragment = undefined; }
+
   upload(write: (buffer: GPUBuffer, data: Uint8Array<ArrayBuffer>, bytes: number) => void,
     retire: (buffer: GPUBuffer) => void): void {
-    for (const page of this.pages) {
-      if (page.used) write(page.buffer, page.data, page.used);
-      page.used = page.next = 0;
-    }
+    this.invalidateFragment();
     // Queue writes for the next encoder follow the submission that consumes these ranges.
-    while (this.pages.length > retainedPages) {
-      const page = this.pages.pop()!;
-      if (this.lastGroup?.page === page) this.lastGroup = undefined;
-      retire(page.buffer);
+    for (const stream of [this.vertex, this.fragment]) {
+      const firstPage = stream.pages[0];
+      const first = firstPage?.data.byteLength === pageBytes ? firstPage : undefined;
+      for (const page of stream.pages) {
+        if (page.used) write(page.buffer, page.data, page.used);
+        if (page !== first) retire(page.buffer);
+      }
+      if (first) {
+        first.used = first.next = 0;
+      }
+      stream.pages.length = first ? 1 : 0;
+      stream.current = first;
     }
-    this.current = 0;
+    const last = this.lastGroup;
+    if (last && (last.vertex !== this.vertex.current || last.fragment && last.fragment !== this.fragment.current)) {
+      this.lastGroup = undefined;
+    }
   }
 
   clear(): void {
-    this.pages.length = 0;
-    this.current = 0;
-    this.sizing = undefined;
-    this.lastGroup = undefined;
+    this.vertex.pages.length = this.fragment.pages.length = 0;
+    this.vertex.current = this.fragment.current = undefined;
+    this.sizing = this.lastGroup = undefined;
+    this.invalidateFragment();
   }
 }

@@ -548,12 +548,14 @@ fn draw_capacity<U>(
     fragment_bytes: usize,
     flags: u32,
 ) -> Option<usize> {
-    // Header, mode/counts and two uniform length words. Each following section
+    // Header, mode/counts and vertex uniform length word. Each following section
     // accounts for its own sizes, including its count/presence words.
-    let mut total = (32_usize + 16 + 8)
+    let mut total = (32_usize + 16 + 4)
         .checked_add(crate::resources::target_capacity(&snapshot.target))?
-        .checked_add(vertex_bytes)?
-        .checked_add(fragment_bytes)?;
+        .checked_add(vertex_bytes)?;
+    if flags & COMPACT_FRAGMENT_UNIFORMS == 0 {
+        total = total.checked_add(4)?.checked_add(fragment_bytes)?;
+    }
     if flags & RASTER_REFERENCE == 0 {
         total = total.checked_add(196)?;
     }
@@ -681,6 +683,24 @@ fn encode_clear(output: &mut Vec<u8>, snapshot: refral_core::ClearSnapshot) {
 const RASTER_REFERENCE: u32 = 1;
 const GEOMETRY_REFERENCE: u32 = 2;
 const TEXTURE_REFERENCE: u32 = 4;
+const COMPACT_FRAGMENT_UNIFORMS: u32 = 1 << 3;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FragmentKey {
+    program: ObjectHandle,
+    link_generation: u64,
+    version: u64,
+}
+
+impl FragmentKey {
+    fn from_draw(snapshot: &DrawSnapshot<()>) -> Option<Self> {
+        (snapshot.fragment_uniform_version != u64::MAX).then_some(Self {
+            program: snapshot.program,
+            link_generation: snapshot.link_generation,
+            version: snapshot.fragment_uniform_version,
+        })
+    }
+}
 
 // References are local to a single batch reply and are disabled for direct draws.
 #[derive(Default)]
@@ -689,13 +709,20 @@ struct DrawReferences {
     raster: Option<refral_core::RasterState>,
     geometry: Option<DrawGeometry>,
     geometry_key: Option<GeometryKey>,
+    fragment: Option<FragmentKey>,
     textures: Vec<TextureBinding>,
     texture_signature: SampledTextureSignature,
     attributes: Vec<AttributeDraw>,
 }
 
 impl DrawReferences {
-    fn flags(&self, snapshot: &DrawSnapshot<()>, texture_hit: bool, geometry_hit: bool) -> u32 {
+    fn flags(
+        &self,
+        snapshot: &DrawSnapshot<()>,
+        texture_hit: bool,
+        geometry_hit: bool,
+        fragment: Option<FragmentKey>,
+    ) -> u32 {
         let reuse_raster = self
             .raster
             .as_ref()
@@ -712,6 +739,8 @@ impl DrawReferences {
         (u32::from(reuse_raster) * RASTER_REFERENCE)
             | (u32::from(reuse_geometry) * GEOMETRY_REFERENCE)
             | (u32::from(reuse_textures) * TEXTURE_REFERENCE)
+            | (u32::from(fragment.is_some() && fragment == self.fragment)
+                * COMPACT_FRAGMENT_UNIFORMS)
     }
 
     fn advance(&mut self, mut snapshot: DrawSnapshot<()>, flags: u32, key: GeometryKey) {
@@ -816,7 +845,9 @@ fn encode_draw<U>(
         draw_geometry(output, &snapshot.attributes, snapshot.indices);
     }
     bytes(output, vertex_uniforms);
-    bytes(output, fragment_uniforms);
+    if flags & COMPACT_FRAGMENT_UNIFORMS == 0 {
+        bytes(output, fragment_uniforms);
+    }
     if flags & TEXTURE_REFERENCE == 0 {
         draw_textures(output, &snapshot.textures);
     }
@@ -975,6 +1006,7 @@ mod tests {
                 color_renderbuffer: None,
                 depth: None,
             },
+            fragment_uniform_version: 0,
             attributes: vec![],
             vertex_count: 3,
             first: 0,
@@ -986,7 +1018,7 @@ mod tests {
         };
         let vertex = [0; 32];
         let fragment = [0; 16];
-        for flags in 0..8 {
+        for flags in 0..16 {
             let capacity = draw_capacity(&snapshot, vertex.len(), fragment.len(), flags).unwrap();
             let mut encoded = Vec::new();
             encode_draw(&mut encoded, &snapshot, &vertex, &fragment, flags);

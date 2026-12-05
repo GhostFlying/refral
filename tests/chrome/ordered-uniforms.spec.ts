@@ -72,3 +72,74 @@ for (const backend of ['native', 'js', 'rust'] as const) {
     expect(result).toEqual({ pixels: [255, 0, 0, 255, 0, 255, 0, 255], query: [0, 1, 1, 0], error: 0 });
   });
 }
+
+for (const backend of ['native', 'js', 'rust'] as const) {
+  test(`keeps fragment colors across vertex page rollovers, clipped writes and flushes on ${backend}`, async ({ page }) => {
+    await page.goto('/tests/fixtures/runner.html');
+    const result = await page.evaluate(async backend => {
+      const url = '/tests/fixtures/rtt-cases.ts';
+      const { prepareRttContext, rttProgram } = await import(/* @vite-ignore */ url) as typeof RttCases;
+      const { gl, hooks, selectedCore, dispose } = await prepareRttContext(backend, 6, 2);
+      try {
+        const active = rttProgram(gl);
+        const z = gl.getUniformLocation(active, 'u_z');
+        const color = gl.getUniformLocation(active, 'u_color');
+        const other = rttProgram(gl);
+        const otherColor = gl.getUniformLocation(other, 'u_color');
+        const inactive = rttProgram(gl, undefined, 'precision mediump float; void main(){gl_FragColor=vec4(1.,1.,0.,1.);}');
+        const setColor = (r: number, g: number, b: number) => gl.uniform4f(color, r, g, b, 1);
+        const draw = () => gl.drawArrays(gl.TRIANGLES, 0, 6);
+        const viewport = (x: number) => gl.viewport(x, 0, 1, 2);
+        gl.useProgram(active);
+        viewport(0);
+        setColor(1, 0, 0);
+        draw();
+        gl.flush();
+        const many = (rewriteFragment: boolean, x: number) => {
+          viewport(x);
+          const before = hooks?.stats.uploadedBytes ?? 0;
+          for (let i = 0; i < 1100; i++) {
+            if (rewriteFragment) setColor(1, 0, 0);
+            gl.uniform1f(z, i % 2 === 0 ? 0 : 0.5);
+            draw();
+          }
+          gl.flush();
+          return (hooks?.stats.uploadedBytes ?? 0) - before;
+        };
+        const reused = many(false, 1);
+        const rewritten = many(true, 1);
+        viewport(2);
+        draw(); // An unchanged JS hint on the first draw after upload.
+        viewport(6);
+        setColor(0, 1, 0);
+        draw(); // Emitted by the core but clipped by BrowserHost before staging.
+        viewport(3);
+        draw();
+        gl.useProgram(other);
+        viewport(4);
+        gl.uniform4f(otherColor, 0, 0, 1, 1);
+        draw();
+        gl.useProgram(inactive);
+        viewport(5);
+        draw();
+        gl.useProgram(active);
+        viewport(3);
+        draw();
+        const pixels = new Uint8Array(24);
+        gl.readPixels(0, 0, 6, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        return { selectedCore, pixels: [...pixels], reused, rewritten, error: gl.getError(), gpuErrors: hooks?.errors ?? [] };
+      } finally { await dispose(); }
+    }, backend);
+    expect(result.selectedCore).toBe(backend);
+    expect(result.error).toBe(0);
+    expect(result.gpuErrors).toEqual([]);
+    expect(result.pixels).toEqual([
+      255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+      0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+    ]);
+    if (backend !== 'native') {
+      expect(result.reused).toBeGreaterThan(0);
+      expect(result.reused).toBeLessThan(result.rewritten * 0.6);
+    }
+  });
+}

@@ -33,12 +33,15 @@ function isU32(value: unknown): value is number {
 export const rasterReference = 1;
 export const geometryReference = 2;
 export const textureReference = 4;
+export const compactFragmentUniforms = 1 << 3;
 
 export interface BatchDrawReferences {
   supported: number;
   raster?: RasterState;
   geometry?: DrawGeometry;
   textures?: TextureBinding[];
+  fragmentUniforms?: Uint8Array | undefined;
+  fragmentToken?: object;
   executable?: { id: number; epoch: number; program: LinkedProgram };
   defaultTarget?: TargetSnapshot;
 }
@@ -135,7 +138,7 @@ export function createCommandBatch(exports: WebAssembly.Exports,
   const stateFinish = exports.rf_batch_finish_state_reply;
   const hasState = typeof stateVersion === 'function' && stateVersion() === 1 &&
     typeof stateRun === 'function' && typeof stateFinish === 'function';
-  const supported = hasState || typeof compact === 'function' ? rasterReference | geometryReference | textureReference : 0;
+  const supported = hasState || typeof compact === 'function' ? rasterReference | geometryReference | textureReference | compactFragmentUniforms : 0;
   const runBatch = hasState ? stateRun : typeof compact === 'function' ? compact : run;
   const finish = hasState ? stateFinish : undefined;
 

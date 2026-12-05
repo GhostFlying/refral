@@ -194,3 +194,73 @@ it('skips bounded length-prefixed fields and views owned bytes with a nonzero ba
   malformed.nextRecord();
   expect(() => malformed.skipBytes()).toThrow(/truncated/i);
 });
+
+it.each([true, false])('keeps typed and generic FIFO bytes identical with narrow scalar = %s', narrow => {
+  const omit = narrow ? [] : ['rf_batch_uniform1f_opcode'];
+  const typed = setup(1, omit), generic = setup(1, omit);
+  const loc = { kind: 'uniform-location', contextId: 18, slot: 7, generation: 42 };
+  const values = new Float32Array(new Uint32Array([0x7fa12345, 0x80000000, 0xff800000]).buffer);
+  const mat3 = new Float32Array(9);
+  new Uint32Array(mat3.buffer).set([0x7f812345, 0x80000000, 0xff800000, 0, 1, 2, 3, 4, 5]);
+  const offset = -(2 ** 63) + 4096;
+  expect(typed.batch.writeUniform1f(loc, -0)).toBe(true);
+  expect(typed.batch.writeUniform3fv(loc, values)).toBe(true);
+  expect(typed.batch.writeDrawArrays(4, -1, 3)).toBe(true);
+  expect(typed.batch.writeDrawElements(4, 3, 0x1403, offset)).toBe(true);
+  expect(typed.batch.uniformMatrix3fv([loc, true, mat3])).toBe(true);
+  expect(generic.batch.enqueue('uniform1f', [loc, -0])).toBe(true);
+  expect(generic.batch.enqueue('uniform3fv', [loc, values])).toBe(true);
+  expect(generic.batch.enqueue('drawArrays', [4, -1, 3])).toBe(true);
+  expect(generic.batch.enqueue('drawElements', [4, 3, 0x1403, offset])).toBe(true);
+  expect(generic.batch.enqueue('uniformMatrix3fv', [loc, true, mat3])).toBe(true);
+  typed.batch.drain();
+  generic.batch.drain();
+  const byteLength = (narrow ? 24 : 48) + 3 * 36 + 60;
+  const read = (wire: DataView) => new Uint8Array(wire.buffer, wire.byteOffset, byteLength);
+  expect(read(typed.wire)).toEqual(read(generic.wire));
+  expect(typed.wire.getFloat64(byteLength - 68, true)).toBe(offset);
+  expect(typed.wire.getUint32(byteLength - 36, true)).toBe(0x7f812345);
+  expect(typed.batch.stats).toMatchObject({ commands: 5, batches: 1, inputBytes: byteLength });
+});
+
+it('consumes vec3 words before capacity replay reenters, detaches the input and grows Wasm memory', () => {
+  const memory = new WebAssembly.Memory({ initial: 3, maximum: 5 });
+  const backing = new Uint32Array([0x7fa12345, 0x80000000, 0xffc01234]);
+  const input = new Float32Array(backing.buffer);
+  const actual: Uint8Array[] = [];
+  const events: string[] = [];
+  let reentered = false;
+  const surface: DrawingSurface = {
+    width: 2, height: 3,
+    bindResizeBarrier: () => () => { events.push('poll'); },
+    runBatchReplay(consume) { events.push('replay'); return consume(); },
+  };
+  const batch = createCommandBatch({
+    rf_batch_protocol_version: () => 1,
+    rf_batch_input_pointer: () => 8,
+    rf_batch_output_pointer: () => 0,
+    rf_batch_run(length: number) {
+      actual.push(new Uint8Array(memory.buffer, 8, length).slice());
+      new DataView(memory.buffer).setUint32(0, 1, true);
+      return 8;
+    },
+  }, (pointer, length) => new Uint8Array(memory.buffer, pointer, length), () => {
+    if (reentered) return;
+    reentered = true;
+    expect(batch.writeDrawArrays(4, 2, 3)).toBe(true);
+    backing.fill(0xdeadbeef);
+    structuredClone(backing.buffer, { transfer: [backing.buffer] });
+    memory.grow(1);
+  }, surface, 18)!;
+
+  for (let i = 0; i < Math.floor(128 * 1024 / 36); i++) batch.writeDrawArrays(4, 1, 3);
+  expect(batch.writeUniform3fv(null, input)).toBe(true);
+  batch.drain();
+  expect(events).toEqual(['poll', 'replay', 'poll', 'replay']);
+  expect(actual.map(bytes => bytes.length)).toEqual([131040, 72]);
+  const tail = new DataView(actual[1]!.buffer);
+  expect(tail.getUint32(0, true)).toBe(21);
+  expect(tail.getFloat64(12, true)).toBe(2);
+  expect(Array.from({ length: 9 }, (_, i) => tail.getUint32(36 + 4 * i, true)))
+    .toEqual([10, 0, 0, 0, 0, 3, 0x7fa12345, 0x80000000, 0xffc01234]);
+});

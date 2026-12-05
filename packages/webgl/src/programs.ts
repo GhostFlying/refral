@@ -1,4 +1,4 @@
-import type { ContextMethods } from "./interfaces.js";
+import type { ContextMethods, ContextSubmission } from "./interfaces.js";
 import { interfaceRecord, webglInterfaces } from './interfaces.js';
 import { GL } from '@refral/core-api';
 import type { BufferHandle, DrawingCore, LogicalHandle } from '@refral/core-api';
@@ -39,6 +39,27 @@ function domString(value: unknown): string {
 
 function float(value: unknown): number { return Math.fround(+(value as number)); }
 function integer(value: unknown): number { return +(value as number) | 0; }
+
+const fixedVec3Views = new WeakSet<object>();
+const isView = ArrayBuffer.isView;
+
+function isFixedVec3(value: unknown): value is Float32Array {
+  // Fixed attached views still have length 3. Detached ones cannot pass even on a cache hit.
+  if (fixedVec3Views.has(value as object)) return typedArrayLength.call(value) === 3;
+  if (!resizable || !isView(value) || typedArrayTag.call(value) !== 'Float32Array'
+    || typedArrayLength.call(value) !== 3) return false;
+  try {
+    if (resizable.call(typedArrayBuffer.call(value))) return false;
+  } catch {
+    return false; // The ArrayBuffer getter rejects shared backing storage.
+  }
+  fixedVec3Views.add(value);
+  return true;
+}
+
+function checkArity(name: string, length: number, minimum: number): void {
+  if (length < minimum) throw new TypeError(`${name} requires at least ${minimum} arguments.`);
+}
 
 function list(value: unknown, integral: boolean, matrix = false): Float32Array | Int32Array {
   if (value === null || value === undefined
@@ -173,8 +194,8 @@ export function createProgramFacade(core: DrawingCore, interfaces = webglInterfa
       (args: unknown[]) => [location(args[0]), convert(args[1]), convert(args[2]), convert(args[3]), convert(args[4])],
     ];
     for (let width = 1; width <= 4; width++) {
-      method(`uniform${width}${type}`, width + 1, scalars[width - 1]!);
-      method(`uniform${width}${type}v`, 2, args => [location(args[0]), list(args[1], integral)]);
+      if (integral || width !== 1) method(`uniform${width}${type}`, width + 1, scalars[width - 1]!);
+      if (integral || width !== 3) method(`uniform${width}${type}v`, 2, args => [location(args[0]), list(args[1], integral)]);
     }
   }
   for (let width = 1; width <= 4; width++) {
@@ -191,8 +212,41 @@ export function createProgramFacade(core: DrawingCore, interfaces = webglInterfa
   for (const name of ['enableVertexAttribArray', 'disableVertexAttribArray']) {
     method(name, 1, args => [toEnum(args[0])]);
   }
-  method('drawArrays', 3, args => [toEnum(args[0]), integer(args[1]), integer(args[2])]);
-  method('drawElements', 4, args => [toEnum(args[0]), integer(args[1]), toEnum(args[2]), toSize(args[3])]);
+  const submitUniform1f = core.uniform1f?.bind(core);
+  const submitUniform3fv = core.uniform3fv?.bind(core);
+  const submitDrawArrays = core.drawArrays?.bind(core);
+  const submitDrawElements = core.drawElements?.bind(core);
+  const submission: ContextSubmission = {
+    uniform1f(length, wrapper, x) {
+      checkArity('uniform1f', length, 2);
+      const loc = location(wrapper);
+      const value = float(x);
+      if (submitUniform1f) submitUniform1f(loc, value);
+      else return core.invoke('uniform1f', [loc, value]);
+    },
+    uniform3fv(length, wrapper, x) {
+      checkArity('uniform3fv', length, 2);
+      const loc = location(wrapper);
+      if (submitUniform3fv && isFixedVec3(x)) submitUniform3fv(loc, x);
+      else return core.invoke('uniform3fv', [loc, list(x, false)]);
+    },
+    drawArrays(length, mode, first, count) {
+      checkArity('drawArrays', length, 3);
+      const m = toEnum(mode), f = integer(first), n = integer(count);
+      if (submitDrawArrays) submitDrawArrays(m, f, n);
+      else return core.invoke('drawArrays', [m, f, n]);
+    },
+    drawElements(length, mode, count, type, offset) {
+      checkArity('drawElements', length, 4);
+      const m = toEnum(mode), n = integer(count), t = toEnum(type), o = toSize(offset);
+      if (submitDrawElements) submitDrawElements(m, n, t, o);
+      else return core.invoke('drawElements', [m, n, t, o]);
+    },
+  };
+  methods.uniform1f = args => submission.uniform1f(args.length, args[0], args[1]);
+  methods.uniform3fv = args => submission.uniform3fv(args.length, args[0], args[1]);
+  methods.drawArrays = args => submission.drawArrays(args.length, args[0], args[1], args[2]);
+  methods.drawElements = args => submission.drawElements(args.length, args[0], args[1], args[2], args[3]);
   method('viewport', 4, args => args.slice(0, 4).map(integer));
   method('clear', 1, args => [toEnum(args[0])]);
   method('clearColor', 4, args => args.slice(0, 4).map(float));
@@ -202,6 +256,7 @@ export function createProgramFacade(core: DrawingCore, interfaces = webglInterfa
   method('getVertexAttribOffset', 2, args => [toEnum(args[0]), toEnum(args[1])]);
   return {
     methods,
+    submission,
     current: () => wrap(core.invoke('getParameter', [GL.CURRENT_PROGRAM]) as LogicalHandle | null),
     dispose: () => wrappers.clear(),
   };

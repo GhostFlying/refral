@@ -1,4 +1,4 @@
-import type { BufferCore, BufferCoreOptions, VertexArrayHandle } from './index.js';
+import type { BufferCore, BufferCoreOptions, LogicalHandle, VertexArrayHandle } from './index.js';
 import type { CompiledShader, LinkedProgram, ShaderStage } from './compiler.js';
 import type {
   ContextAttributes, DrawingSurface, RuntimeProfile, SemanticHost, TargetSnapshot,
@@ -33,6 +33,11 @@ export interface DrawingCoreServices {
 /** Arguments contain normalized scalar/data values and logical object handles. */
 export interface DrawingCore extends BufferCore {
   invoke(operation: string, args: unknown[]): unknown;
+  uniform1f?(location: LogicalHandle | null, x: number): void;
+  /** Exactly three floats from attached, fixed, nonshared storage. Consume before any callback or drain. */
+  uniform3fv?(location: LogicalHandle | null, values: Float32Array): void;
+  drawArrays?(mode: number, first: number, count: number): void;
+  drawElements?(mode: number, count: number, type: number, offset: number): void;
   drainPendingCommands?(): void;
   enqueueVertexArrayBind?(handle: VertexArrayHandle | null, acknowledged: (accepted: boolean) => void): boolean;
   captureTarget(): TargetSnapshot;

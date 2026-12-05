@@ -258,31 +258,43 @@ export class JsDrawingCore extends JsBufferCore implements DrawingCore {
     return undefined;
   }
 
+  private resolveLocation(handle: unknown): LocationObject | null {
+    if (handle === null || this.context.isContextLost()) return null;
+    const canonical = this.canonicalHandles.get(handle as object);
+    return canonical instanceof UniformLocation ? canonical
+      : this.resolveObject(handle, "uniform-location") as LocationObject | null;
+  }
+
+  uniform1f(handle: LogicalHandle | null, x: number): void {
+    this.context.uniform1f(this.resolveLocation(handle), x);
+  }
+
+  uniform3fv(handle: LogicalHandle | null, values: Float32Array): void {
+    // Borrowed storage must be consumed before any other work, even structural handle resolution.
+    const x = values[0]!, y = values[1]!, z = values[2]!;
+    this.context.uniform3f(this.resolveLocation(handle), x, y, z);
+  }
+
+  drawArrays(mode: number, first: number, count: number): void {
+    this.context.drawArrays(mode, first, count);
+  }
+
+  drawElements(mode: number, count: number, type: number, offset: number): void {
+    this.context.drawElements(mode, count, type, offset);
+  }
+
   invoke(operation: string, args: unknown[]): unknown {
     const context = this.context;
-    if (operation === "drawArrays") return context.drawArrays(args[0] as number, args[1] as number, args[2] as number);
+    if (operation === "drawArrays") return this.drawArrays(args[0] as number, args[1] as number, args[2] as number);
     if (operation === "drawElements") {
-      return context.drawElements(args[0] as number, args[1] as number, args[2] as number, args[3] as number);
+      return this.drawElements(args[0] as number, args[1] as number, args[2] as number, args[3] as number);
     }
-    if (operation === "uniform1f" || operation === "uniform3fv") {
-      if (this.isContextLost()) return;
-      const handle = args[0];
-      if (handle === null) return;
-      const canonical = this.canonicalHandles.get(handle as object);
-      const location = canonical instanceof UniformLocation ? canonical
-        : this.resolveObject(handle, "uniform-location") as LocationObject | null;
-      if (!location) return;
-      if (operation === "uniform1f") return context.uniform1f(location, args[1] as number);
-      return context.uniform3fv(location, args[1] as ArrayLike<number>);
+    if (operation === "uniform1f") return this.uniform1f(args[0] as LogicalHandle | null, args[1] as number);
+    if (operation === "uniform3fv") {
+      return context.uniform3fv(this.resolveLocation(args[0]), args[1] as ArrayLike<number>);
     }
     const uniform = uniformOperations[operation];
-    if (uniform) {
-      if (this.isContextLost()) return;
-      const handle = args[0];
-      const location = handle === null ? null : this.resolveObject(handle, "uniform-location") as LocationObject | null;
-      if (handle !== null && !location) return;
-      return uniform(context, location, args);
-    }
+    if (uniform) return uniform(context, this.resolveLocation(args[0]), args);
     if (operation === "drawingBufferWidth" || operation === "drawingBufferHeight" || operation === "drawingBufferColorSpace") {
       return this.context[operation];
     }

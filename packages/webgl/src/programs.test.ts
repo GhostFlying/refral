@@ -1,9 +1,14 @@
+import { runInNewContext } from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 import { GL } from '@refral/core-api';
 import type { DrawingCore, LogicalHandle } from '@refral/core-api';
 import { createProgramFacade } from './programs.js';
+import { createContextInterface } from './interfaces.js';
+import type { ContextDispatch } from './interfaces.js';
 
-function setup(contextId = 1) {
+type Entries = Pick<DrawingCore, 'uniform1f' | 'uniform3fv' | 'drawArrays' | 'drawElements'>;
+
+function setup(contextId = 1, entries: Entries = {}) {
   const handle = (kind: LogicalHandle['kind']): LogicalHandle => ({
     kind, contextId, slot: 1, generation: 1,
   });
@@ -17,7 +22,7 @@ function setup(contextId = 1) {
     if (operation === 'getAttachedShaders') return [shader];
     return undefined;
   });
-  const facade = createProgramFacade({ invoke, contextId, isContextLost: () => false } as unknown as DrawingCore);
+  const facade = createProgramFacade({ invoke, contextId, isContextLost: () => false, ...entries } as unknown as DrawingCore);
   return { ...facade, invoke, shader, program, location };
 }
 
@@ -142,4 +147,127 @@ describe('program facade boundary', () => {
     expect(facade.invoke).toHaveBeenLastCalledWith('vertexAttribPointer', [0, 3, GL.FLOAT, true, 12, -1]);
     expect(() => facade.methods.uniform1fv!([null, { length: 1, 0: 1 }])).toThrow(TypeError);
   });
+});
+
+it('dispatches branded fixed methods through the live receiver and adapts results', () => {
+  const scalar = vi.fn();
+  const another = vi.fn();
+  const entries: Entries = { uniform1f: scalar };
+  const first = setup(1, entries);
+  const second = setup(2, { uniform1f: another });
+  const adapt = vi.fn((_name, result) => result);
+  const dispatch: ContextDispatch = { ...first, fallback: first.invoke, queryResult: adapt };
+  const context = createContextInterface(Object.prototype, dispatch) as WebGLRenderingContext;
+  const other = createContextInterface(Object.prototype, { ...second, fallback: second.invoke });
+  const distinctPrototype = createContextInterface({}, { ...second, fallback: second.invoke }) as WebGLRenderingContext;
+  const { uniform1f } = context;
+  expect(uniform1f).toBe((other as WebGLRenderingContext).uniform1f);
+  expect(uniform1f).not.toBe(distinctPrototype.uniform1f);
+  expect(uniform1f.name).toBe('uniform1f');
+  expect(uniform1f.length).toBe(0);
+  expect(Object.getOwnPropertyDescriptor(Object.getPrototypeOf(context), 'uniform1f'))
+    .toEqual({ value: uniform1f, enumerable: true, writable: true, configurable: true });
+
+  const p = first.methods.createProgram!([]);
+  const location = first.methods.getUniformLocation!([p, 'a']) as WebGLUniformLocation;
+  const x = { valueOf: vi.fn(() => -0) };
+  expect(() => Reflect.apply(uniform1f, Object.create(context), [location, x])).toThrow(/receiver/);
+  expect(() => Reflect.apply(uniform1f, context, [location])).toThrow(/at least 2/);
+  expect(() => Reflect.apply(uniform1f, context, [p, x])).toThrow(/uniform-location/);
+  expect(x.valueOf).not.toHaveBeenCalled();
+  const extra = { valueOf: vi.fn(() => { throw new Error('extra'); }) };
+  Reflect.apply(uniform1f, other, [location, x, extra]);
+  expect(another).toHaveBeenLastCalledWith(first.location, -0);
+  expect(scalar).not.toHaveBeenCalled();
+  Reflect.apply(uniform1f, context, [undefined, x, extra]);
+  expect(scalar).toHaveBeenLastCalledWith(null, -0);
+  expect(x.valueOf).toHaveBeenCalledTimes(2);
+  expect(extra.valueOf).not.toHaveBeenCalled();
+  expect(adapt).toHaveBeenCalledExactlyOnceWith('uniform1f', undefined);
+
+  // Same prototype function after the dispatch is replaced by a restored generation.
+  dispatch.methods = second.methods;
+  dispatch.submission = second.submission;
+  uniform1f.call(context, location, Infinity);
+  expect(another).toHaveBeenLastCalledWith(first.location, Infinity);
+  expect(scalar).toHaveBeenCalledTimes(1);
+});
+
+it('normalizes typed and invoke-only draws and scalars once, in reentrant conversion order', () => {
+  const scalar = vi.fn(), arrays = vi.fn(), elements = vi.fn();
+  const typed = setup(1, { uniform1f: scalar, drawArrays: arrays, drawElements: elements });
+  const generic = setup();
+  const order: string[] = [];
+  for (const current of [typed, generic]) {
+    const step = (key: string, result: number) => ({ valueOf() { order.push(key); return result; } });
+    const input = [step('mode', 0x1_0000_0004), step('count', 3.9), step('type', GL.UNSIGNED_SHORT),
+      { valueOf() {
+        order.push('offset');
+        current.submission.drawArrays(3, GL.TRIANGLES, -0, 3);
+        return 2 ** 63 + 4096;
+      } }] as const;
+    current.submission.drawElements(4, ...input);
+    current.submission.uniform1f(2, null, step('value', 1 / 3));
+    current.submission.uniform1f(2, null, NaN);
+    current.submission.uniform1f(2, null, -Infinity);
+  }
+  expect(order).toEqual(['mode', 'count', 'type', 'offset', 'value', 'mode', 'count', 'type', 'offset', 'value']);
+  expect(generic.invoke.mock.calls).toEqual([
+    ['drawArrays', arrays.mock.lastCall], ['drawElements', elements.mock.lastCall],
+    ...scalar.mock.calls.map(args => ['uniform1f', args]),
+  ]);
+  expect(elements).toHaveBeenCalledExactlyOnceWith(GL.TRIANGLES, 3, GL.UNSIGNED_SHORT, -(2 ** 63) + 4096);
+  expect(scalar.mock.calls).toEqual([[null, Math.fround(1 / 3)], [null, NaN], [null, -Infinity]]);
+});
+
+it('borrows exact intrinsic vec3s but keeps shared, iterable, empty and other lengths on the old path', () => {
+  const seen: number[][] = [];
+  const fast = vi.fn((_location, values: Float32Array) => { seen.push([values[0]!, values[1]!, values[2]!]); });
+  const facade = setup(1, { uniform3fv: fast });
+  const submit = (values: unknown) => facade.submission.uniform3fv(2, null, values);
+  const data = runInNewContext('new Float32Array([0, -0, Infinity, NaN, 0]).subarray(1, 4)') as Float32Array;
+  const backing = data.buffer;
+  for (const key of ['length', 'byteOffset', 'byteLength', 'buffer', 'constructor', Symbol.iterator, Symbol.toStringTag]) {
+    Object.defineProperty(data, key, { get() { throw new Error('shadowed intrinsic'); } });
+  }
+  submit(data);
+  data[0] = -Infinity;
+  submit(data);
+  expect(seen).toEqual([[-0, Infinity, NaN], [-Infinity, Infinity, NaN]]);
+  structuredClone(backing, { transfer: [backing] });
+  expect(() => submit(data)).toThrow(TypeError);
+  const empty = new Float32Array();
+  submit(empty);
+  submit(new Float32Array(6));
+  const shared = new Float32Array(new SharedArrayBuffer(12));
+  shared[0] = 7;
+  submit(shared);
+  shared[0] = 0;
+  expect(facade.invoke.mock.lastCall![1][1]).toEqual(new Float32Array([7, 0, 0]));
+  const rab = Reflect.construct(ArrayBuffer, [16, { maxByteLength: 32 }]) as ArrayBuffer & { resize(n: number): void };
+  expect(() => submit(new Float32Array(rab, 0, 3))).toThrow(/fixed-length/);
+  const gsab = Reflect.construct(SharedArrayBuffer, [16, { maxByteLength: 32 }]) as SharedArrayBuffer;
+  expect(() => submit(new Float32Array(gsab, 0, 3))).toThrow(/fixed-length/);
+
+  const readIterator = vi.fn();
+  const hook = vi.fn(() => {
+    rab.resize(0);
+    facade.submission.uniform3fv(2, undefined, new Float32Array([1, 2, 3]));
+    return 4;
+  });
+  const otherView = new DataView(new ArrayBuffer(0));
+  Object.defineProperty(otherView, Symbol.iterator, {
+    get() {
+      readIterator();
+      return function* () { yield { valueOf: hook }; yield -0; yield NaN; };
+    },
+  });
+  submit(otherView);
+  // The existing sequence path tests for an iterator then acquires it for Array.from.
+  expect(readIterator).toHaveBeenCalledTimes(2);
+  expect(hook).toHaveBeenCalledTimes(1);
+  expect(rab.byteLength).toBe(0);
+  expect(fast).toHaveBeenCalledTimes(3);
+  expect(facade.invoke).toHaveBeenCalledTimes(4);
+  expect(facade.invoke.mock.lastCall![1][1]).toEqual(new Float32Array([4, -0, NaN]));
 });

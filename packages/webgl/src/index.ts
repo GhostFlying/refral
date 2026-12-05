@@ -234,6 +234,7 @@ function wrapContext(canvas: HTMLCanvasElement | OffscreenCanvas, attributes: We
         if (!lost.canRestore()) return false;
         current = create();
         dispatch.methods = current.methods;
+        dispatch.submission = current.programFacade.submission;
         current.resourceFacade.domUploads.colorSpace = previous.resourceFacade.domUploads.colorSpace;
         await previous.dispose();
         return true;
@@ -290,7 +291,7 @@ function wrapContext(canvas: HTMLCanvasElement | OffscreenCanvas, attributes: We
     return core.invoke(property, args);
   };
   const dispatch: ContextDispatch = {
-    methods: current.methods, fallback,
+    methods: current.methods, submission: current.programFacade.submission, fallback,
     queryResult: binding && ((name, result) => binding.queryResult(name, result)),
   };
   const proxy = createContextInterface(interfaces.context, dispatch);

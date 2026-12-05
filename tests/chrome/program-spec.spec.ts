@@ -109,3 +109,96 @@ for (const name of programCaseNames) {
     expect(results[1]!.observed).toEqual(results[0]!.observed);
   });
 }
+
+for (const kind of ['js', 'rust'] as const) {
+  test(`${kind} typed submission observes reentrant resize, relink, loss and restore`, async ({ page }) => {
+    await page.goto('/tests/fixtures/runner.html');
+    const actual = await page.evaluate(async core => {
+      const path = '/packages/webgl/src/index.ts';
+      const { createWebGLOnWebGPU, getTestingHooks }: typeof import('@refral/webgl') = await import(/* @vite-ignore */ path);
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 2;
+      document.body.append(canvas);
+      const gl = await createWebGLOnWebGPU(canvas, { version: 1, core, antialias: false, preserveDrawingBuffer: true });
+      const hooks = getTestingHooks(gl);
+      const shader = (type: number, source: string) => {
+        const s = gl.createShader(type)!;
+        gl.shaderSource(s, source);
+        gl.compileShader(s);
+        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) ?? '');
+        return s;
+      };
+      const setup = () => {
+        const p = gl.createProgram()!;
+        gl.attachShader(p, shader(gl.VERTEX_SHADER,
+          'attribute vec2 p; void main() { gl_Position = vec4(p, 0.0, 1.0); }'));
+        gl.attachShader(p, shader(gl.FRAGMENT_SHADER,
+          'precision mediump float; uniform vec3 tint; uniform float scale; void main() { gl_FragColor = vec4(tint * scale, 1.0); }'));
+        gl.linkProgram(p);
+        if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p) ?? '');
+        gl.useProgram(p);
+        return p;
+      };
+      try {
+        const p = setup();
+        const tint = gl.getUniformLocation(p, 'tint')!;
+        const scale = gl.getUniformLocation(p, 'scale')!;
+        const { uniform1f, uniform3fv, drawArrays } = gl;
+        const location = gl.getAttribLocation(p, 'p');
+        gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+        gl.vertexAttribPointer(location, 2, gl.FLOAT, false, 0, 0);
+        gl.enableVertexAttribArray(location);
+        const color = new Float32Array([1, 0, 0]);
+        uniform3fv.call(gl, tint, color);
+        uniform1f.call(gl, scale, 1);
+        drawArrays.call(gl, gl.TRIANGLES, 0, 3);
+        const calls: string[] = [];
+        Reflect.apply(drawArrays, gl, [{ valueOf() {
+          calls.push('resize');
+          canvas.width = 4;
+          gl.viewport(0, 0, 4, 2);
+          color.set([0, 1, 0]);
+          uniform3fv.call(gl, tint, color);
+          color.fill(0);
+          return gl.TRIANGLES;
+        } }, 0, 3]);
+        const rgba = new Uint8Array(4);
+        gl.readPixels(3, 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+        const errors = [gl.getError()];
+        Reflect.apply(uniform1f, gl, [scale, { valueOf() { calls.push('relink'); gl.linkProgram(p); return 1; } }]);
+        errors.push(gl.getError());
+        const reset = gl.getUniform(p, gl.getUniformLocation(p, 'scale')!);
+
+        const loss = gl.getExtension('WEBGL_lose_context')!;
+        const lost = new Promise<void>(resolve => canvas.addEventListener('webglcontextlost', event => {
+          event.preventDefault();
+          resolve();
+        }, { once: true }));
+        const restored = new Promise<void>(resolve =>
+          canvas.addEventListener('webglcontextrestored', () => resolve(), { once: true }));
+        Reflect.apply(uniform1f, gl, [gl.getUniformLocation(p, 'scale'), {
+          valueOf() { calls.push('lose'); loss.loseContext(); return 1; },
+        }]);
+        Reflect.apply(uniform1f, gl, [undefined, { valueOf() { calls.push('lost conversion'); return -0; } }]);
+        errors.push(gl.getError(), gl.getError());
+        await lost;
+        loss.restoreContext();
+        await restored;
+        uniform1f.call(gl, scale, 1);
+        errors.push(gl.getError());
+        const fresh = setup();
+        const freshScale = gl.getUniformLocation(fresh, 'scale')!;
+        uniform1f.call(gl, freshScale, -0);
+        const negativeZero = Object.is(gl.getUniform(fresh, freshScale), -0);
+        errors.push(gl.getError());
+        return { core: hooks.core, calls, rgba: [...rgba], reset, errors, negativeZero, diagnostics: [...hooks.errors] };
+      } finally {
+        await hooks.dispose();
+        canvas.remove();
+      }
+    }, kind);
+    expect(actual).toEqual({ core: kind, calls: ['resize', 'relink', 'lose', 'lost conversion'],
+      rgba: green, reset: 0, errors: [0, 0x502, 0x9242, 0, 0x502, 0], negativeZero: true, diagnostics: [] });
+  });
+}

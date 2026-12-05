@@ -678,6 +678,25 @@ export class SemanticContext {
     }
   }
 
+  private writeVec3(state: UniformState, index: number, offset: number, x: number, y: number, z: number): void {
+    const values = state.values;
+    values[index] = x;
+    values[index + 1] = y;
+    values[index + 2] = z;
+    // Read back the stored f32 values as on the component path.
+    for (const view of state.stages) {
+      view.setFloat32(offset, values[index]!, true);
+      view.setFloat32(offset + 4, values[index + 1]!, true);
+      view.setFloat32(offset + 8, values[index + 2]!, true);
+    }
+  }
+
+  private advanceFragmentUniform(location: UniformLocation, state: UniformState): void {
+    if (state.uniform.fragmentOffset !== null && location.program.fragmentUniformVersion < Number.MAX_SAFE_INTEGER) {
+      location.program.fragmentUniformVersion++;
+    }
+  }
+
   private validSamplerUnit(unit: number): boolean {
     return Number.isInteger(unit) && unit >= 0 && unit < this.textureUnits.length;
   }
@@ -699,13 +718,15 @@ export class SemanticContext {
     }
     const index = location.index * components;
     const offset = location.index * (state.uniform.arrayStride || components * 4);
-    this.writeUniformComponent(state, index, offset, Number(x));
-    if (components > 1) this.writeUniformComponent(state, index + 1, offset + 4, Number(y));
-    if (components > 2) this.writeUniformComponent(state, index + 2, offset + 8, Number(z));
-    if (components > 3) this.writeUniformComponent(state, index + 3, offset + 12, Number(w));
-    if (state.uniform.fragmentOffset !== null && location.program.fragmentUniformVersion < Number.MAX_SAFE_INTEGER) {
-      location.program.fragmentUniformVersion++;
+    if (components === 3 && !state.array && !state.boolean && !state.integer) {
+      this.writeVec3(state, index, offset, Number(x), Number(y), Number(z));
+    } else {
+      this.writeUniformComponent(state, index, offset, Number(x));
+      if (components > 1) this.writeUniformComponent(state, index + 1, offset + 4, Number(y));
+      if (components > 2) this.writeUniformComponent(state, index + 2, offset + 8, Number(z));
+      if (components > 3) this.writeUniformComponent(state, index + 3, offset + 12, Number(w));
     }
+    this.advanceFragmentUniform(location, state);
   }
 
   private uniform(location: UniformLocation | null, values: ArrayLike<number>, integer: boolean,
@@ -732,6 +753,33 @@ export class SemanticContext {
         (length > components && !state.array)) {
       return this.error(GL.INVALID_OPERATION);
     }
+    // For a single non-array float uniform, avoid per-component staging dispatch.
+    if (!state.array && !state.boolean && !state.integer && values instanceof Float32Array) {
+      const stride = uniform.matrixStride || 16;
+      if (components === 3 && dimension === 0) {
+        this.writeVec3(state, 0, 0, values[0]!, values[1]!, values[2]!);
+        this.advanceFragmentUniform(location, state);
+        return;
+      }
+      if (stride === 16 && (dimension === 3 || dimension === 4)) {
+        const query = state.values;
+        for (let i = 0; i < components; i++) query[i] = values[i]!;
+        for (const view of state.stages) {
+          if (dimension === 4) {
+            for (let i = 0; i < 16; i++) view.setFloat32(i * 4, query[i]!, true);
+          } else {
+            for (let column = 0; column < 3; column++) {
+              const word = column * 3, byte = column * stride;
+              view.setFloat32(byte, query[word]!, true);
+              view.setFloat32(byte + 4, query[word + 1]!, true);
+              view.setFloat32(byte + 8, query[word + 2]!, true);
+            }
+          }
+        }
+        this.advanceFragmentUniform(location, state);
+        return;
+      }
+    }
     const count = Math.min(length / components, uniform.size - location.index);
     for (let i = 0; i < count; i++) {
       const element = location.index + i;
@@ -744,9 +792,7 @@ export class SemanticContext {
         this.writeUniformComponent(state, index, position, value);
       }
     }
-    if (uniform.fragmentOffset !== null && location.program.fragmentUniformVersion < Number.MAX_SAFE_INTEGER) {
-      location.program.fragmentUniformVersion++;
-    }
+    this.advanceFragmentUniform(location, state);
   }
   uniform1f(location: UniformLocation | null, x: number): void {
     if (this.lost || location === null || !this.validUniformLocation(location)) return;
@@ -761,9 +807,7 @@ export class SemanticContext {
     } else {
       this.writeUniformComponent(state, index, offset, Number(x));
     }
-    if (state.uniform.fragmentOffset !== null && location.program.fragmentUniformVersion < Number.MAX_SAFE_INTEGER) {
-      location.program.fragmentUniformVersion++;
-    }
+    this.advanceFragmentUniform(location, state);
   }
   uniform2f(location: UniformLocation | null, x: number, y: number): void { this.uniformScalar(location, false, 2, x, y); }
   uniform3f(location: UniformLocation | null, x: number, y: number, z: number): void { this.uniformScalar(location, false, 3, x, y, z); }

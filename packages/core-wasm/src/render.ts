@@ -859,7 +859,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     attributes.depth ?? true,
     attributes.stencil ?? false,
   ]);
-  return Object.freeze({
+  const core = Object.freeze({
     kind: 'rust' as const,
     contextId,
     maxBufferBytes,
@@ -994,20 +994,56 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
       }
       return { flipY: values[0] === 1, premultiplyAlpha: values[1] === 1, colorSpaceConversion: values[2]! };
     },
-    invoke(operation: string, args: unknown[]): unknown {
-      let triedBatch = false;
-      if (batch) {
+    uniform1f(location: LogicalHandle | null, x: number): void {
+      if (batch?.writeUniform1f(location, x)) schedule();
+      else core.invoke('uniform1f', [location, x], true);
+    },
+    uniform3fv(location: LogicalHandle | null, values: Float32Array): void {
+      if (batch?.writeUniform3fv(location, values)) schedule();
+      else {
+        // The immediate path can also drain or grow memory. Own the bytes first.
+        core.invoke('uniform3fv', [location, new Float32Array(values)], true);
+      }
+    },
+    drawArrays(mode: number, first: number, count: number): void {
+      const transport = batch;
+      if (transport) {
+        transport.surface(surface.width, surface.height);
+        if (batch === transport) {
+          transport.writeDrawArrays(mode, first, count);
+          schedule();
+          return;
+        }
+      }
+      core.invoke('drawArrays', [mode, first, count], true);
+    },
+    drawElements(mode: number, count: number, type: number, offset: number): void {
+      const transport = batch;
+      if (transport) {
+        transport.surface(surface.width, surface.height);
+        if (batch === transport) {
+          transport.writeDrawElements(mode, count, type, offset);
+          schedule();
+          return;
+        }
+      }
+      core.invoke('drawElements', [mode, count, type, offset], true);
+    },
+    invoke(operation: string, args: unknown[], triedBatch = false): unknown {
+      const transport = batch;
+      if (transport && !triedBatch) {
         let queued = false;
         switch (operation) {
-          case 'uniform1f': queued = batch.uniform1f(args); break;
-          case 'uniform3fv': triedBatch = true; queued = batch.uniform3fv(args); break;
-          case 'uniform4fv': triedBatch = true; queued = batch.uniform4fv(args); break;
-          case 'uniformMatrix4fv': triedBatch = true; queued = batch.uniformMatrix4fv(args); break;
+          case 'uniform1f': queued = transport.uniform1f(args); break;
+          case 'uniform3fv': triedBatch = true; queued = transport.uniform3fv(args); break;
+          case 'uniform4fv': triedBatch = true; queued = transport.uniform4fv(args); break;
+          case 'uniformMatrix3fv': triedBatch = true; queued = transport.uniformMatrix3fv(args); break;
+          case 'uniformMatrix4fv': triedBatch = true; queued = transport.uniformMatrix4fv(args); break;
           case 'drawArrays':
           case 'drawElements':
             triedBatch = true;
-            batch.surface(surface.width, surface.height);
-            queued = operation === 'drawArrays' ? batch.drawArrays(args) : batch.drawElements(args);
+            transport.surface(surface.width, surface.height);
+            queued = batch === transport && (operation === 'drawArrays' ? transport.drawArrays(args) : transport.drawElements(args));
             break;
           default: break;
         }
@@ -1174,4 +1210,5 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
         : value;
     },
   });
+  return core;
 }

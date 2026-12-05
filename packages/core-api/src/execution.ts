@@ -211,6 +211,10 @@ export interface DrawOperation {
 export interface SemanticHost {
   readonly limits: { readonly maxTextureDimension2D: number; readonly maxBufferSize?: number };
   draw(operation: DrawOperation): void;
+  /** Close deferred execution before a mutation without a resource publication callback. */
+  orderedDrawBarrier?(): void;
+  /** Drop unencoded draws and suppress pending optional work on a lost context. */
+  discardDrawRun?(): void;
   clear(target: TargetSnapshot, state: RasterState, mask: number, color: readonly number[], depth: number): void;
   flush(): void;
   /** Return synchronously only after all preceding GL work has completed. */

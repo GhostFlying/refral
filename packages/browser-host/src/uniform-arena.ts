@@ -120,6 +120,22 @@ export class UniformArena {
     return group;
   }
 
+  /** Static vertex record range with only the original dynamic fragment offset. */
+  stageRun(layout: GPUBindGroupLayout, vertex: GPUBufferBinding, fragment: Uint8Array | null) {
+    const entries: GPUBindGroupEntry[] = [{ binding: 0, resource: vertex }];
+    let offsets: number[] = [];
+    if (fragment) {
+      const size = Math.max(4, align(fragment.byteLength, 4));
+      const page = this.stagePage(this.fragment, fragment, size, align(size, this.alignment));
+      entries.push({ binding: 1, resource: { buffer: page.buffer, size } });
+      offsets = [page.used - size];
+    }
+    this.invalidateFragment();
+    const group = this.device.createBindGroup({ layout, entries });
+    this.countGroup();
+    return { group, offsets };
+  }
+
   /** An emitted draw can be clipped before staging, so its successor cannot assume adjacency here. */
   invalidateFragment(): void { this.lastFragment = undefined; }
 

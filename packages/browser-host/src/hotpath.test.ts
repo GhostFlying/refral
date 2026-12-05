@@ -3,6 +3,8 @@ import { ExecutionResources, GL, createRasterState } from '@refral/core-api';
 import type { AttributeSnapshot, DrawOperation, LinkedProgram, TargetSnapshot, TextureParameters, TextureStorage,
   TextureVersion } from '@refral/core-api';
 import { BrowserHost } from './index.js';
+import { drawRunTesting } from './draw-runs.js';
+import type { DrawRunTestOptions } from './draw-runs.js';
 
 const parameters: TextureParameters = { minFilter: GL.NEAREST, magFilter: GL.NEAREST,
   wrapS: GL.CLAMP_TO_EDGE, wrapT: GL.CLAMP_TO_EDGE };
@@ -21,14 +23,16 @@ const operation = (color: TextureStorage | null = null): DrawOperation => ({
 });
 
 beforeEach(() => {
-  vi.stubGlobal('GPUBufferUsage', { UNIFORM: 64, VERTEX: 32, INDEX: 16, COPY_DST: 8, COPY_SRC: 4 });
+  vi.stubGlobal('GPUBufferUsage', { UNIFORM: 64, STORAGE: 128, VERTEX: 32, INDEX: 16, COPY_DST: 8, COPY_SRC: 4 });
   vi.stubGlobal('GPUTextureUsage', { RENDER_ATTACHMENT: 16 });
   vi.stubGlobal('GPUShaderStage', { VERTEX: 1, FRAGMENT: 2 });
   vi.stubGlobal('navigator', { userAgent: 'host unit test' });
 });
 afterEach(() => vi.unstubAllGlobals());
 
-function fixture(float32Filterable = true, canvas: object = { width: 4, height: 4 }) {
+function fixture(float32Filterable = true, canvas: object = { width: 4, height: 4 },
+  options?: DrawRunTestOptions) {
+  if (options) drawRunTesting.set(canvas as OffscreenCanvas, options);
   const pass = {
     end: vi.fn(), setPipeline: vi.fn(), setViewport: vi.fn(), setScissorRect: vi.fn(), setBlendConstant: vi.fn(),
     setBindGroup: vi.fn(), setVertexBuffer: vi.fn(), setIndexBuffer: vi.fn(), draw: vi.fn(), drawIndexed: vi.fn(),
@@ -45,13 +49,20 @@ function fixture(float32Filterable = true, canvas: object = { width: 4, height: 
   const hasFeature = vi.spyOn(features, 'has');
   const device = {
     features, limits: { maxBufferSize: 1 << 24, maxTextureDimension2D: 1024,
-      minUniformBufferOffsetAlignment: 256, maxUniformBufferBindingSize: 65536 },
+      minUniformBufferOffsetAlignment: 256, maxUniformBufferBindingSize: 65536,
+      maxStorageBuffersInVertexStage: 1, maxStorageBufferBindingSize: 65536, minStorageBufferOffsetAlignment: 256,
+      maxBindGroups: 4, maxBindingsPerBindGroup: 16, maxDynamicUniformBuffersPerPipelineLayout: 8,
+      maxUniformBuffersPerShaderStage: 8, maxSamplersPerShaderStage: 16, maxSampledTexturesPerShaderStage: 16,
+      maxVertexBuffers: 8, maxVertexAttributes: 16 },
     queue: { writeBuffer: vi.fn(), submit: vi.fn(), onSubmittedWorkDone: vi.fn(async () => {}) },
     addEventListener: vi.fn(), removeEventListener: vi.fn(), destroy: vi.fn(),
     createTexture: vi.fn(texture), createCommandEncoder: vi.fn(() => encoder),
     createBuffer: vi.fn(({ size }: GPUBufferDescriptor) => ({ size, destroy: vi.fn() })),
     createBindGroup, createBindGroupLayout: vi.fn((descriptor: GPUBindGroupLayoutDescriptor) => ({ descriptor })),
-    createPipelineLayout: vi.fn(() => ({})), createShaderModule: vi.fn(() => ({})),
+    createPipelineLayout: vi.fn((descriptor: GPUPipelineLayoutDescriptor) => ({ descriptor })),
+    createShaderModule: vi.fn(() => ({ getCompilationInfo: vi.fn(async () => ({ messages: [] })) })),
+    pushErrorScope: vi.fn(), popErrorScope: vi.fn(async (): Promise<GPUError | null> => null),
+    createRenderPipelineAsync: vi.fn(async (_descriptor: GPURenderPipelineDescriptor) => ({ instanced: true })) ,
     createRenderPipeline: vi.fn(() => ({ getBindGroupLayout: () => ({}) })), createSampler: vi.fn(() => ({})),
   };
   const context = { configure: vi.fn(), unconfigure: vi.fn(), getCurrentTexture: vi.fn(() =>
@@ -295,7 +306,7 @@ it('suppresses only replayed target polls, including nested replay and resize ba
   expect(host.stats.draws).toBe(6);
 });
 
-function canvasResizeFixture() {
+function canvasResizeFixture(options?: DrawRunTestOptions) {
   let records: MutationRecord[] = [];
   let version = 0;
   let callback!: MutationCallback;
@@ -317,14 +328,14 @@ function canvasResizeFixture() {
       createElement: () => ({ width: 300, setAttribute(_name: string, value: string) { this.width = +value; } }),
     },
   };
-  const { host } = fixture(true, canvas);
+  const { host, pass } = fixture(true, canvas, options);
   const guard = {
     arm: vi.fn(() => ({ version })),
     invalid(this: { version: number }) { return this.version !== version; },
   };
   Object.assign(host, { sizeGuard: guard });
   return {
-    host, guard, takeRecords, canvas,
+    host, pass, guard, takeRecords, canvas,
     mutate(width?: number) {
       version++;
       if (width !== undefined) {
@@ -594,4 +605,240 @@ it('reuses driver groups only for identical fields and within the current submis
   expect(draw().group).not.toBe(newLayout.group);
   await host.dispose();
   expect(host['lastDriverGroup']).toBeUndefined();
+});
+
+const certified = (fragmentUniformBufferSize = 16) => ({
+  ...program(), fragmentUniformBufferSize,
+  buildVertexRunVariant: () => ({ wgsl: 'variant', entryPoint: 'vs', stride: 16 }),
+});
+
+it('keeps unresolved draws ordinary, owns row bytes, aligns the next binding and restores all groups', async () => {
+  let ready!: (status: string) => void;
+  const status = new Promise<string>(resolve => { ready = resolve; });
+  const { host, device, pass, createBindGroup } = fixture(true, undefined, {
+    mode: 'ready', cutoff: 2, bindingBytes: 1024, pipeline: ready,
+  });
+  const op: DrawOperation = { ...operation(), program: certified(), attributes: [attribute()],
+    first: 2, vertexCount: 5, fragmentUniforms: new Uint8Array(16) };
+  const storageWrites: { offset: number; bytes: number[] }[] = [];
+  const storage = new Set();
+  device.createBuffer.mockImplementation(({ size, usage }) => {
+    const buffer = { size, destroy: vi.fn() };
+    if (usage & GPUBufferUsage.STORAGE) storage.add(buffer);
+    return buffer;
+  });
+  const write = device.queue.writeBuffer as ReturnType<typeof vi.fn>;
+  write.mockImplementation((buffer, offset, data: Uint8Array, start = 0, size = data.byteLength) => {
+    if (storage.has(buffer)) storageWrites.push({ offset, bytes: Array.from(data.subarray(start, start + size)) });
+  });
+  for (let i = 0; i < 4; i++) host.draw(op);
+  expect(pass.draw.mock.calls).toEqual(Array.from({ length: 4 }, () => [3, 1, 2]));
+  expect(device.createRenderPipelineAsync).toHaveBeenCalledTimes(1);
+  expect(device.pushErrorScope).toHaveBeenCalledTimes(4);
+  expect(device.popErrorScope).toHaveBeenCalledTimes(4);
+  expect(await status).toBe('ready');
+  const variant = device.createRenderPipelineAsync.mock.calls[0]![0];
+  expect(variant.vertex.entryPoint).toBe('vs');
+  const [plainLayout, runLayout] = device.createPipelineLayout.mock.calls.map(call => Array.from(call[0].bindGroupLayouts));
+  expect(runLayout![0]).not.toBe(plainLayout![0]);
+  expect(runLayout!.slice(1)).toEqual(plainLayout!.slice(1));
+
+  const scratch = new Uint8Array(16);
+  const drawRow = (n: number) => {
+    scratch.fill(n);
+    host.draw({ ...op, vertexUniforms: scratch });
+    scratch.fill(0xff); // Host admission must have consumed it.
+  };
+  pass.setBindGroup.mockClear();
+  drawRow(1); drawRow(2);
+  expect(host.stats.draws).toBe(6);
+  expect(host.stats.physicalDraws).toBe(4);
+  host.orderedDrawBarrier();
+  expect(pass.draw.mock.lastCall).toEqual([3, 2, 2, 0]);
+  expect(pass.setBindGroup.mock.calls.map(([slot]) => slot)).toEqual([0, 1, 2]);
+  expect(storageWrites).toEqual([{ offset: 0, bytes: [...new Array(16).fill(1), ...new Array(16).fill(2)] }]);
+
+  pass.setBindGroup.mockClear();
+  drawRow(9); drawRow(3); drawRow(4);
+  host.orderedDrawBarrier();
+  expect(pass.setBindGroup.mock.calls.map(([slot]) => slot)).toEqual([0, 1, 2, 0, 1, 2]);
+  expect(storageWrites[1]).toEqual({ offset: 256, bytes: [...new Array(16).fill(3), ...new Array(16).fill(4)] });
+  const range = createBindGroup.mock.calls.find(([descriptor]) =>
+    Array.from(descriptor.entries).some(entry => entry.binding === 0 && (entry.resource as GPUBufferBinding).offset === 256));
+  expect(Array.from(range![0].entries)[0]!.resource).toMatchObject({ buffer: [...storage][0], offset: 256, size: 32 });
+  host.flush();
+  expect(write.mock.invocationCallOrder[0]).toBeLessThan(device.queue.submit.mock.invocationCallOrder[0]!);
+  await host.dispose();
+});
+
+it('splits on changed fragment bytes and index starts, replays a short suffix once and drops pending draws on loss', async () => {
+  let ready!: (status: string) => void;
+  const status = new Promise<string>(resolve => { ready = resolve; });
+  const { host, pass } = fixture(true, undefined, { mode: 'ready', cutoff: 2, pipeline: ready });
+  const op: DrawOperation = { ...operation(), program: certified(), attributes: [attribute()],
+    indices: { data: new Uint8Array([5, 5, 0, 1, 2, 0, 1, 2]), type: GL.UNSIGNED_BYTE, offset: 2, bufferVersion: 'indices' },
+    fragmentUniforms: new Uint8Array(16) };
+  host.draw(op); host.draw(op);
+  expect(await status).toBe('ready');
+  host.draw(op); host.draw(op);
+  const red = { ...op, fragmentUniforms: Uint8Array.of(1, ...new Array(15).fill(0)) };
+  host.draw(red);
+  host.draw(red); // pending short row
+  const shifted = { ...red, indices: { ...red.indices!, offset: 5 } };
+  host.draw(shifted);
+  host.draw(shifted); host.draw(shifted);
+  host.orderedDrawBarrier();
+  expect(pass.drawIndexed.mock.calls).toEqual([
+    [3, 1, 2], [3, 1, 2], [3, 2, 2, 0, 0], [3, 1, 2], [3, 1, 2], [3, 1, 5], [3, 2, 5, 0, 0],
+  ]);
+  host.draw(shifted); host.draw(shifted); host.draw(shifted);
+  host.discardDrawRun();
+  host.flush();
+  expect(pass.drawIndexed.mock.calls).toHaveLength(8);
+  expect(host.stats).toMatchObject({ draws: 12, fusedDraws: 4, physicalDraws: 8 });
+  await host.dispose();
+});
+
+it('isolates optional pipeline errors and never asks for a pipeline with no granted vertex storage', async () => {
+  let ready!: (status: string) => void;
+  const status = new Promise<string>(resolve => { ready = resolve; });
+  const { host, device, pass } = fixture(true, undefined, { mode: 'ready', pipeline: ready });
+  device.createRenderPipelineAsync.mockRejectedValueOnce(new Error('optional failure'));
+  const op = { ...operation(), program: certified(0), attributes: [attribute()] };
+  host.draw(op); host.draw(op);
+  expect(await status).toBe('failed');
+  host.draw(op); host.draw(op);
+  expect(host.errors).toEqual([]);
+  expect(pass.draw.mock.calls).toEqual(Array.from({ length: 4 }, () => [3, 1, 0]));
+  expect(device.popErrorScope.mock.calls.length).toBe(device.pushErrorScope.mock.calls.length);
+  await host.dispose();
+
+  const limited = fixture(true, undefined, { mode: 'ready', storageSlots: 0 });
+  limited.host.draw(op); limited.host.draw(op);
+  expect(limited.device.createRenderPipelineAsync).not.toHaveBeenCalled();
+  expect(limited.pass.draw.mock.calls).toEqual([[3, 1, 0], [3, 1, 0]]);
+  await limited.host.dispose();
+});
+
+it('falls back only for the failing prepared chunk, after an already encoded prefix', async () => {
+  let ready!: (status: string) => void;
+  const status = new Promise<string>(resolve => { ready = resolve; });
+  const { host, device, pass } = fixture(true, undefined, { mode: 'ready', cutoff: 2, bindingBytes: 32, pipeline: ready });
+  const op = { ...operation(), program: certified(0), attributes: [attribute()] };
+  host.draw(op); host.draw(op);
+  expect(await status).toBe('ready');
+  let binds = 0;
+  device.createBindGroup.mockImplementation(descriptor => {
+    const storage = Array.from(descriptor.entries).some(entry => entry.binding === 0 &&
+      'offset' in entry.resource);
+    if (storage && ++binds === 2) throw new Error('synthetic bind allocation failure');
+    return { descriptor };
+  });
+  host.draw(op); host.draw(op); // First chunk encoded at its capacity.
+  host.draw(op); host.draw(op); // Second chunk fails before encoding and replays.
+  host.draw(op);
+  host.flush();
+  expect(pass.draw.mock.calls.filter(args => args.length > 1)).toEqual([
+    [3, 1, 0], [3, 1, 0], [3, 2, 0, 0], [3, 1, 0], [3, 1, 0], [3, 1, 0],
+  ]);
+  expect(host.stats).toMatchObject({ draws: 7, physicalDraws: 6, fusedDraws: 2, fusedRuns: 1 });
+  expect(host.drawRunFallbacks.storage).toBe(1);
+  await host.dispose();
+});
+
+it('does not publish a ready optional pipeline to a lost generation', async () => {
+  const verdict = vi.fn();
+  const { host, device } = fixture(true, undefined, { mode: 'ready', pipeline: verdict });
+  let release!: (value: { instanced: boolean }) => void;
+  device.createRenderPipelineAsync.mockImplementation(() => new Promise(resolve => { release = resolve; }));
+  const op = { ...operation(), program: certified(0), attributes: [attribute()] };
+  host.draw(op); host.draw(op);
+  expect(device.createRenderPipelineAsync).toHaveBeenCalledOnce();
+  host.discardDrawRun();
+  release({ instanced: true });
+  await new Promise<void>(resolve => setTimeout(resolve, 0));
+  expect(verdict).not.toHaveBeenCalled();
+  expect(device.popErrorScope.mock.calls).toHaveLength(device.pushErrorScope.mock.calls.length);
+  expect(host.stats.fusedDraws).toBe(0);
+  await host.dispose();
+});
+
+it('scouts only after a busy submitted window in automatic mode', () => {
+  const { host, device } = fixture();
+  const op = { ...operation(), program: certified(0), attributes: [attribute()] };
+  for (let i = 0; i < 610; i++) host.draw(op);
+  host.flush();
+  expect(device.createRenderPipelineAsync).not.toHaveBeenCalled();
+  for (let i = 0; i < 1024; i++) host.draw(op);
+  expect(device.createRenderPipelineAsync).not.toHaveBeenCalled();
+  host.flush();
+  for (let i = 0; i < 16; i++) host.draw(op);
+  expect(device.createRenderPipelineAsync).toHaveBeenCalledOnce();
+  host.discardDrawRun();
+});
+
+it('bounds fragment churn and resumes fusion after backoff', async () => {
+  let ready!: (status: string) => void;
+  const status = new Promise<string>(resolve => { ready = resolve; });
+  const { host, device } = fixture(true, undefined, { mode: 'ready', cutoff: 2, pipeline: ready });
+  const op = { ...operation(), program: certified(96), attributes: [attribute()], fragmentUniforms: new Uint8Array(96) };
+  host.draw(op);
+  host.draw(op);
+  expect(await status).toBe('ready');
+  host.orderedDrawBarrier();
+  const seed = vi.spyOn(host as unknown as { seedDrawRun: typeof host['seedDrawRun'] }, 'seedDrawRun');
+  const churn = () => {
+    for (let i = 0; i < 9; i++) host.draw({ ...op, fragmentUniforms: new Uint8Array(96).fill(i) });
+  };
+  churn();
+  expect(seed).toHaveBeenCalledTimes(8);
+  expect(host['runBackoff']).toBe(128);
+  for (let i = 0; i < 128; i++) host.draw(op);
+  expect(seed).toHaveBeenCalledTimes(8);
+  expect(host.stats.fusedDraws).toBe(0);
+  churn();
+  expect(seed).toHaveBeenCalledTimes(16);
+  expect(host['runBackoff']).toBe(256);
+  for (let i = 0; i < 256; i++) host.draw(op);
+  for (let i = 0; i < 3; i++) host.draw(op);
+  host.orderedDrawBarrier();
+  expect(seed).toHaveBeenCalledTimes(17);
+  expect(host.stats.fusedDraws).toBe(2);
+  expect(device.createRenderPipelineAsync).toHaveBeenCalledOnce();
+  churn();
+  expect(host['runBackoff']).toBe(128);
+  host.flush();
+  expect(host['runBackoff']).toBe(0);
+  expect(host['runMisses']).toBe(0);
+  await host.dispose();
+});
+
+it('continues a live run by identity without resolving the target, but observes synchronous resize', async () => {
+  let ready!: (status: string) => void;
+  const status = new Promise<string>(resolve => { ready = resolve; });
+  const { host, pass, takeRecords, mutate } = canvasResizeFixture({ mode: 'ready', cutoff: 2, pipeline: ready });
+  const op = { ...operation(), program: certified(0), attributes: [attribute()] };
+  host.draw(op);
+  host.draw(op);
+  expect(await status).toBe('ready');
+  host.draw(op);
+  const resolveTarget = vi.spyOn(host as unknown as { resolveTarget: typeof host['resolveTarget'] }, 'resolveTarget');
+  const polls = takeRecords.mock.calls.length;
+  const guardHits = host.stats.canvasResizeGuardHits;
+  host.draw(op);
+  expect(resolveTarget).not.toHaveBeenCalled();
+  expect(takeRecords).toHaveBeenCalledTimes(polls);
+  expect(host.stats.canvasResizeGuardHits).toBe(guardHits + 1);
+  expect(host['pendingRun']?.count).toBe(2);
+
+  // The final TargetSnapshot is still identical. The intervening canvas
+  // assignments must nevertheless drain the old rows before drawing again.
+  mutate(5);
+  mutate(4);
+  host.draw(op);
+  expect(takeRecords.mock.calls.length).toBeGreaterThan(polls);
+  expect(host['pendingRun']).toBeUndefined();
+  expect(host.stats).toMatchObject({ draws: 5, ordinaryDraws: 3, fusedDraws: 2 });
+  expect(pass.draw.mock.calls).toEqual([[3, 1, 0], [3, 1, 0], [3, 2, 0, 0], [3, 1, 0]]);
+  await host.dispose();
 });

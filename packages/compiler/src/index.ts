@@ -5,6 +5,8 @@ import type {
 import type { CompilerRegistry } from '@refral/core-api';
 import profileLimits from "../profile-limits.json" with { type: "json" };
 
+import { buildVertexRunVariant } from './vertex-run.ts';
+export { buildVertexRunVariant };
 export type * from "./types.js";
 export const COMPILER_LIMITS = Object.freeze(profileLimits);
 
@@ -297,6 +299,7 @@ export function linkShaders(vertex: CompiledShader, fragment: CompiledShader,
       return failedProgram("Unresolved ANGLE WGSL link markers.");
     }
     return { success: true, log: "", vertexWGSL, fragmentWGSL,
+      ...(vertex.version === 1 && fragment.version === 1 ? { buildVertexRunVariant } : {}),
       vertexEntryPoint: "wgslMain", fragmentEntryPoint: "wgslMain", attributes, uniforms, samplers,
       vertexUniformBufferSize: vertex.uniformBufferSize,
       fragmentUniformBufferSize: fragment.uniformBufferSize, driverUniformBufferSize: 32 };

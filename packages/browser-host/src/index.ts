@@ -6,6 +6,8 @@ import { CanvasReadback } from './canvas-readback.js';
 import { GeometryCache, VertexPrefixPlanner, vertexStreamKey } from './geometry-cache.js';
 import type { VertexPrefix } from './geometry-cache.js';
 import { UniformArena } from './uniform-arena.js';
+import { DrawRunStorage, drawRunCutoff, drawRunTesting, drawRunWindowDraws, scopedOptional } from './draw-runs.js';
+import type { DrawRunTestOptions } from './draw-runs.js';
 import { samplerKey } from './sampler-key.js';
 import type {
   AttributeSnapshot, RasterState, StencilFaceState, TargetSnapshot, TextureCopy, TextureParameters, TextureStorage,
@@ -99,6 +101,15 @@ export interface HostStats {
   offscreenDiscardProbes: number;
   offscreenDiscards: number;
   offscreenDiscardIndeterminate: number;
+}
+
+interface DrawRunStats {
+  physicalDraws: number;
+  ordinaryDraws: number;
+  fusedDraws: number;
+  fusedRuns: number;
+  runStorageBytes: number;
+  runFallbacks: number;
 }
 
 interface CanvasResizeStats {
@@ -218,10 +229,77 @@ interface PassDraw {
   indexOffset: number;
   count: number;
   firstIndex: number;
+  first: number;
+  vertexCount: number;
+  bindings: DrawBindings;
+  resources: ProgramResources;
   uniformLayout: GPUBindGroupLayout;
   textures: DrawOperation['textures'] | null;
   textureWriteEpoch: number;
 }
+
+interface DrawBindings extends GeometryBuffers {
+  pipeline: GPURenderPipeline;
+  textureGroup: GPUBindGroup;
+  driverGroup: GPUBindGroup;
+  indexFormat: GPUIndexFormat;
+  stencil: boolean;
+}
+
+interface ReadyRun { pipeline: GPURenderPipeline; layout: GPUBindGroupLayout; stride: number }
+type RunPipeline = 'pending' | 'failed' | ReadyRun;
+
+interface RunSeed {
+  operation: DrawOperation;
+  target: Target;
+  pass: GPURenderPassEncoder;
+  epoch: number;
+  bindings: DrawBindings;
+  resources: ProgramResources;
+  streak: number;
+}
+interface PendingRun {
+  seed: RunSeed;
+  variant: ReadyRun;
+  capacity: number;
+  data: Uint8Array<ArrayBuffer>;
+  count: number;
+}
+
+function sameSnapshot(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  const left = a as Record<string, unknown>, right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length && keys.every(key => sameSnapshot(left[key], right[key]));
+}
+
+function sameRunGeometry(a: DrawOperation, b: DrawOperation): boolean {
+  if (a.first !== b.first || a.count !== b.count || a.vertexCount !== b.vertexCount) return false;
+  const ai = a.indices, bi = b.indices;
+  if (ai !== bi && (!ai || !bi || ai.type !== bi.type || ai.offset !== bi.offset ||
+      (ai.data !== bi.data && (!ai.bufferVersion || ai.bufferVersion !== bi.bufferVersion)))) return false;
+  if (a.attributes === b.attributes) return true;
+  return sameVertexStreams(a.attributes, b.attributes, true) && a.attributes.every((attr, i) => {
+    const next = b.attributes[i]!;
+    return attr.data
+      ? !!next.data && (attr.data === next.data || !!attr.bufferVersion)
+      : !next.data && sameSnapshot(attr.constant, next.constant);
+  });
+}
+
+function sameFragment(seed: DrawOperation, next: DrawOperation): boolean {
+  const a = seed.fragmentUniforms, b = next.fragmentUniforms;
+  if (a.byteLength !== b.byteLength) return false;
+  if (next.fragmentUniformUnchanged || !a.byteLength) return true;
+  for (let i = 0; i < a.byteLength; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+const emptyRunUniforms = new Uint8Array(0);
+const runMissLimit = 8;
+const initialRunBackoff = 128;
+const maxRunBackoff = 1024;
 
 interface PipelineSelection {
   layout: PreparedVertexLayout;
@@ -360,8 +438,9 @@ const abandonedHosts = new FinalizationRegistry<{
 });
 
 export class BrowserHost implements SemanticHost {
-  readonly stats: HostStats & CanvasResizeStats = {
-    draws: 0, passes: 0, submits: 0, copies: 0, uploadedBytes: 0,
+  readonly stats: HostStats & CanvasResizeStats & DrawRunStats = {
+    draws: 0, physicalDraws: 0, ordinaryDraws: 0, fusedDraws: 0, fusedRuns: 0, runStorageBytes: 0,
+    runFallbacks: 0, passes: 0, submits: 0, copies: 0, uploadedBytes: 0,
     pipelines: 0, bindGroups: 0, allocatedBufferBytes: 0, allocatedTextureBytes: 0,
     peakAllocatedBufferBytes: 0, peakAllocatedTextureBytes: 0,
     offscreenDiscardProbes: 0, offscreenDiscards: 0, offscreenDiscardIndeterminate: 0,
@@ -375,6 +454,23 @@ export class BrowserHost implements SemanticHost {
   private pass: GPURenderPassEncoder | null = null;
   private passTarget: Target | null = null;
   private lastPassDraw: PassDraw | null = null;
+  readonly drawRunFallbacks: Partial<Record<string, number>> = {};
+  private runSeed?: RunSeed | undefined;
+  private pendingRun?: PendingRun | undefined;
+  private runGeneration = 0;
+  private runWindow: boolean;
+  private runMisses = 0;
+  private runBackoff = 0;
+  private nextRunBackoff = initialRunBackoff;
+  private submittedDraws = 0;
+  private runRequests = 0;
+  private runLayoutActive = false;
+  private readonly runPipelines = new WeakMap<GPURenderPipeline, RunPipeline>();
+  private readonly pipelineDescriptors = new WeakMap<GPURenderPipeline, GPURenderPipelineDescriptor>();
+  private readonly runStorage: DrawRunStorage;
+  private readonly runOptions: DrawRunTestOptions | undefined;
+  private readonly runSlots: number;
+  private readonly runCutoff: number;
   private readonly passBindings: PassBindings = {
     pipeline: null, textureGroup: null, driverGroup: null, vertexBuffers: [],
     indexBuffer: null, indexFormat: null, viewport: null, depthRange: null,
@@ -443,6 +539,7 @@ export class BrowserHost implements SemanticHost {
   private blackTexture: GPUTexture | null = null;
   private blackCubeTexture: GPUTexture | null = null;
   private disposed = false;
+  private runsDiscarded = false;
   private canvasReadback: CanvasReadback | null = null;
   private readonly handleError: (event: Event) => void;
 
@@ -471,6 +568,17 @@ export class BrowserHost implements SemanticHost {
     this.offscreenDiscard = !retained && 'transferToImageBitmap' in canvas
       ? OffscreenDiscard.create(device, format, alpha ? 'premultiplied' : 'opaque', this.stats, this.completion) : null;
     this.limits = device.limits;
+    this.runOptions = drawRunTesting.get(canvas);
+    this.runWindow = this.runOptions?.mode === 'ready';
+    this.runCutoff = Math.max(2, this.runOptions?.cutoff ?? drawRunCutoff);
+    // Older core-profile devices expose only the general per-stage limit.
+    // An explicitly reported compatibility-stage zero must not use that fallback.
+    this.runSlots = Math.min(this.limits.maxStorageBuffersInVertexStage ??
+      this.limits.maxStorageBuffersPerShaderStage, this.runOptions?.storageSlots ?? Infinity);
+    this.runStorage = new DrawRunStorage(device, this.runOptions,
+      size => this.allocateBuffer(size, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST),
+      buffer => this.destroyBuffer(buffer), () => !this.disposed && !this.runsDiscarded,
+      buffer => { this.transientBuffers.add(buffer); });
     const dimensionLimit = this.limits.maxTextureDimension2D;
     this.surface = {
       get width() { return Math.max(1, Math.min(canvas.width, dimensionLimit)); },
@@ -576,6 +684,13 @@ export class BrowserHost implements SemanticHost {
     this.stats.peakAllocatedBufferBytes = Math.max(this.stats.peakAllocatedBufferBytes,
       this.stats.allocatedBufferBytes);
     return buffer;
+  }
+
+  private destroyBuffer(buffer: GPUBuffer): void {
+    if (!this.buffers.delete(buffer)) return;
+    this.runStorage.released(buffer);
+    this.stats.allocatedBufferBytes -= buffer.size;
+    buffer.destroy();
   }
 
   private createBuffer(data: Uint8Array, usage: GPUBufferUsageFlags, _transient = false): GPUBuffer {
@@ -878,6 +993,9 @@ export class BrowserHost implements SemanticHost {
       this.replayingBeforeResize = previous || this.lastPresentationTime === canvas.ownerDocument.timeline.currentTime;
       try { this.beforeCanvasResize(); } finally { this.replayingBeforeResize = previous; }
     }
+    // FIFO replay may have just appended to this pass. Do not poll or resolve
+    // again while draining the prefix against the old attachments.
+    this.flushDrawRun('resize');
     if (!this.defaultTarget) return;
     let parser: HTMLCanvasElement | undefined;
     const resized = records.some(({ attributeName, oldValue }) => {
@@ -997,11 +1115,18 @@ export class BrowserHost implements SemanticHost {
   }
 
   private endPass(): void {
+    this.flushDrawRun('pass');
     this.lastPassDraw = null;
     if (!this.pass) return;
     this.pass.end();
     this.pass = null;
     this.passTarget = null;
+    this.runLayoutActive = false;
+    this.resetPassBindings();
+  }
+
+  private resetPassBindings(): void {
+    this.lastPassDraw = null;
     const bindings = this.passBindings;
     bindings.pipeline = bindings.textureGroup = bindings.driverGroup = null;
     bindings.vertexBuffers.length = 0;
@@ -1011,6 +1136,7 @@ export class BrowserHost implements SemanticHost {
   }
 
   replaceStorage(previous: TextureStorage | null, next: TextureStorage): void {
+    this.flushDrawRun('texture');
     this.lastPassDraw = null;
     this.textureWriteEpoch++;
     if (next.mipSource) {
@@ -1029,6 +1155,7 @@ export class BrowserHost implements SemanticHost {
   }
 
   retireStorage(storage: TextureStorage): void {
+    this.flushDrawRun('texture-retire');
     this.lastPassDraw = null;
     this.textureWriteEpoch++;
     for (const [first, sampled] of this.sampledImageCache) {
@@ -1044,6 +1171,7 @@ export class BrowserHost implements SemanticHost {
   }
 
   retireDepth(id: number, generation: number): void {
+    this.flushDrawRun('depth-retire');
     const key = `${id}:${generation}`;
     const texture = this.depthCache.get(key);
     if (texture) {
@@ -1322,17 +1450,264 @@ export class BrowserHost implements SemanticHost {
     return this.blackCubeTexture;
   }
 
+  private runFallback(reason: string): void {
+    this.stats.runFallbacks++;
+    const counters = this.drawRunFallbacks;
+    counters[reason] = (counters[reason] ?? 0) + 1;
+  }
+
+  private requestDrawRun(seed: RunSeed): void {
+    const { operation: { program }, bindings: { pipeline }, resources } = seed;
+    const done = this.runOptions?.pipeline;
+    const variant = program.buildVertexRunVariant?.(program);
+    if (!variant) {
+      this.runPipelines.set(pipeline, 'failed');
+      this.runFallback('shader');
+      done?.('shader');
+      return;
+    }
+    const descriptor = this.pipelineDescriptors.get(pipeline);
+    const l = this.limits;
+    const fragment = program.fragmentUniformBufferSize;
+    const sampled = resources.sampledElements.length;
+    if (!descriptor || variant.stride !== program.vertexUniformBufferSize ||
+        this.runStorage.capacity(variant.stride) < this.runCutoff ||
+        l.maxBindGroups < 3 || l.maxBindingsPerBindGroup < Math.max(sampled * 2, fragment ? 2 : 1) ||
+        l.maxDynamicUniformBuffersPerPipelineLayout < (fragment ? 1 : 0) ||
+        l.maxUniformBuffersPerShaderStage < (fragment ? 2 : 1) ||
+        l.maxUniformBufferBindingSize < Math.max(fragment, program.driverUniformBufferSize) ||
+        l.maxSamplersPerShaderStage < sampled || l.maxSampledTexturesPerShaderStage < sampled ||
+        seed.operation.attributes.length > Math.min(l.maxVertexBuffers, l.maxVertexAttributes)) {
+      this.runPipelines.set(pipeline, 'failed');
+      this.runFallback('limits');
+      done?.('limits');
+      return;
+    }
+    // Bound optional work even when a long-running application creates an
+    // unbounded variety of pipeline states. Ordinary pipelines are unaffected.
+    if (this.runRequests >= 128) {
+      this.runPipelines.set(pipeline, 'failed');
+      this.runFallback('pipeline-budget');
+      return;
+    }
+    this.runRequests++;
+    this.runPipelines.set(pipeline, 'pending');
+    this.runStorage.grow();
+    const generation = this.runGeneration;
+    void scopedOptional(this.device, () => {
+      const layout = this.device.createBindGroupLayout({ entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage', minBindingSize: variant.stride } },
+        ...(fragment ? [{ binding: 1, visibility: GPUShaderStage.FRAGMENT,
+          buffer: { type: 'uniform' as const, hasDynamicOffset: true, minBindingSize: fragment } }] : []),
+      ] });
+      const module = this.device.createShaderModule({ code: variant.wgsl, label: 'Refral vertex draw run' });
+      const info = module.getCompilationInfo();
+      const pending = this.device.createRenderPipelineAsync({ ...descriptor,
+        layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout, resources.groups[1], resources.groups[2]] }),
+        vertex: { ...descriptor.vertex, module, entryPoint: variant.entryPoint } });
+      return Promise.all([pending, info]).then(([compiled, diagnostics]): ReadyRun | null =>
+        diagnostics.messages.some(message => message.type === 'error') ? null : { pipeline: compiled, layout, stride: variant.stride });
+    }).then(ready => {
+      if (this.disposed || this.runGeneration !== generation) return;
+      this.runPipelines.set(pipeline, ready ?? 'failed');
+      if (ready) this.stats.pipelines++;
+      else this.runFallback('pipeline');
+      done?.(ready ? 'ready' : 'failed');
+    });
+  }
+
+  orderedDrawBarrier(): void { this.flushDrawRun('mutation'); }
+
+  discardDrawRun(): void {
+    this.pendingRun = this.runSeed = undefined;
+    this.runsDiscarded = true;
+    this.runWindow = false;
+    this.runGeneration++;
+  }
+
+  private flushDrawRun(reason: string): void {
+    const run = this.pendingRun;
+    this.pendingRun = undefined;
+    if (reason !== 'capacity') this.runSeed = undefined;
+    if (!run) return;
+    const { seed, variant, data, count } = run;
+    const { operation, target, pass, bindings } = seed;
+    const fragment = operation.program.fragmentUniformBufferSize ? operation.fragmentUniforms : null;
+    const bytes = count * variant.stride;
+    if (count >= this.runCutoff) {
+      let uniforms: ReturnType<UniformArena['stageRun']> | undefined;
+      try {
+        const slice = this.runStorage.reserve(bytes);
+        if (slice) {
+          uniforms = this.uniforms.stageRun(variant.layout, slice, fragment);
+          this.device.queue.writeBuffer(slice.buffer, slice.offset, data, 0, bytes);
+          this.completion.markIssued();
+          this.stats.uploadedBytes += bytes;
+          this.stats.runStorageBytes += bytes;
+        }
+      } catch {
+        uniforms = undefined;
+        this.runPipelines.set(bindings.pipeline, 'failed');
+      }
+      if (uniforms) {
+        this.useDrawLayout(true);
+        this.bindDrawState(pass, operation.state, target, variant.pipeline, bindings, uniforms);
+        if (operation.indices) pass.drawIndexed(operation.count, count,
+          operation.indices.offset / elementIndexBytes(operation.indices.type), 0, 0);
+        else pass.draw(operation.count, count, operation.first, 0);
+        this.stats.physicalDraws++;
+        this.stats.fusedRuns++;
+        this.stats.fusedDraws += count;
+        return;
+      }
+      this.runFallback('storage');
+    } else this.runFallback('short');
+    // The whole prefix is still unencoded. Replay its owned rows using the
+    // resolved template and ordinary bindings without observing the canvas.
+    this.useDrawLayout(false);
+    this.lastPassDraw = null;
+    const layout = seed.resources.groups[0];
+    for (let i = 0; i < count; i++) {
+      const vertex = data.subarray(i * variant.stride, (i + 1) * variant.stride);
+      if (!i) this.bindDrawState(pass, operation.state, target, bindings.pipeline, bindings, this.uniforms.stage(layout, vertex, fragment));
+      else this.uniforms.stageBind(pass, layout, vertex, fragment, true);
+      if (operation.indices) pass.drawIndexed(operation.count, 1, operation.indices.offset / elementIndexBytes(operation.indices.type));
+      else pass.draw(operation.count, 1, operation.first);
+    }
+    this.stats.physicalDraws += count;
+    this.stats.ordinaryDraws += count;
+  }
+
+  private useDrawLayout(run: boolean): void {
+    if (this.runLayoutActive === run) return;
+    this.runLayoutActive = run;
+    this.resetPassBindings();
+    this.uniforms.invalidateFragment();
+  }
+
+  private seedDrawRun(operation: DrawOperation, target: Target, pass: GPURenderPassEncoder,
+    resources: ProgramResources, bindings: DrawBindings): void {
+    const fragment = operation.program.fragmentUniformBufferSize ? operation.fragmentUniforms : null;
+    this.runSeed = { operation: { ...operation, vertexUniforms: emptyRunUniforms,
+      fragmentUniforms: fragment?.slice() ?? emptyRunUniforms },
+      target, pass, epoch: this.textureWriteEpoch, resources, streak: 1, bindings };
+  }
+
+  private appendDrawRun(pending: PendingRun, vertex: Uint8Array): void {
+    pending.data.set(vertex, pending.count * pending.variant.stride);
+    pending.count++;
+    this.stats.draws++;
+    this.defaultDirty = true;
+    if (pending.count === pending.capacity) this.flushDrawRun('capacity');
+  }
+
   draw(operation: DrawOperation): void {
-    const { program, state, indices } = operation;
+    const pending = this.pendingRun;
+    if (pending && this.continueDrawRun(pending, operation)) return;
+    this.drawChecked(operation);
+  }
+
+  private continueDrawRun(pending: PendingRun, operation: DrawOperation): boolean {
+    const seed = pending.seed, prior = seed.operation;
+    if (operation.target !== prior.target || !operation.target.isDefault ||
+        seed.target !== this.defaultTarget || seed.pass !== this.pass || seed.epoch !== this.textureWriteEpoch ||
+        operation.mode !== GL.TRIANGLES || operation.program !== prior.program || operation.state !== prior.state ||
+        operation.attributes !== prior.attributes || operation.indices !== prior.indices ||
+        operation.first !== prior.first || operation.count !== prior.count || operation.vertexCount !== prior.vertexCount ||
+        (operation.textures !== prior.textures && (operation.textures.length || prior.textures.length)) ||
+        operation.vertexUniforms.byteLength !== pending.variant.stride ||
+        operation.fragmentUniforms.byteLength !== prior.fragmentUniforms.byteLength ||
+        (prior.fragmentUniforms.byteLength && !operation.fragmentUniformUnchanged)) return false;
+
+    // Identity proves both the match and the original clipping result, not
+    // that the canvas is still current. Keep synchronous observation. Only
+    // skip target resolution when there is no presentation texture to check.
+    if (this.offscreenDiscard || this.lastPresentedTexture) this.resolveTarget(operation.target);
+    else if (this.sizeObserver && this.batchReplayDepth === 0 && !this.replayingBeforeResize) this.pollCanvasSize();
+    // An observation can flush the old run or replay other draws.
+    if (this.pendingRun !== pending) return false;
+    this.appendDrawRun(pending, operation.vertexUniforms);
+    return true;
+  }
+
+  private drawChecked(operation: DrawOperation): void {
     // The core may advance the attachment reference even for a clipped draw.
-    if (!operation.target.isDefault) this.textureWriteEpoch++;
-    const [x, y, width, height] = state.viewport;
+    if (!operation.target.isDefault) {
+      this.flushDrawRun('target');
+      this.textureWriteEpoch++;
+    }
+    const [x, y, width, height] = operation.state.viewport;
     if (!width || !height || x >= operation.target.width || y >= operation.target.height
       || x + width <= 0 || y + height <= 0 || !operation.target.width || !operation.target.height) {
+      this.flushDrawRun('clip');
       this.lastPassDraw = null;
       this.uniforms.invalidateFragment();
       return;
     }
+    const target = this.resolveTarget(operation.target);
+    if (!this.runWindow || this.runBackoff) {
+      if (this.runBackoff) this.runBackoff--;
+      this.encodeSingleDraw(operation, target);
+      return;
+    }
+    const { program, indices } = operation;
+    const eligible = !this.runsDiscarded && this.runOptions?.mode !== 'ordinary' && this.runSlots >= 1 &&
+      operation.mode === GL.TRIANGLES && target === this.defaultTarget && operation.count > 0 &&
+      (!indices || operation.attributes.length > 0) && !!program.buildVertexRunVariant &&
+      program.vertexUniformBufferSize !== 0 && operation.vertexUniforms.byteLength === program.vertexUniformBufferSize &&
+      operation.fragmentUniforms.byteLength === program.fragmentUniformBufferSize;
+    const seed = this.runSeed;
+    if (eligible && seed && seed.target === target && seed.pass === this.pass && seed.epoch === this.textureWriteEpoch &&
+        seed.operation.program === program && sameRunGeometry(seed.operation, operation) &&
+        sameSnapshot(seed.operation.state, operation.state) &&
+        sameTextureBindings(seed.operation.textures, operation.textures) && sameFragment(seed.operation, operation)) {
+      this.runMisses = 0;
+      this.nextRunBackoff = initialRunBackoff;
+      // Batch reference objects are scoped to one Rust reply. Re-anchor only
+      // after a complete equivalence proof so following rows get identity hits.
+      if (seed.operation.target !== operation.target) seed.operation.target = operation.target;
+      if (seed.operation.state !== operation.state) seed.operation.state = operation.state;
+      if (seed.operation.attributes !== operation.attributes) seed.operation.attributes = operation.attributes;
+      if (seed.operation.indices !== operation.indices) seed.operation.indices = operation.indices;
+      if (seed.operation.textures !== operation.textures) seed.operation.textures = operation.textures;
+      let pending = this.pendingRun;
+      if (!pending) {
+        const variant = this.runPipelines.get(seed.bindings.pipeline);
+        if (variant && typeof variant !== 'string') {
+          const capacity = this.runStorage.available(variant.stride, this.runCutoff);
+          if (capacity) {
+            try {
+              this.pendingRun = pending = { seed, variant, capacity, data: this.runStorage.staging(), count: 0 };
+            } catch { this.runFallback('staging'); }
+          }
+        } else if (!variant && ++seed.streak >= (this.runOptions?.mode === 'ready' ? 2 : this.runCutoff)) {
+          this.requestDrawRun(seed);
+        }
+      }
+      if (pending) {
+        this.appendDrawRun(pending, operation.vertexUniforms);
+        return;
+      }
+      this.encodeSingleDraw(operation, target);
+    } else {
+      if (seed) {
+        this.flushDrawRun('mismatch');
+        if (eligible && ++this.runMisses === runMissLimit) {
+          this.runMisses = 0;
+          this.runBackoff = this.nextRunBackoff;
+          this.nextRunBackoff = Math.min(maxRunBackoff, this.nextRunBackoff * 2);
+          this.encodeSingleDraw(operation, target);
+          return;
+        }
+      }
+      this.encodeSingleDraw(operation, target, eligible);
+    }
+  }
+
+  private encodeSingleDraw(operation: DrawOperation, target: Target, seedRun = false): void {
+    const { program, state, indices } = operation;
+    const [, , width, height] = state.viewport;
+    this.useDrawLayout(false);
     const mode = operation.mode;
     const points = mode === GL.POINTS;
     const strip = mode === GL.TRIANGLE_STRIP || mode === GL.LINE_STRIP;
@@ -1340,7 +1715,6 @@ export class BrowserHost implements SemanticHost {
     const line = mode < GL.TRIANGLES;
     // WebGL1 index 65535 remains a vertex index. WebGPU uint16 strips reserve it for restart.
     const wideIndices = strip && indices?.type === GL.UNSIGNED_SHORT && operation.vertexCount === 65536;
-    const target = this.resolveTarget(operation.target);
     const canReusePass = operation.target.isDefault && (mode === GL.TRIANGLES || mode === GL.TRIANGLE_STRIP) && !wideIndices;
     const previous = this.lastPassDraw;
     const fragment = program.fragmentUniformBufferSize === 0 ? null : operation.fragmentUniforms;
@@ -1361,7 +1735,19 @@ export class BrowserHost implements SemanticHost {
         this.advanceResidentPrefix(operation.vertexCount);
         pass.draw(operation.count, 1, operation.first);
       }
+      // The existing shortcut also covers changing array starts/counts.
+      // Do not allocate a run template on those nonmatching fast draws.
+      if (seedRun) {
+        if (previous.first === operation.first && previous.count === operation.count &&
+            previous.vertexCount === operation.vertexCount)
+          this.seedDrawRun(operation, target, pass, previous.resources, previous.bindings);
+        previous.first = operation.first;
+        previous.count = operation.count;
+        previous.vertexCount = operation.vertexCount;
+      }
       this.stats.draws++;
+      this.stats.physicalDraws++;
+      this.stats.ordinaryDraws++;
       this.defaultDirty = true;
       return;
     }
@@ -1406,7 +1792,7 @@ export class BrowserHost implements SemanticHost {
           color: blendComponent(state.blendEquationRGB, state.blendSrcRGB, state.blendDstRGB),
           alpha: blendComponent(state.blendEquationAlpha, state.blendSrcAlpha, state.blendDstAlpha),
         } : undefined;
-        pipeline = this.device.createRenderPipeline({ layout: resources.layout,
+        const descriptor: GPURenderPipelineDescriptor = { layout: resources.layout,
           vertex: { module: resources.vertex, entryPoint: points ? "refralPointMain" : program.vertexEntryPoint, buffers: layout.buffers },
           fragment: { module: resources.fragment, entryPoint: points ? "refralPointMain" : program.fragmentEntryPoint,
             targets: [{ format: target.color.format,
@@ -1421,7 +1807,10 @@ export class BrowserHost implements SemanticHost {
               depthWriteEnabled: state.depthTest && state.depthMask,
               depthCompare: state.depthTest ? compareFunction(state.depthFunc) : "always",
             }) } : undefined,
-        });
+        };
+        pipeline = this.device.createRenderPipeline(descriptor);
+        if (mode === GL.TRIANGLES && program.buildVertexRunVariant && program.vertexUniformBufferSize)
+          this.pipelineDescriptors.set(pipeline, descriptor);
         resources.pipelines.set(key, pipeline);
         this.stats.pipelines++;
       }
@@ -1462,6 +1851,47 @@ export class BrowserHost implements SemanticHost {
     }
     const pass = this.beginPass(target);
     const bindings = this.passBindings;
+    const draw: DrawBindings = { pipeline, textureGroup, driverGroup, vertexBuffers, indexBuffer, indexFormat, stencil: !!stencil };
+    this.bindDrawState(pass, state, target, pipeline, draw, uniforms);
+    let firstIndex = 0;
+    if (points) {
+      pass.draw(4, operation.count, 0, indices ? 0 : operation.first);
+    } else if (needsIndexExpansion) {
+      bindings.indexBuffer = null;
+      for (const batch of primitiveIndexBatches(mode, operation.first, operation.count, indices)) {
+        const buffer = this.createBuffer(new Uint8Array(batch.buffer), GPUBufferUsage.INDEX, true);
+        pass.setIndexBuffer(buffer, 'uint32');
+        pass.drawIndexed(batch.length);
+        this.stats.physicalDraws++;
+        this.stats.ordinaryDraws++;
+      }
+    } else if (indexBuffer && indices) {
+      const size = elementIndexBytes(indices.type);
+      firstIndex = wideIndices ? 0 : indices.offset / size;
+      pass.drawIndexed(operation.count, 1, firstIndex);
+    } else pass.draw(operation.count, 1, operation.first);
+    if (canReusePass && geometry && geometry === this.residentGeometry) {
+      this.lastPassDraw = { pass, target, program, state, mode, geometry, attributes: operation.attributes,
+        indexOffset: indices?.offset ?? 0, count: operation.count, firstIndex,
+        first: operation.first, vertexCount: operation.vertexCount, bindings: draw, resources,
+        uniformLayout: resources.groups[0],
+        textures: resources.sampledElements.length ? operation.textures : null, textureWriteEpoch: this.textureWriteEpoch };
+    }
+    if (!needsIndexExpansion) {
+      this.stats.physicalDraws++;
+      this.stats.ordinaryDraws++;
+    }
+    if (seedRun) this.seedDrawRun(operation, target, pass, resources, draw);
+    this.stats.draws++;
+    if (operation.target.isDefault) this.defaultDirty = true;
+  }
+
+  private bindDrawState(pass: GPURenderPassEncoder, state: RasterState, target: Target,
+    pipeline: GPURenderPipeline, draw: DrawBindings, uniforms: ReturnType<UniformArena['stage']>): void {
+    const [x, y, width, height] = state.viewport;
+    const depthRange = state.depthRange;
+    const { textureGroup, driverGroup, vertexBuffers, indexBuffer, indexFormat } = draw;
+    const bindings = this.passBindings;
     if (bindings.pipeline !== pipeline) {
       pass.setPipeline(pipeline);
       bindings.pipeline = pipeline;
@@ -1473,7 +1903,7 @@ export class BrowserHost implements SemanticHost {
       bindings.viewport = state.viewport;
       bindings.depthRange = depthRange;
     }
-    if (stencil) {
+    if (draw.stencil) {
       const reference = stencilReference(state.stencilFront.reference);
       if (reference !== bindings.stencilReference) {
         pass.setStencilReference(reference);
@@ -1508,33 +1938,11 @@ export class BrowserHost implements SemanticHost {
         bindings.vertexBuffers[index] = buffer;
       }
     }
-    let firstIndex = 0;
-    if (points) {
-      pass.draw(4, operation.count, 0, indices ? 0 : operation.first);
-    } else if (needsIndexExpansion) {
-      bindings.indexBuffer = null;
-      for (const batch of primitiveIndexBatches(mode, operation.first, operation.count, indices)) {
-        const buffer = this.createBuffer(new Uint8Array(batch.buffer), GPUBufferUsage.INDEX, true);
-        pass.setIndexBuffer(buffer, 'uint32');
-        pass.drawIndexed(batch.length);
-      }
-    } else if (indexBuffer && indices) {
-      if (bindings.indexBuffer !== indexBuffer || bindings.indexFormat !== indexFormat) {
-        pass.setIndexBuffer(indexBuffer, indexFormat);
-        bindings.indexBuffer = indexBuffer;
-        bindings.indexFormat = indexFormat;
-      }
-      const size = elementIndexBytes(indices.type);
-      firstIndex = wideIndices ? 0 : indices.offset / size;
-      pass.drawIndexed(operation.count, 1, firstIndex);
-    } else pass.draw(operation.count, 1, operation.first);
-    if (canReusePass && geometry && geometry === this.residentGeometry) {
-      this.lastPassDraw = { pass, target, program, state, mode, geometry, attributes: operation.attributes,
-        indexOffset: indices?.offset ?? 0, count: operation.count, firstIndex, uniformLayout: resources.groups[0],
-        textures: resources.sampledElements.length ? operation.textures : null, textureWriteEpoch: this.textureWriteEpoch };
+    if (indexBuffer && (bindings.indexBuffer !== indexBuffer || bindings.indexFormat !== indexFormat)) {
+      pass.setIndexBuffer(indexBuffer, indexFormat);
+      bindings.indexBuffer = indexBuffer;
+      bindings.indexFormat = indexFormat;
     }
-    this.stats.draws++;
-    if (operation.target.isDefault) this.defaultDirty = true;
   }
 
   private applyScissor(pass: GPURenderPassEncoder, state: RasterState, target: Target): void {
@@ -1555,6 +1963,7 @@ export class BrowserHost implements SemanticHost {
 
   clear(snapshot: TargetSnapshot, state: RasterState, mask: number,
     color: readonly number[], depth: number): void {
+    this.flushDrawRun('clear');
     this.lastPassDraw = null;
     this.residentGeometry = null;
     if (!snapshot.isDefault) this.textureWriteEpoch++;
@@ -1608,6 +2017,8 @@ export class BrowserHost implements SemanticHost {
     const group = this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0),
       entries: [{ binding: 0, resource: { buffer } }] });
     const pass = this.beginPass(target);
+    this.runLayoutActive = false;
+    this.resetPassBindings();
     pass.setPipeline(pipeline);
     this.passBindings.pipeline = pipeline;
     pass.setViewport(0, 0, target.width, target.height, 0, 1);
@@ -1692,6 +2103,7 @@ export class BrowserHost implements SemanticHost {
   /** Publish the current default drawing buffer before this canvas is used as a DOM source. */
   prepareCanvasSource(): void {
     if (this.disposed || !this.canvas.width || !this.canvas.height) return;
+    this.flushDrawRun('canvas-source');
     const target = this.resolveTarget({ color: null, depth: null, depthGeneration: 0,
       width: this.surface.width, height: this.surface.height, isDefault: true });
     this.beginPass(target);
@@ -1713,6 +2125,15 @@ export class BrowserHost implements SemanticHost {
       this.device.queue.submit([this.encoder.finish()]);
       this.completion.markIssued();
       this.encoder = null;
+      this.runStorage.submitted();
+      // Keep sub-threshold windows out of prediction entirely. After proving
+      // a busy window, require a same-key streak before requesting a variant.
+      const draws = this.stats.draws;
+      this.runWindow = !this.runsDiscarded && this.runOptions?.mode !== 'ordinary' &&
+        (this.runOptions?.mode === 'ready' || draws - this.submittedDraws >= drawRunWindowDraws);
+      this.runMisses = this.runBackoff = 0;
+      this.nextRunBackoff = initialRunBackoff;
+      this.submittedDraws = draws;
       this.stats.submits++;
     }
     if (presented && this.retained) {
@@ -1722,6 +2143,7 @@ export class BrowserHost implements SemanticHost {
 
   /** Discard the default attachments without changing bindings, write masks or the GL viewport. */
   resetDefaultDrawingBuffer(): void {
+    this.flushDrawRun('reset');
     this.lastPresentedTexture = null;
     this.offscreenDiscard?.forget();
     const target = this.defaultTarget;
@@ -1742,12 +2164,7 @@ export class BrowserHost implements SemanticHost {
     const retired = [...this.retiredTextures];
     this.retiredTextures.clear();
     void fence.then(() => {
-      for (const buffer of completed) {
-        if (this.buffers.delete(buffer)) {
-          this.stats.allocatedBufferBytes -= buffer.size;
-          buffer.destroy();
-        }
-      }
+      for (const buffer of completed) this.destroyBuffer(buffer);
       for (const texture of retired) {
         this.stats.allocatedTextureBytes -= textureAllocationBytes(texture);
         this.textures.delete(texture);
@@ -1766,6 +2183,7 @@ export class BrowserHost implements SemanticHost {
   /** Preserve canvas alpha bytes through external copy and the opaque Canvas2D readback transport. */
   captureDomCanvas(source: HTMLCanvasElement | OffscreenCanvas, width: number, height: number,
     plan: DomTextureCapturePlan): Uint8Array {
+    this.flushDrawRun('dom-capture');
     if (this.disposed) throw new DOMException('The context has been disposed.', 'InvalidStateError');
     this.endPass();
     const texture = this.createTexture(width, height, 'rgba8unorm');
@@ -1798,6 +2216,7 @@ export class BrowserHost implements SemanticHost {
   /** Synchronous RGBA8 capture after public GL validation in the selected core. */
   captureCanvas(snapshot: TargetSnapshot,
     region = { x: 0, y: 0, width: snapshot.width, height: snapshot.height }): CapturedPixels {
+    this.flushDrawRun('readback');
     if (this.disposed) throw new DOMException("The context has been disposed", "InvalidStateError");
     if (!region.width || !region.height) {
       return { width: region.width, height: region.height, data: new Uint8Array(0) };
@@ -1816,6 +2235,7 @@ export class BrowserHost implements SemanticHost {
   }
 
   async capture(snapshot: TargetSnapshot): Promise<CapturedPixels> {
+    this.flushDrawRun('capture');
     if (this.disposed) throw new DOMException("The context has been disposed", "InvalidStateError");
     if (!snapshot.width || !snapshot.height) {
       return { width: snapshot.width, height: snapshot.height, data: new Uint8Array(0) };
@@ -1848,6 +2268,7 @@ export class BrowserHost implements SemanticHost {
     if (this.disposed) return;
     this.canvasSizeToken = null;
     this.textureWriteEpoch++;
+    this.discardDrawRun();
     this.flush();
     this.disposed = true;
     this.sizeObserver?.disconnect();
@@ -1869,6 +2290,7 @@ export class BrowserHost implements SemanticHost {
     this.vertexPrefixes.clear();
     this.geometryCache.clear();
     this.uniforms.clear();
+    this.runStorage.clear();
     this.textures.clear();
     this.sampledImageCache.clear();
     this.lastSampledGroup = undefined;

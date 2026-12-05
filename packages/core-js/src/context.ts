@@ -379,7 +379,9 @@ export class SemanticContext {
     const byteLength = typeof data === "number" ? data : data.byteLength;
     if (byteLength > this.maxBufferBytes) return this.error(GL.OUT_OF_MEMORY);
     try {
-      buffer.replaceStorage(typeof data === "number" ? new Uint8Array(data) : new Uint8Array(bytesOf(data)), usage);
+      const replacement = typeof data === "number" ? new Uint8Array(data) : new Uint8Array(bytesOf(data));
+      this.host.orderedDrawBarrier?.();
+      buffer.replaceStorage(replacement, usage);
       this.geometryRevision++;
     } catch { this.error(GL.OUT_OF_MEMORY); }
   }
@@ -395,6 +397,7 @@ export class SemanticContext {
     if (bytes.byteLength === 0) return;
     try {
       const replacement = buffer.data.slice(); replacement.set(bytes, offset);
+      this.host.orderedDrawBarrier?.();
       buffer.replaceContents(replacement);
       this.geometryRevision++;
     } catch { this.error(GL.OUT_OF_MEMORY); }
@@ -410,6 +413,7 @@ export class SemanticContext {
   deleteBuffer(buffer: BufferObject | null): void {
     if (buffer === null) return;
     if (!this.valid(buffer, BufferObject, true) || buffer.deleted) return;
+    this.host.orderedDrawBarrier?.();
     buffer.deleted = true;
     this.objects.delete(buffer);
     if (this.arrayBuffer === buffer) this.arrayBuffer = null;
@@ -1569,6 +1573,7 @@ export class SemanticContext {
     if (texture !== null && texture.target !== (cubeFace ? GL.TEXTURE_CUBE_MAP : GL.TEXTURE_2D)) {
       return this.error(GL.INVALID_OPERATION);
     }
+    this.host.orderedDrawBarrier?.();
     const previous = this.framebuffer.color;
     this.framebuffer.color = texture;
     this.framebuffer.colorTarget = texture ? textureTarget : GL.TEXTURE_2D;
@@ -1632,6 +1637,7 @@ export class SemanticContext {
   }
   deleteFramebuffer(framebuffer: FramebufferObject | null): void {
     if (framebuffer === null || !this.valid(framebuffer, FramebufferObject, true) || framebuffer.deleted) return;
+    this.host.orderedDrawBarrier?.();
     const attachments = [framebuffer.color, framebuffer.depth, framebuffer.stencil, framebuffer.depthStencil];
     framebuffer.deleted = true; this.objects.delete(framebuffer);
     if (this.framebuffer === framebuffer) this.framebuffer = null;
@@ -1673,6 +1679,7 @@ export class SemanticContext {
     if (!this.framebuffer) return this.error(GL.INVALID_OPERATION);
     if (renderbuffer !== null && !this.valid(renderbuffer, RenderbufferObject)) return;
     if (renderbuffer !== null && !renderbuffer.initialized) return this.error(GL.INVALID_OPERATION);
+    this.host.orderedDrawBarrier?.();
     const previous = this.framebuffer[point];
     this.framebuffer[point] = renderbuffer;
     if (previous instanceof TextureObject) this.releaseTexture(previous);
@@ -1951,6 +1958,7 @@ export class SemanticContext {
 
   prepareReadPixels(request: ReadPixelsRequest): ReadPixelsPlan | null {
     if (this.lost) return null;
+    this.host.orderedDrawBarrier?.();
     if (request.viewType === null) {
       this.error(GL.INVALID_VALUE);
       return null;
@@ -2035,6 +2043,7 @@ export class SemanticContext {
   markLost(): boolean {
     if (this.lost) return false;
     this.lost = true;
+    this.host.discardDrawRun?.();
     this.lastRasterSnapshot = undefined;
     this.geometryRevision++;
     this.textureStateRevision++;

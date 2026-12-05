@@ -62,7 +62,16 @@ export interface ProgramSampler {
   textureBinding: number;
 }
 
+export interface VertexRunVariant {
+  readonly wgsl: string;
+  readonly entryPoint: string;
+  /** Certifies the identical physical vertex UBO as a dense storage array element. */
+  readonly stride: number;
+}
+
 export interface LinkedProgram {
+  /** Private optional executable, built lazily without changing the linked shader or its diagnostics. */
+  readonly buildVertexRunVariant?: (linked: LinkedProgram) => VertexRunVariant | null;
   success: boolean;
   log: string;
   vertexWGSL: string;

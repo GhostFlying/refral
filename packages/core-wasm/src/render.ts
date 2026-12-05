@@ -880,6 +880,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     deleteBuffer(buffer: BufferHandle | null) {
       drain();
       handle(buffer, (context, slot, generation) => {
+        if (context === contextId) services.host.orderedDrawBarrier?.();
         abi.rf_delete_buffer(context, slot, generation);
         if (context === contextId) {
           if (bufferVersions.get(slot)?.generation === generation) forgetBufferVersion(slot);
@@ -903,12 +904,21 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     bufferData(target: number, data: number | Uint8Array | null, usage: number) {
       drain();
       if (data === null) abi.rf_buffer_data_null(target, usage);
-      else if (typeof data === 'number') abi.rf_buffer_data_size(target, data, usage);
-      else if (abi.rf_buffer_data_prepare(target, data.byteLength, usage)) upload(data);
+      else if (typeof data === 'number') {
+        // Size-only uploads have no separate prepare/ack in the pinned ABI.
+        services.host.orderedDrawBarrier?.();
+        abi.rf_buffer_data_size(target, data, usage);
+      } else if (abi.rf_buffer_data_prepare(target, data.byteLength, usage)) {
+        services.host.orderedDrawBarrier?.();
+        upload(data);
+      }
     },
     bufferSubData(target: number, offset: number, data: Uint8Array) {
       drain();
-      if (abi.rf_buffer_sub_data_prepare(target, offset, data.byteLength)) upload(data);
+      if (abi.rf_buffer_sub_data_prepare(target, offset, data.byteLength)) {
+        if (data.byteLength) services.host.orderedDrawBarrier?.();
+        upload(data);
+      }
     },
     getBufferParameter(target: number, parameter: number) {
       drain();
@@ -937,6 +947,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
       drain();
       const changed = abi.rf_mark_lost() === 1;
       if (changed) {
+        services.host.discardDrawRun?.();
         batch?.discard();
         batch = null;
         clearBufferVersions();
@@ -965,6 +976,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     },
     prepareReadPixels(request: ReadPixelsRequest) {
       drain();
+      services.host.orderedDrawBarrier?.();
       if (abi.rf_is_context_lost()) return null;
       syncSurface();
       const result = command('prepareReadPixels', [
@@ -1192,6 +1204,8 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
         }
         return undefined;
       }
+      if (operation === 'framebufferTexture2D' || operation === 'framebufferRenderbuffer' || operation === 'deleteFramebuffer')
+        services.host.orderedDrawBarrier?.();
       if (operation === 'drawArrays' || operation === 'drawElements' || operation === 'clear')
         syncSurface();
       const result = command(operation, args);

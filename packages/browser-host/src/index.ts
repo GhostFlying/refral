@@ -198,6 +198,13 @@ type ResidentGeometry = GeometryBuffers & { streams: VertexStream[] } & (
   { kind: 'indexed'; indexVersion: string; indexType: number; vertexCount: number }
 );
 
+/** Metadata only. GeometryCache alone owns the packed buffers. */
+interface CoveringGeometry {
+  streams: VertexStream[];
+  keys: string[];
+  capacityVertices: number;
+}
+
 function sameVertexStreams(streams: VertexStream[], attributes: AttributeSnapshot[], layout = false): boolean {
   if (streams.length !== attributes.length) return false;
   for (let i = 0; i < streams.length; i++) {
@@ -368,6 +375,12 @@ interface RetirementBatch {
 }
 
 interface PassBindings {
+  // Reset with each pass/layout epoch. Never retain the arena's offset scratch.
+  uniformLayout: GPUBindGroupLayout | null;
+  uniformGroup: GPUBindGroup | null;
+  uniformOffsetCount: number;
+  uniformOffset0: number | undefined;
+  uniformOffset1: number | undefined;
   pipeline: GPURenderPipeline | null;
   textureGroup: GPUBindGroup | null;
   driverGroup: GPUBindGroup | null;
@@ -516,6 +529,7 @@ export class BrowserHost implements SemanticHost {
   private readonly runSlots: number;
   private readonly runCutoff: number;
   private readonly passBindings: PassBindings = {
+    uniformLayout: null, uniformGroup: null, uniformOffsetCount: 0, uniformOffset0: undefined, uniformOffset1: undefined,
     pipeline: null, textureGroup: null, driverGroup: null, vertexBuffers: [],
     indexBuffer: null, indexFormat: null, viewport: null, depthRange: null,
     blendColor: null, stencilReference: -1,
@@ -544,6 +558,7 @@ export class BrowserHost implements SemanticHost {
   private deviceLost = false;
   private previousIndexVersionOrVertexCount: string | number | undefined;
   private residentGeometry: ResidentGeometry | null = null;
+  private coveringGeometry: CoveringGeometry | null = null;
   private readonly geometryCache = new GeometryCache(geometryCacheBytes, geometryCacheEntries,
     buffer => { this.transientBuffers.delete(buffer); },
     // Evicted buffers can still be referenced by the active encoder.
@@ -1186,6 +1201,7 @@ export class BrowserHost implements SemanticHost {
   private resetPassBindings(): void {
     this.lastPassDraw = null;
     const bindings = this.passBindings;
+    bindings.uniformGroup = bindings.uniformLayout = null;
     bindings.pipeline = bindings.textureGroup = bindings.driverGroup = null;
     bindings.vertexBuffers.length = 0;
     bindings.indexBuffer = bindings.indexFormat = null;
@@ -1339,6 +1355,10 @@ export class BrowserHost implements SemanticHost {
     const repeated = indexVersionOrVertexCount !== undefined && indexVersionOrVertexCount === this.previousIndexVersionOrVertexCount;
     this.previousIndexVersionOrVertexCount = indexVersionOrVertexCount;
     this.geometryCache.beginDraw();
+    if (ordinary && !indices) {
+      const covering = this.reacquireCoveringGeometry(attributes, vertexCount);
+      if (covering) return covering;
+    }
     const prefixes = this.vertexPrefixes.plan(operation);
     const vertices = points && indices ? operation.count : vertexCount;
     const vertexBuffers = attributes.map((attribute, ordinal) =>
@@ -1372,10 +1392,32 @@ export class BrowserHost implements SemanticHost {
           capacityVertices = Math.min(capacityVertices, prefixes?.[i]?.vertices ?? vertexCount);
         }
         this.residentGeometry = { vertexBuffers, indexBuffer, streams, kind: 'array', capacityVertices };
+        if (capacityVertices > vertexCount && prefixes) {
+          this.coveringGeometry = { streams, keys: prefixes.map(prefix => prefix!.key), capacityVertices };
+        }
       }
       return this.residentGeometry;
     }
     return { vertexBuffers, indexBuffer };
+  }
+
+  private reacquireCoveringGeometry(attributes: AttributeSnapshot[], vertexCount: number): ResidentGeometry | null {
+    const hint = this.coveringGeometry;
+    if (!hint || vertexCount > hint.capacityVertices || !sameVertexStreams(hint.streams, attributes, true)) return null;
+    for (const attribute of attributes) {
+      const size = attribute.size * vertexComponentBytes(attribute.type);
+      const end = attribute.offset + (vertexCount - 1) * (attribute.stride || size) + size;
+      if (!attribute.data || end > attribute.data.byteLength) return null;
+    }
+    const vertexBuffers = this.geometryCache.getCovering(hint.keys);
+    if (!vertexBuffers) {
+      this.coveringGeometry = null;
+      return null;
+    }
+    this.previousIndexVersionOrVertexCount = vertexCount;
+    this.vertexPrefixes.rememberStreams(attributes, vertexCount);
+    return this.residentGeometry = { vertexBuffers, indexBuffer: null, streams: hint.streams,
+      kind: 'array', capacityVertices: hint.capacityVertices };
   }
 
   private advanceResidentPrefix(vertexCount: number): void {
@@ -1665,8 +1707,10 @@ export class BrowserHost implements SemanticHost {
     const layout = seed.resources.groups[0];
     for (let i = 0; i < count; i++) {
       const vertex = data.subarray(i * variant.stride, (i + 1) * variant.stride);
-      if (!i) this.bindDrawState(pass, operation.state, target, bindings.pipeline, bindings, this.uniforms.stage(layout, vertex, fragment));
-      else this.uniforms.stageBind(pass, layout, vertex, fragment, true);
+      const group = this.uniforms.stage(layout, vertex, fragment, i !== 0);
+      const offsets = this.uniforms.dynamicOffsets(!!fragment);
+      if (!i) this.bindDrawState(pass, operation.state, target, bindings.pipeline, bindings, layout, group, offsets);
+      else this.bindUniforms(pass, layout, group, offsets);
       if (operation.indices) pass.drawIndexed(operation.count, 1, operation.indices.offset / elementIndexBytes(operation.indices.type));
       else pass.draw(operation.count, 1, operation.first);
     }
@@ -1692,7 +1736,7 @@ export class BrowserHost implements SemanticHost {
     this.stats.uploadedBytes += bytes;
     this.stats.runStorageBytes += bytes;
     this.useDrawLayout(true);
-    this.bindDrawState(pass, operation.state, target, variant.pipeline, bindings, uniforms);
+    this.bindDrawState(pass, operation.state, target, variant.pipeline, bindings, variant.layout, uniforms.group, uniforms.offsets);
     if (operation.indices) pass.drawIndexed(operation.count, count,
       operation.indices.offset / elementIndexBytes(operation.indices.type), 0, 0);
     else pass.draw(operation.count, count, operation.first, 0);
@@ -1923,7 +1967,8 @@ export class BrowserHost implements SemanticHost {
         (!previous.textures || (previous.textureWriteEpoch === this.textureWriteEpoch &&
           sameTextureBindings(previous.textures, operation.textures)))) {
       const pass = previous.pass;
-      this.uniforms.stageBind(pass, previous.uniformLayout, operation.vertexUniforms, fragment, operation.fragmentUniformUnchanged);
+      const group = this.uniforms.stage(previous.uniformLayout, operation.vertexUniforms, fragment, operation.fragmentUniformUnchanged);
+      this.bindUniforms(pass, previous.uniformLayout, group, this.uniforms.dynamicOffsets(!!fragment));
       if (indices) pass.drawIndexed(operation.count, 1, previous.firstIndex);
       else {
         this.advanceResidentPrefix(operation.vertexCount);
@@ -1948,10 +1993,11 @@ export class BrowserHost implements SemanticHost {
     this.lastPassDraw = null;
     const { draw, resources, geometry } = this.prepareDraw(operation, target, points, strip, wideIndices, needsIndexExpansion);
     const { pipeline, indexBuffer } = draw;
-    const uniforms = this.uniforms.stage(resources.groups[0], operation.vertexUniforms, fragment, operation.fragmentUniformUnchanged);
     const pass = this.beginPass(target);
     const bindings = this.passBindings;
-    this.bindDrawState(pass, state, target, pipeline, draw, uniforms);
+    const uniformLayout = resources.groups[0];
+    const group = this.uniforms.stage(uniformLayout, operation.vertexUniforms, fragment, operation.fragmentUniformUnchanged);
+    this.bindDrawState(pass, state, target, pipeline, draw, uniformLayout, group, this.uniforms.dynamicOffsets(!!fragment));
     let firstIndex = 0;
     if (points) {
       pass.draw(4, operation.count, 0, indices ? 0 : operation.first);
@@ -2119,8 +2165,24 @@ export class BrowserHost implements SemanticHost {
     return group;
   }
 
+  private bindUniforms(pass: GPURenderPassEncoder, layout: GPUBindGroupLayout, group: GPUBindGroup,
+    offsets: number[] | Uint32Array<ArrayBuffer>): void {
+    const bindings = this.passBindings;
+    const count = offsets.length, first = offsets[0], second = offsets[1];
+    if (bindings.uniformGroup === group && bindings.uniformLayout === layout && bindings.uniformOffsetCount === count &&
+        bindings.uniformOffset0 === first && bindings.uniformOffset1 === second) return;
+    if (Array.isArray(offsets)) pass.setBindGroup(0, group, offsets);
+    else pass.setBindGroup(0, group, offsets, 0, count);
+    bindings.uniformGroup = group;
+    bindings.uniformLayout = layout;
+    bindings.uniformOffsetCount = count;
+    bindings.uniformOffset0 = first;
+    bindings.uniformOffset1 = second;
+  }
+
   private bindDrawState(pass: GPURenderPassEncoder, state: RasterState, target: Target,
-    pipeline: GPURenderPipeline, draw: DrawBindings, uniforms: ReturnType<UniformArena['stage']>): void {
+    pipeline: GPURenderPipeline, draw: DrawBindings, uniformLayout: GPUBindGroupLayout, uniformGroup: GPUBindGroup,
+    uniformOffsets: number[] | Uint32Array<ArrayBuffer>): void {
     const [x, y, width, height] = state.viewport;
     const depthRange = state.depthRange;
     const { textureGroup, driverGroup, vertexBuffers, indexBuffer, indexFormat } = draw;
@@ -2128,6 +2190,8 @@ export class BrowserHost implements SemanticHost {
     if (bindings.pipeline !== pipeline) {
       pass.setPipeline(pipeline);
       bindings.pipeline = pipeline;
+      // Do not rely on bindings surviving a pipeline compatibility change.
+      bindings.uniformGroup = null;
     }
     const viewport = bindings.viewport;
     if (!viewport || viewport[0] !== x || viewport[1] !== y || viewport[2] !== width || viewport[3] !== height ||
@@ -2155,7 +2219,7 @@ export class BrowserHost implements SemanticHost {
       bindings.blendColor = usesConstantAlphaRGB ? [r, g, b, blendAlpha] : state.blendColor;
       pass.setBlendConstant(bindings.blendColor);
     }
-    pass.setBindGroup(0, uniforms.group, uniforms.offsets);
+    this.bindUniforms(pass, uniformLayout, uniformGroup, uniformOffsets);
     if (bindings.textureGroup !== textureGroup) {
       pass.setBindGroup(1, textureGroup);
       bindings.textureGroup = textureGroup;
@@ -2557,6 +2621,7 @@ export class BrowserHost implements SemanticHost {
     this.transientBuffers.clear();
     this.residentGeometry = null;
     this.previousIndexVersionOrVertexCount = undefined;
+    this.coveringGeometry = null;
     this.vertexPrefixes.clear();
     this.geometryCache.clear();
     this.uniforms.clear();

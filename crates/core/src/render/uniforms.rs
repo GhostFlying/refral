@@ -125,6 +125,23 @@ fn write_stages<const N: usize>(
     }
 }
 
+#[inline]
+fn pack_float_words<const N: usize>(query: &mut [u32], word: impl Fn(usize) -> u32) -> [u8; N] {
+    let mut packed = [0; N];
+    for (index, (bytes, slot)) in packed
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(query)
+        .enumerate()
+    {
+        let bits = word(index);
+        *slot = bits;
+        *bytes = bits.to_le_bytes();
+    }
+    packed
+}
+
 #[derive(Clone, Copy)]
 pub enum UniformWidth {
     One = 1,
@@ -346,6 +363,21 @@ impl ContextCore {
         }
         let consumed = count.min(write.size - element) * setter.width;
         let word = |index: usize| -> u32 {
+            if write.kind == ScalarKind::Float {
+                let bits = match &input {
+                    UniformInput::Scalar(values) => (values[index] as f32).to_bits(),
+                    UniformInput::Floats(values) => values[index].to_bits(),
+                    UniformInput::ListWords(values) => u32::from_le_bytes(values[index]),
+                    UniformInput::Ints(_) => unreachable!("validated Float uniform input"),
+                };
+                // The old widening conversion quieted signaling NaNs. Preserve
+                // sign, payload, infinities and signed zero without a round trip.
+                return if bits & 0x7fff_ffff > 0x7f80_0000 {
+                    bits | 0x0040_0000
+                } else {
+                    bits
+                };
+            }
             let numeric = match &input {
                 UniformInput::Scalar(values) => values[index],
                 UniformInput::Floats(values) => values[index] as f64,
@@ -357,10 +389,8 @@ impl ContextCore {
             };
             if write.kind == ScalarKind::Bool {
                 u32::from(numeric != 0.0)
-            } else if setter.integer {
-                numeric as i32 as u32
             } else {
-                (numeric as f32).to_bits()
+                numeric as i32 as u32
             }
         };
         if sampler
@@ -390,23 +420,40 @@ impl ContextCore {
                 );
                 return Reply::Null;
             }
-            // A single vec3 is contiguous even inside a padded array. Multi-element
-            // writes still use the generic stride-aware path.
-            if consumed == 3 && setter.width == 3 && setter.vector {
-                let words = [word(0), word(1), word(2)];
-                values[first..first + 3].copy_from_slice(&words);
-                let mut packed = [0; 12];
-                for (bytes, word) in packed.as_chunks_mut::<4>().0.iter_mut().zip(words) {
-                    *bytes = word.to_le_bytes();
+            // Linked descriptors certify each write's range. Only use
+            // contiguous copies for the layouts that actually have that shape;
+            // in a padded mat3 each fourth word must remain untouched.
+            if consumed == setter.width {
+                let vertex = &mut executable.vertex;
+                let fragment = &mut executable.fragment;
+                let query = &mut values[first..first + consumed];
+                match (setter.width, setter.dimension, write.matrix_stride) {
+                    (3, 0, _) => {
+                        let packed = pack_float_words::<12>(query, &word);
+                        write_stages(write, vertex, fragment, element, packed);
+                        return Reply::Null;
+                    }
+                    (16, 4, 16) => {
+                        let packed = pack_float_words::<64>(query, &word);
+                        write_stages(write, vertex, fragment, element, packed);
+                        return Reply::Null;
+                    }
+                    (9, 3, 16) => {
+                        let packed = pack_float_words::<36>(query, &word);
+                        for (stage, offset) in [(vertex, write.vertex), (fragment, write.fragment)]
+                        {
+                            if let Some(start) = offset {
+                                let at = start + element * write.stride;
+                                let columns = &mut stage[at..at + 44];
+                                columns[..12].copy_from_slice(&packed[..12]);
+                                columns[16..28].copy_from_slice(&packed[12..24]);
+                                columns[32..44].copy_from_slice(&packed[24..36]);
+                            }
+                        }
+                        return Reply::Null;
+                    }
+                    _ => {}
                 }
-                write_stages(
-                    write,
-                    &mut executable.vertex,
-                    &mut executable.fragment,
-                    element,
-                    packed,
-                );
-                return Reply::Null;
             }
         }
         for index in 0..consumed {
@@ -434,6 +481,7 @@ impl ContextCore {
                 }
             }
         } else {
+            self.render.repeat_draw = None;
             executable.sampler_units_valid.set(None);
             executable.sampler_epoch = executable.sampler_epoch.saturating_add(1);
         }

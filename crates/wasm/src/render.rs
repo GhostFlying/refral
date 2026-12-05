@@ -817,7 +817,7 @@ fn encode_draw<U>(
     vertex_uniforms: &[u8],
     fragment_uniforms: &[u8],
     flags: u32,
-) {
+) -> usize {
     u32_value(output, 0x38444652);
     u32_value(output, 8 | (flags << 8));
     u32_value(output, snapshot.artifact_id);
@@ -844,6 +844,7 @@ fn encode_draw<U>(
     if flags & GEOMETRY_REFERENCE == 0 {
         draw_geometry(output, &snapshot.attributes, snapshot.indices);
     }
+    let vertex_start = output.len() + 4;
     bytes(output, vertex_uniforms);
     if flags & COMPACT_FRAGMENT_UNIFORMS == 0 {
         bytes(output, fragment_uniforms);
@@ -851,6 +852,7 @@ fn encode_draw<U>(
     if flags & TEXTURE_REFERENCE == 0 {
         draw_textures(output, &snapshot.textures);
     }
+    vertex_start
 }
 
 fn draw_textures(output: &mut Vec<u8>, textures: &[TextureBinding]) {

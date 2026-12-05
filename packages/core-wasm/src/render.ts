@@ -1,6 +1,9 @@
 import { createRasterState, GL, isDrawMode, vertexComponentBytes } from '@refral/core-api';
 import { createDirectCommands, noDirectCommand } from './direct.js';
-import { createCommandBatch, Reader, compactFragmentUniforms, geometryReference, rasterReference, textureReference, type BatchDrawReferences } from './batch.js';
+import {
+  createCommandBatch, Reader, compactFragmentUniforms, geometryReference, rasterReference, textureReference,
+  drawReferenceMask, validatedDrawRuns, resetDrawReferences, drawRunFrame, type BatchDrawReferences,
+} from './batch.js';
 import type {
   BufferHandle,
   BufferSnapshot,
@@ -317,6 +320,22 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
       case 1:
         executeDraw(reader, previous);
         return;
+      case 6: {
+        if (!(previous.supported & validatedDrawRuns)) throw new Error('Unnegotiated Rust draw run.');
+        const { template, extraCount, stride, extraRows } = drawRunFrame(reader);
+        const operation = decodeDraw(template, undefined, stride);
+        resetDrawReferences(previous);
+        lastFragmentToken = undefined;
+        if (services.host.drawRun) services.host.drawRun(operation, extraRows, stride, extraCount);
+        else {
+          services.host.draw(operation);
+          for (let offset = 0; offset < extraRows.byteLength; offset += stride)
+            services.host.draw({ ...operation, vertexUniforms: extraRows.subarray(offset, offset + stride) });
+        }
+        lastFragmentToken = undefined;
+        schedule();
+        return;
+      }
       case 2:
         executeClear(reader);
         return;
@@ -512,8 +531,11 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     reader.finish();
     if (count) schedule();
   }
-  function readTextures(reader: Reader): TextureBinding[] {
+  function readTextures(reader: Reader, expected?: number): TextureBinding[] {
     const textureCount = reader.u32();
+    if (expected !== undefined && (textureCount !== expected || textureCount > Math.floor(reader.remaining / 24)))
+      throw new Error('Invalid Rust draw run texture count.');
+
     const textures: TextureBinding[] = [];
     for (let index = 0; index < textureCount; index++) textures.push(textureBinding(reader));
     return textures;
@@ -644,9 +666,10 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     if (oversize) (geometry.oversize ??= new Map()).set(slot, version);
     return version;
   }
-  function readDrawRaster(reader: Reader, width: number, height: number): RasterState {
+  function readDrawRaster(reader: Reader, width: number, height: number, strict = false): RasterState {
     const state = readRaster(reader, width, height);
     const rasterFlags = reader.u32();
+    if (strict && rasterFlags > 3) throw new Error('Invalid Rust draw run raster flags.');
     state.polygonOffsetFill = (rasterFlags & 1) !== 0;
     state.depthClamp = (rasterFlags & 2) !== 0;
     state.polygonOffsetFactor = reader.f32();
@@ -654,8 +677,10 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     state.polygonOffsetClamp = reader.f32();
     return state;
   }
-  function readDrawGeometry(reader: Reader, fromBatch: boolean): DrawGeometry {
+  function readDrawGeometry(reader: Reader, fromBatch: boolean, strict = false): DrawGeometry {
     const attributeCount = reader.u32();
+    if (strict && (attributeCount > 16 || attributeCount > Math.floor(reader.remaining / 48)))
+      throw new Error('Invalid Rust draw run attribute count.');
     const geometry: DrawGeometry = { attributes: [], indices: null };
     for (let index = 0; index < attributeCount; index++) {
       const location = reader.u32();
@@ -667,11 +692,16 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
       const stride = reader.u32();
       const offset = reader.u32();
       const constant = [reader.f32(), reader.f32(), reader.f32(), reader.f32()];
-      const buffer = reader.u32() ? drawBuffer(reader, fromBatch, geometry) : null;
+      const present = reader.u32();
+      if (strict && (location >= 16 || !size || size > 4 || present > 1))
+        throw new Error('Invalid Rust draw run attribute.');
+      const buffer = present ? drawBuffer(reader, fromBatch, geometry) : null;
       geometry.attributes.push({ location, shaderType, size, type, normalized: normalized === 1,
         stride, offset, constant, data: buffer?.data ?? null, bufferVersion: buffer?.bufferVersion });
     }
-    if (reader.u32()) {
+    const indexPresent = reader.u32();
+    if (strict && indexPresent > 1) throw new Error('Invalid Rust draw run index flag.');
+    if (indexPresent) {
       const type = reader.u32();
       const offset = reader.u32();
       const { data, bufferVersion } = drawBuffer(reader, fromBatch, geometry);
@@ -679,11 +709,34 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     }
     return geometry;
   }
+  function validateRunVertexInputs(operation: DrawGeometry, program: LinkedProgram, vertexCount: number): void {
+    let slot = 0;
+    for (const { location, type } of program.attributes) {
+      const dimension = type === GL.FLOAT_MAT2 ? 2 : type === GL.FLOAT_MAT3 ? 3 : type === GL.FLOAT_MAT4 ? 4 : 1;
+      const shaderType = dimension === 1 ? type : GL.FLOAT_VEC2 + dimension - 2;
+      for (let column = 0; column < dimension; column++) {
+        const attribute = operation.attributes[slot++];
+        if (!attribute || attribute.location !== location + column || attribute.shaderType !== shaderType)
+          throw new Error('Invalid Rust draw run vertex input.');
+        const size = attribute.size * vertexComponentBytes(attribute.type)!;
+        if (attribute.data && attribute.offset + Math.max(0, vertexCount - 1) *
+            (attribute.stride || size) + size > attribute.data.byteLength)
+          throw new Error('Invalid Rust draw run vertex buffer extent.');
+      }
+    }
+    if (slot !== operation.attributes.length) throw new Error('Invalid Rust draw run vertex input count.');
+  }
+
   function executeDraw(reader: Reader, previous?: BatchDrawReferences): void {
+    services.host.draw(decodeDraw(reader, previous));
+    schedule();
+  }
+  function decodeDraw(reader: Reader, previous?: BatchDrawReferences, stride?: number): DrawOperation {
+    const strict = stride !== undefined;
     const magic = reader.u32();
     const tag = reader.u32();
     const flags = tag >>> 8;
-    if (magic !== 0x38444652 || (tag & 0xff) !== 8 || (flags & ~(previous?.supported ?? 0)) !== 0)
+    if (magic !== 0x38444652 || (tag & 0xff) !== 8 || (flags & ~(drawReferenceMask & (previous?.supported ?? 0))) !== 0)
       throw new Error('Invalid Rust draw snapshot version.');
     const id = reader.u32();
     const cached = previous?.executable;
@@ -694,16 +747,27 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
       program = services.compiler.executable(id);
       if (previous) previous.executable = { id, epoch, program };
     }
-    reader.skip(12 + 8);
-    const drawTarget = readTarget(reader, previous);
-    const state = flags & rasterReference ? previous?.raster : readDrawRaster(reader, drawTarget.width, drawTarget.height);
+    let drawTarget: TargetSnapshot;
+    if (strict) {
+      if (!id || !program?.success || reader.u32() !== contextId || !reader.u32() || !reader.u32() || !reader.u64())
+        throw new Error('Invalid Rust draw run executable identity.');
+      const width = reader.u32(), height = reader.u32();
+      if (!width || !height || Math.max(width, height) > services.host.limits.maxTextureDimension2D ||
+          reader.u32() !== 1 || reader.u32() !== 0 || reader.u32() !== 0)
+        throw new Error('Invalid Rust draw run target.');
+      drawTarget = Object.freeze({ width, height, isDefault: true, color: null, depth: null, depthGeneration: 0 });
+    } else {
+      reader.skip(12 + 8);
+      drawTarget = readTarget(reader, previous);
+    }
+    const state = flags & rasterReference ? previous?.raster : readDrawRaster(reader, drawTarget.width, drawTarget.height, strict);
     if (!state) throw new Error('Missing Rust batch raster reference.');
     const mode = reader.u32();
     if (!isDrawMode(mode)) throw new Error('Invalid Rust draw mode.');
     const vertexCount = reader.u32();
     const first = reader.u32();
     const count = reader.u32();
-    const geometry = flags & geometryReference ? previous?.geometry : readDrawGeometry(reader, previous !== undefined);
+    const geometry = flags & geometryReference ? previous?.geometry : readDrawGeometry(reader, strict || previous !== undefined, strict);
     if (!geometry) throw new Error('Missing Rust batch geometry reference.');
     const vertexUniforms = reader.bytes();
     let fragmentUniforms = emptyUniforms;
@@ -712,9 +776,25 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
       if (!previous?.fragmentUniforms || program.fragmentUniformBufferSize === 0 || cached?.id !== id)
         throw new Error('Missing Rust batch fragment uniform reference.');
       fragmentUniforms = previous.fragmentUniforms;
+    } else if (strict) {
+      const fragment = reader.bytes();
+      const [x, y, width, height] = state.viewport;
+      const index = geometry.indices;
+      const indexBytes = index?.type === GL.UNSIGNED_BYTE ? 1 : index?.type === GL.UNSIGNED_SHORT ? 2 :
+        index?.type === GL.UNSIGNED_INT ? 4 : 0;
+      if (mode !== GL.TRIANGLES || !count || width <= 0 || height <= 0 ||
+          x >= drawTarget.width || y >= drawTarget.height || x + width <= 0 || y + height <= 0 ||
+          vertexUniforms.byteLength !== stride || stride !== Math.max(16, program.vertexUniformBufferSize) ||
+          fragment.byteLength !== Math.max(16, program.fragmentUniformBufferSize) ||
+          (index ? first !== 0 || !indexBytes || index.offset % indexBytes !== 0 ||
+            index.offset + count * indexBytes > index.data.byteLength : first + count !== vertexCount))
+        throw new Error('Invalid Rust draw run template.');
+      if (program.fragmentUniformBufferSize) fragmentUniforms = fragment;
     } else if (program.fragmentUniformBufferSize === 0) reader.skipBytes();
     else fragmentUniforms = reader.bytes();
-    const textures = flags & textureReference ? previous?.textures : readTextures(reader);
+    if (strict) validateRunVertexInputs(geometry, program, vertexCount);
+    const textures = flags & textureReference ? previous?.textures : readTextures(reader,
+      strict ? program.samplers.reduce((count, sampler) => count + sampler.size, 0) : undefined);
     if (!textures) throw new Error('Missing Rust batch texture reference.');
     reader.finish();
     const fragmentUniformUnchanged = fragmentReference && lastFragmentToken === previous?.fragmentToken;
@@ -726,7 +806,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     }
     lastFragmentToken = previous && fragmentUniforms.byteLength ? previous.fragmentToken ??= {} : undefined;
     previousOversize = geometry.oversize;
-    services.host.draw({
+    return {
       program,
       mode,
       target: drawTarget,
@@ -740,8 +820,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
       fragmentUniforms,
       fragmentUniformUnchanged,
       textures,
-    });
-    schedule();
+    };
   }
   function executeClear(reader: Reader): void {
     const clearTarget = readTarget(reader);

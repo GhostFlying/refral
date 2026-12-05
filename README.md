@@ -81,6 +81,8 @@ Playwright uses the installed `chrome` channel, headless mode by default, an iso
 
 GitHub Actions uses affected-module checks in `ci/required`. Actual Wasm and compiler verification run through optional manual/daily workflows. See [Actions and PR delivery](docs/ci.md) for commands and integration constraints.
 
+The Rust adapter negotiates compact validated draw-run replies with capable modules. Older ABI 7 modules and direct execution retain the ordinary wire format. Hosts may process the run in bulk or receive the same ordered draws individually. [Draw-run protocol and byte ownership](docs/adr/015-validated-rust-draw-runs.md)
+
 ## Public interface
 
 ```ts

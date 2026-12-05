@@ -126,8 +126,7 @@ pub struct SampledTextureSignature {
     program: Option<ObjectHandle>,
     link_generation: u64,
     sampler_epoch: u64,
-    float_linear: bool,
-    elements: Vec<(Option<ObjectHandle>, u64)>,
+    revision: u64,
 }
 
 impl TextureImages {
@@ -224,7 +223,6 @@ pub(super) struct Texture {
     pub(super) references: usize,
     pub(super) target: u32,
     // Internal cache epoch, independent of wire image/content versions.
-    state_version: u64,
     // The first image is 2D. The following six are +X,-X,+Y,-Y,+Z,-Z.
     pub(super) images: [TextureImage; 7],
     mips: Vec<[TextureImage; 7]>,
@@ -239,12 +237,7 @@ impl Texture {
         }
     }
 
-    fn bump_state_version(&mut self) {
-        self.state_version = self.state_version.saturating_add(1);
-    }
-
     pub(super) fn image_mut(&mut self, face: usize, level: usize) -> &mut TextureImage {
-        self.bump_state_version();
         if level == 0 {
             &mut self.images[face]
         } else {
@@ -274,6 +267,7 @@ impl Texture {
     }
 }
 pub(super) struct TextureState {
+    revision: u64,
     pub(super) slots: Vec<RenderSlot<Texture>>,
     pub(super) units: [TextureUnit; 32],
     pub(super) active: usize,
@@ -319,9 +313,16 @@ impl TextureUnit {
         }
     }
 }
+impl TextureState {
+    pub(super) fn invalidate_sampling(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+    }
+}
+
 impl Default for TextureState {
     fn default() -> Self {
         Self {
+            revision: 0,
             slots: Vec::new(),
             units: [TextureUnit::default(); 32],
             active: 0,
@@ -341,6 +342,10 @@ impl Default for TextureState {
 
 impl ContextCore {
     pub fn rollback_resource_writes(&mut self, operations: &[ResourceOperation]) {
+        self.render.invalidate_repeat_draw();
+        if !operations.is_empty() {
+            self.render.textures.invalidate_sampling();
+        }
         for operation in operations.iter().rev() {
             if let ResourceOperation::WriteTexture { version, previous } = operation {
                 if let Some(index) = slot_index(
@@ -451,6 +456,7 @@ impl ContextCore {
         }
     }
     pub(super) fn release_texture(&mut self, index: usize) {
+        self.render.textures.invalidate_sampling();
         let Some(texture) = self.render.textures.slots[index].value.as_ref() else {
             return;
         };
@@ -498,6 +504,25 @@ impl ContextCore {
     }
     pub(super) fn texture_invoke(&mut self, operation: &str, args: &[Argument]) -> Option<Reply> {
         let arg = |index: usize| args.get(index).unwrap_or(&Argument::Null);
+        // Guard every sampling mutation at its dispatch boundary. FBO writes
+        // and retirement outside this dispatcher also invalidate the revision.
+        if matches!(
+            operation,
+            "enableSrgbTextures"
+                | "enableFloatTextures"
+                | "enableFloatLinearTextures"
+                | "bindTexture"
+                | "deleteTexture"
+                | "texParameteri"
+                | "texParameterf"
+                | "generateMipmap"
+                | "texImage2D"
+                | "texSubImage2D"
+                | "copyTexImage2D"
+                | "copyTexSubImage2D"
+        ) {
+            self.render.textures.invalidate_sampling();
+        }
         match operation {
             "enableSrgbTextures" => {
                 self.render.textures.srgb_enabled = true;
@@ -516,7 +541,6 @@ impl ContextCore {
                     deleted: false,
                     references: 0,
                     target: 0,
-                    state_version: 1,
                     images: [TextureImage::default(); 7],
                     mips: Vec::new(),
                     parameters: TextureParameters::default(),
@@ -585,7 +609,6 @@ impl ContextCore {
                     }
                     if texture.target != target {
                         texture.target = target;
-                        texture.bump_state_version();
                     }
                 }
                 let unit = &mut self.render.textures.units[self.render.textures.active];
@@ -640,7 +663,6 @@ impl ContextCore {
                 }
                 let texture = self.render.textures.slots[index].value.as_mut().unwrap();
                 texture.deleted = true;
-                texture.bump_state_version();
                 for unit in &mut self.render.textures.units {
                     if unit.texture_2d == Some(handle) {
                         unit.texture_2d = None;
@@ -681,7 +703,6 @@ impl ContextCore {
                     self.record_error(INVALID_ENUM);
                 } else if *field != value as u32 {
                     *field = value as u32;
-                    texture.bump_state_version();
                 }
             }
             "pixelStorei" => {
@@ -1511,22 +1532,6 @@ impl ContextCore {
         )
     }
 
-    fn sampled_texture_key(&self, ty: u32, unit: usize) -> (Option<ObjectHandle>, u64) {
-        self.sampled_texture_slot(Self::sampler_target(ty), unit)
-            .map_or((None, 0), |index| {
-                let slot = &self.render.textures.slots[index];
-                (
-                    Some(ObjectHandle {
-                        kind: ObjectKind::Texture,
-                        context_id: self.context_id,
-                        slot: index as u32 + 1,
-                        generation: slot.generation,
-                    }),
-                    slot.value.as_ref().unwrap().state_version,
-                )
-            })
-    }
-
     pub(super) fn matches_texture_signature(
         &self,
         signature: &SampledTextureSignature,
@@ -1534,45 +1539,27 @@ impl ContextCore {
         link_generation: u64,
         executable: &Executable,
     ) -> bool {
-        !signature.elements.is_empty()
-            && signature.program == Some(program)
+        signature.program == Some(program)
             && signature.link_generation == link_generation
             && signature.sampler_epoch == executable.sampler_epoch
             && executable.sampler_epoch != u64::MAX
-            && signature.float_linear == self.render.textures.float_linear_enabled
-            // The executable and its sampler epoch establish the same element count/order.
-            && executable.sampled_units().zip(&signature.elements).all(|((ty, unit), prior)| {
-                prior.1 != u64::MAX && self.sampled_texture_key(ty, unit) == *prior
-            })
+            && signature.revision == self.render.textures.revision
+            && signature.revision != u64::MAX
     }
 
-    /// An allocation failure leaves the optimization disabled, not a GL error.
     pub fn capture_texture_signature(
         &self,
         snapshot: &DrawSnapshot<()>,
         signature: &mut SampledTextureSignature,
     ) -> bool {
-        signature.elements.clear();
         let executable = self.draw_executable(snapshot);
-        let Some(count) = executable.values[executable.layout.uniforms.len()..]
-            .iter()
-            .try_fold(0_usize, |count, units| count.checked_add(units.len()))
-        else {
-            return false;
+        *signature = SampledTextureSignature {
+            program: Some(snapshot.program),
+            link_generation: snapshot.link_generation,
+            sampler_epoch: executable.sampler_epoch,
+            revision: self.render.textures.revision,
         };
-        if signature.elements.try_reserve(count).is_err() {
-            return false;
-        }
-        signature.elements.extend(
-            executable
-                .sampled_units()
-                .map(|(ty, unit)| self.sampled_texture_key(ty, unit)),
-        );
-        signature.program = Some(snapshot.program);
-        signature.link_generation = snapshot.link_generation;
-        signature.sampler_epoch = executable.sampler_epoch;
-        signature.float_linear = self.render.textures.float_linear_enabled;
-        true
+        signature.revision != u64::MAX && signature.sampler_epoch != u64::MAX
     }
 
     pub(super) fn sampled_textures(&self, executable: &Executable) -> Option<Vec<TextureBinding>> {

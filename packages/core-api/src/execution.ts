@@ -211,6 +211,12 @@ export interface DrawOperation {
 export interface SemanticHost {
   readonly limits: { readonly maxTextureDimension2D: number; readonly maxBufferSize?: number };
   draw(operation: DrawOperation): void;
+  /**
+   * Execute a validated sequence in arrival order. The template is row zero;
+   * the immutable slab contains exactly extraCount additional stride-byte
+   * vertex uniform rows. All other fields, including fragment bytes, are shared.
+   */
+  drawRun?(template: DrawOperation, extraRows: Uint8Array, stride: number, extraCount: number): void;
   /** Close deferred execution before a mutation without a resource publication callback. */
   orderedDrawBarrier?(): void;
   /** Drop unencoded draws and suppress pending optional work on a lost context. */

@@ -151,3 +151,105 @@ for (const core of ['native', 'js', 'rust'] as const) {
     expect(pixels).toEqual({ samples: [255, 255, 255, 0, 255, 255, 255, 0, 0, 255, 0, 255, 0, 255, 255, 255, 0], error: 0 });
   });
 }
+
+for (const core of ['native', 'js', 'rust'] as const) {
+  test(`warm array prefixes survive frame clears without repacking or carrying stale VAO data on ${core}`, async ({ page }) => {
+    await page.goto('/tests/fixtures/runner.html');
+    const result = await page.evaluate(async core => {
+      const url = '/tests/fixtures/rtt-cases.ts';
+      const { prepareRttContext, rttProgram } = await import(/* @vite-ignore */ url) as typeof import('../fixtures/rtt-cases');
+      const { gl, hooks, dispose } = await prepareRttContext(core, 2, 2);
+      const create = hooks && GPUDevice.prototype.createBuffer;
+      const bind = hooks && GPURenderPassEncoder.prototype.setVertexBuffer;
+      try {
+        const program = rttProgram(gl,
+          'attribute vec2 a_position; attribute vec2 a_dup; void main(){gl_Position=vec4(a_position+a_dup*0.25,0.,1.);}',
+          'precision mediump float; void main(){gl_FragColor=vec4(1.,0.,0.,1.);}');
+        const pos = gl.getAttribLocation(program, 'a_position'), dup = gl.getAttribLocation(program, 'a_dup');
+        const vao = gl.getExtension('OES_vertex_array_object')!;
+        const warmed = vao.createVertexArrayOES();
+        const triangle = [-1, -1, 3, -1, -1, 3];
+        const data = new Float32Array(512 * 6);
+        for (let i = 0; i < data.length; i += 6) data.set(triangle, i);
+        const buffer = gl.createBuffer();
+        const attach = (input: WebGLBuffer | null, values: Float32Array) => {
+          gl.bindBuffer(gl.ARRAY_BUFFER, input);
+          gl.bufferData(gl.ARRAY_BUFFER, values, gl.STATIC_DRAW);
+          for (const location of [pos, dup]) {
+            gl.enableVertexAttribArray(location);
+            gl.vertexAttribPointer(location, 2, gl.FLOAT, false, 0, 0);
+          }
+        };
+        vao.bindVertexArrayOES(warmed);
+        attach(buffer, data);
+        let packed = 0, binds = 0;
+        if (create && bind) {
+          GPUDevice.prototype.createBuffer = function (descriptor) {
+            if (descriptor.usage & GPUBufferUsage.VERTEX) packed += descriptor.size;
+            return create.call(this, descriptor);
+          };
+          GPURenderPassEncoder.prototype.setVertexBuffer = function (slot, input, offset, size) {
+            binds++;
+            return bind.call(this, slot, input, offset, size);
+          };
+        }
+        const frame = (count: number, start = 0) => {
+          packed = binds = 0;
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          for (let i = 0; i < count; i++) gl.drawArrays(gl.TRIANGLES, start + i * 3, 3);
+          gl.flush();
+          const pixel = new Uint8Array(4);
+          gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+          return { packed, binds, pixel: [...pixel] };
+        };
+        const cold = frame(256), warm = frame(256);
+        const other = vao.createVertexArrayOES();
+        vao.bindVertexArrayOES(other);
+        const small = gl.createBuffer();
+        attach(small, new Float32Array(triangle));
+        gl.disableVertexAttribArray(dup);
+        gl.vertexAttrib2f(dup, 32, 32);
+        const constant = frame(1);
+        gl.deleteBuffer(small);
+        vao.bindVertexArrayOES(warmed);
+        const restored = frame(1);
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array(6));
+        const updated = frame(1);
+        gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+        const replaced = frame(1);
+
+        // Oversized backing with a sparse draw performs one exact pack for
+        // that end, never a whole-buffer conversion or an upward warm drift.
+        const large = new Float32Array(1024 * 1024);
+        large.set(triangle, 1024 * 2);
+        gl.bufferData(gl.ARRAY_BUFFER, large, gl.STATIC_DRAW);
+        const sparse = frame(1, 1024);
+        const repeated = frame(1, 1024);
+        return { cold, warm, constant, restored, updated, replaced, sparse, repeated, error: gl.getError(),
+          gpuErrors: hooks?.errors ?? [] };
+      } finally {
+        if (create) GPUDevice.prototype.createBuffer = create;
+        if (bind) GPURenderPassEncoder.prototype.setVertexBuffer = bind;
+        await dispose();
+      }
+    }, core);
+
+    const red = [255, 0, 0, 255], black = [0, 0, 0, 255];
+    expect([result.cold.pixel, result.warm.pixel, result.constant.pixel, result.restored.pixel,
+      result.updated.pixel, result.replaced.pixel, result.sparse.pixel, result.repeated.pixel])
+      .toEqual([red, red, black, red, black, red, red, red]);
+    expect(result.error).toBe(0);
+    expect(result.gpuErrors).toEqual([]);
+    if (core !== 'native') {
+      expect(result.cold.binds).toBe(18);
+      expect(result.cold.packed).toBeGreaterThan(8192);
+      expect(result.warm).toEqual({ packed: 0, binds: 2, pixel: red });
+      expect(result.restored.packed).toBe(0);
+      expect(result.updated.packed).toBe(24);
+      expect(result.replaced.packed).toBe(24);
+      expect(result.sparse.packed).toBe(1027 * 8);
+      expect(result.repeated.packed).toBe(0);
+    }
+  });
+}

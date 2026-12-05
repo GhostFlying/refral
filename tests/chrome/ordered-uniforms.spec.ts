@@ -143,3 +143,57 @@ for (const backend of ['native', 'js', 'rust'] as const) {
     }
   });
 }
+
+for (const backend of ['native', 'js', 'rust'] as const) {
+  test(`256 equal vertex blocks use one scene binding and retain exact pixels on ${backend}`, async ({ page }) => {
+    await page.goto('/tests/fixtures/runner.html');
+    const result = await page.evaluate(async backend => {
+      const url = '/tests/fixtures/rtt-cases.ts';
+      const { prepareRttContext, rttProgram } = await import(/* @vite-ignore */ url) as typeof RttCases;
+      const { gl, hooks, dispose } = await prepareRttContext(backend, 2, 2);
+      const original = hooks && GPURenderPassEncoder.prototype.setBindGroup;
+      try {
+        const program = rttProgram(gl,
+          'attribute vec2 a_position; uniform vec4 u_rgba; varying mediump vec4 color;' +
+          'void main(){gl_Position=vec4(a_position,0.,1.);color=u_rgba;}',
+          'precision mediump float; varying mediump vec4 color; void main(){gl_FragColor=color;}');
+        const location = gl.getUniformLocation(program, 'u_rgba');
+        const triangle = [-1, -1, 3, -1, -1, 3];
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([...triangle, ...triangle]), gl.STATIC_DRAW);
+        const draw = (i: number) => gl.drawArrays(gl.TRIANGLES, (i % 2) * 3, 3);
+        // Warm both footprints and the persistent driver buffer separately.
+        gl.uniform4f(location, 0, 0, 1, 1);
+        draw(0); draw(1); gl.flush();
+        let sceneBinds = 0;
+        if (original) GPURenderPassEncoder.prototype.setBindGroup = function (
+          this: GPURenderPassEncoder, ...args: unknown[]) {
+          if (args[0] === 0 && args[2] !== undefined) sceneBinds++;
+          Reflect.apply(original, this, args);
+        };
+        const before = hooks && { ...hooks.stats };
+        const reused = new Float32Array(6).subarray(1, 5);
+        for (let i = 0; i < 256; i++) {
+          const values = i % 2 ? reused : new Float32Array(4);
+          values.set([1, 0, 1, 1]);
+          gl.uniform4fv(location, values);
+          values.fill(0);
+          draw(i);
+        }
+        gl.flush();
+        const measured = before && hooks && { bytes: hooks.stats.uploadedBytes - before.uploadedBytes,
+          draws: hooks.stats.physicalDraws - before.physicalDraws, sceneBinds };
+        gl.flush();
+        const pixels = new Uint8Array(16);
+        gl.readPixels(0, 0, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        return { measured, pixels: [...pixels], error: gl.getError(), gpuErrors: hooks?.errors ?? [] };
+      } finally {
+        if (original) GPURenderPassEncoder.prototype.setBindGroup = original;
+        await dispose();
+      }
+    }, backend);
+    expect(result.pixels).toEqual(Array.from({ length: 4 }, () => [255, 0, 255, 255]).flat());
+    expect(result.error).toBe(0);
+    expect(result.gpuErrors).toEqual([]);
+    if (backend !== 'native') expect(result.measured).toEqual({ bytes: 16, draws: 256, sceneBinds: 1 });
+  });
+}

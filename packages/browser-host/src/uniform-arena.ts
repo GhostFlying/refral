@@ -1,4 +1,5 @@
 const pageBytes = 256 * 1024;
+const smallVertexBytes = 32;
 
 function align(size: number, multiple: number): number {
   return Math.ceil(size / multiple) * multiple;
@@ -11,6 +12,21 @@ interface UniformPage {
   fragmentGroups?: WeakMap<UniformPage, WeakMap<GPUBindGroupLayout, GPUBindGroup>>;
   used: number;
   next: number;
+}
+
+interface StagedVertex {
+  layout: GPUBindGroupLayout;
+  byteLength: number;
+  page: UniformPage;
+  offset: number;
+  generation: number;
+}
+
+function equalBytes(vertex: Uint8Array, { page, offset, byteLength }: StagedVertex): boolean {
+  for (let i = 0; i < byteLength; i++) {
+    if (vertex[i] !== page.data[offset + i]) return false;
+  }
+  return true;
 }
 
 interface Stream {
@@ -28,6 +44,8 @@ export class UniformArena {
   } | undefined;
   private lastGroup?: { vertex: UniformPage; fragment: UniformPage | undefined;
     layout: GPUBindGroupLayout; group: GPUBindGroup } | undefined;
+  private uploadGeneration = 0;
+  private lastVertex?: StagedVertex | undefined;
   private lastFragment?: { layout: GPUBindGroupLayout; page: UniformPage; offset: number; byteLength: number } | undefined;
   private readonly vertexOffset = new Uint32Array(1);
   private readonly stageOffsets = new Uint32Array(2);
@@ -37,17 +55,9 @@ export class UniformArena {
     this.alignment = device.limits.minUniformBufferOffsetAlignment;
   }
 
-  stage(layout: GPUBindGroupLayout, vertex: Uint8Array, fragment: Uint8Array | null, fragmentUnchanged = false) {
-    const group = this.stageData(layout, vertex, fragment, fragmentUnchanged);
-    return { group, offsets: fragment ? [this.stageOffsets[0]!, this.stageOffsets[1]!] : [this.vertexOffset[0]!] };
-  }
-
-  stageBind(pass: GPURenderPassEncoder, layout: GPUBindGroupLayout, vertex: Uint8Array,
-    fragment: Uint8Array | null, fragmentUnchanged = false): void {
-    const group = this.stageData(layout, vertex, fragment, fragmentUnchanged);
-    const offsets = fragment ? this.stageOffsets : this.vertexOffset;
-    // WebGPU consumes the dynamic offsets synchronously.
-    pass.setBindGroup(0, group, offsets, 0, offsets.length);
+  /** Scratch offsets for the most recent ordinary stage. Consume synchronously. */
+  dynamicOffsets(hasFragment: boolean): Uint32Array<ArrayBuffer> {
+    return hasFragment ? this.stageOffsets : this.vertexOffset;
   }
 
   private stagePage(stream: Stream, data: Uint8Array, size: number, stride: number): UniformPage {
@@ -67,8 +77,8 @@ export class UniformArena {
     return page;
   }
 
-  private stageData(layout: GPUBindGroupLayout, vertex: Uint8Array, fragment: Uint8Array | null,
-    fragmentUnchanged: boolean): GPUBindGroup {
+  stage(layout: GPUBindGroupLayout, vertex: Uint8Array, fragment: Uint8Array | null,
+    fragmentUnchanged = false): GPUBindGroup {
     const vertexLength = vertex.byteLength;
     const fragmentLength = fragment?.byteLength ?? -1;
     let sizing = this.sizing;
@@ -79,8 +89,20 @@ export class UniformArena {
         vertexStride: align(vertexSize, this.alignment), fragmentStride: align(fragmentSize, this.alignment) };
     }
     const { vertexSize, fragmentSize, vertexStride, fragmentStride } = sizing;
-    const vertexPage = this.stagePage(this.vertex, vertex, vertexSize, vertexStride);
-    const vertexOffset = vertexPage.used - vertexSize;
+    let vertexPage: UniformPage;
+    let vertexOffset: number;
+    const previousVertex = this.lastVertex;
+    if (previousVertex?.layout === layout && previousVertex.byteLength === vertexLength &&
+        previousVertex.generation === this.uploadGeneration && equalBytes(vertex, previousVertex)) {
+      vertexPage = previousVertex.page;
+      vertexOffset = previousVertex.offset;
+    } else {
+      vertexPage = this.stagePage(this.vertex, vertex, vertexSize, vertexStride);
+      vertexOffset = vertexPage.used - vertexSize;
+      this.lastVertex = vertexLength <= smallVertexBytes
+        ? { layout, page: vertexPage, offset: vertexOffset, byteLength: vertexLength, generation: this.uploadGeneration }
+        : undefined;
+    }
     let fragmentPage: UniformPage | undefined;
     if (fragment) {
       const previous = this.lastFragment;
@@ -130,6 +152,7 @@ export class UniformArena {
       entries.push({ binding: 1, resource: { buffer: page.buffer, size } });
       offsets = [page.used - size];
     }
+    this.lastVertex = undefined;
     this.invalidateFragment();
     const group = this.device.createBindGroup({ layout, entries });
     this.countGroup();
@@ -141,6 +164,8 @@ export class UniformArena {
 
   upload(write: (buffer: GPUBuffer, data: Uint8Array<ArrayBuffer>, bytes: number) => void,
     retire: (buffer: GPUBuffer) => void): void {
+    this.uploadGeneration++;
+    this.lastVertex = undefined;
     this.invalidateFragment();
     // Queue writes for the next encoder follow the submission that consumes these ranges.
     for (const stream of [this.vertex, this.fragment]) {
@@ -166,6 +191,7 @@ export class UniformArena {
     this.vertex.pages.length = this.fragment.pages.length = 0;
     this.vertex.current = this.fragment.current = undefined;
     this.sizing = this.lastGroup = undefined;
+    this.lastVertex = undefined;
     this.invalidateFragment();
   }
 }

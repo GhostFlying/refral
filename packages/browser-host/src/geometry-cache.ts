@@ -28,10 +28,14 @@ export class VertexPrefixPlanner {
     }
     const plans = first > 0 && first === this.previousEnd
       ? this.planContiguous(attributes, vertexCount) : undefined;
+    this.rememberStreams(attributes, vertexCount);
+    return plans;
+  }
+
+  rememberStreams(attributes: AttributeSnapshot[], vertexCount: number): void {
     this.advanceResident(vertexCount);
     for (let i = 0; i < attributes.length; i++) this.previousVersions[i] = attributes[i]!.bufferVersion;
     this.previousVersions.length = attributes.length;
-    return plans;
   }
 
   /** The resident set already proved that the ordered stream versions did not change. */
@@ -120,6 +124,15 @@ export class GeometryCache {
       this.workingSet.set(key, buffer);
     }
     return buffer;
+  }
+
+  /** Reacquire a complete covering set in draw order, including duplicate slots.
+   * A stale key changes no LRU state. Call within a fresh draw working set. */
+  getCovering(keys: readonly string[]): GPUBuffer[] | undefined {
+    for (const key of keys) {
+      if (!this.resident.has(key)) return;
+    }
+    return keys.map(key => this.get(key)!);
   }
 
   use(key: string, buffer: GPUBuffer): void {

@@ -170,3 +170,44 @@ it('skips new admission for a draw exceeding either budget', () => {
   expect(retain.mock.calls).toEqual([[small]]);
   expect(retire).not.toHaveBeenCalled();
 });
+
+it('reacquires an ordered covering set with duplicate slots and moves it to the end of the same LRU', () => {
+  const retain = vi.fn(), retire = vi.fn();
+  const cache = new GeometryCache(24, 3, retain, retire);
+  const a = stream(8), b = stream(8), old = stream(8);
+  cache.beginDraw();
+  cache.use('a:8', a); cache.use('b:7', b); cache.use('old', old);
+  expect(cache.endDraw()).toBe(true);
+
+  cache.beginDraw();
+  expect(cache.getCovering(['a:8', 'b:7', 'a:8'])).toEqual([a, b, a]);
+  expect(cache.endDraw()).toBe(true);
+  expect(retain).toHaveBeenCalledTimes(3);
+
+  cache.beginDraw();
+  cache.use('new', stream(8));
+  expect(cache.endDraw()).toBe(true);
+  expect(retire.mock.calls).toEqual([[old]]);
+});
+
+it('misses a partially evicted covering set atomically without refreshing surviving entries', () => {
+  const retire = vi.fn();
+  const cache = new GeometryCache(24, 3, vi.fn(), retire);
+  const a = stream(8), b = stream(8), other = stream(8);
+  cache.beginDraw();
+  cache.use('b', b); cache.use('a', a); cache.use('other', other);
+  expect(cache.endDraw()).toBe(true);
+
+  cache.beginDraw();
+  cache.use('new', stream(8));
+  expect(cache.endDraw()).toBe(true);
+  expect(retire.mock.calls).toEqual([[b]]);
+
+  cache.beginDraw();
+  expect(cache.getCovering(['a', 'a', 'b'])).toBeUndefined();
+  cache.use('next', stream(8));
+  expect(cache.endDraw()).toBe(true);
+  expect(retire.mock.calls).toEqual([[b], [a]]);
+  cache.clear();
+  expect(cache.getCovering(['other'])).toBeUndefined();
+});

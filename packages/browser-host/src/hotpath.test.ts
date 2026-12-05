@@ -1173,3 +1173,114 @@ it('reuses sampled groups across RTT writes in place but invalidates replacement
   await host.dispose();
   expect(oldTexture.destroy).toHaveBeenCalledOnce();
 });
+
+it('elides group 0 across slow and fast draws but snapshots both offsets and respects clear and pass epochs', () => {
+  const { host, pass, encoder } = fixture();
+  const op = { ...operation(), program: { ...program(), fragmentUniformBufferSize: 16 },
+    attributes: [attribute()], fragmentUniforms: new Uint8Array(16) };
+  const offsets: number[][] = [];
+  pass.setBindGroup.mockImplementation((slot, _group, values) => {
+    if (slot === 0) offsets.push(Array.from(values ?? []));
+  });
+  host.draw(op);
+  host.draw({ ...op, fragmentUniformUnchanged: true });
+  host.draw({ ...op, state: { ...op.state }, fragmentUniformUnchanged: true }); // Slow path, same pipeline.
+  host.draw({ ...op, fragmentUniformUnchanged: true });
+  expect(offsets).toEqual([[0, 0]]);
+
+  const next = new Uint8Array(16).fill(9);
+  host.draw({ ...op, vertexUniforms: next, fragmentUniformUnchanged: true });
+  host.draw({ ...op, vertexUniforms: next, fragmentUniforms: next });
+  host.draw({ ...op, vertexUniforms: next, fragmentUniforms: next, fragmentUniformUnchanged: true });
+  host.draw({ ...op, fragmentUniforms: next,
+    state: { ...op.state, viewport: [4, 0, 4, 4] } }); // A clipped operation did not stage its bytes.
+  host.draw({ ...op, vertexUniforms: next, fragmentUniforms: next, fragmentUniformUnchanged: true });
+  expect(offsets).toEqual([[0, 0], [256, 0], [256, 256], [256, 512]]);
+
+  host.clear(op.target, op.state, GL.COLOR_BUFFER_BIT, [0, 0, 1, 1], 1);
+  host.draw({ ...op, vertexUniforms: next, fragmentUniforms: next, fragmentUniformUnchanged: true });
+  expect(offsets.slice(-2)).toEqual([[0], [256, 512]]);
+  expect(encoder.beginRenderPass).toHaveBeenCalledOnce();
+
+  host['endPass']();
+  host.draw({ ...op, vertexUniforms: next, fragmentUniforms: next, fragmentUniformUnchanged: true });
+  expect(offsets.at(-1)).toEqual([256, 512]);
+  expect(encoder.beginRenderPass).toHaveBeenCalledTimes(2);
+  host.flush();
+  host.flush();
+  host.draw(op);
+  expect(offsets.at(-1)).toEqual([0, 0]);
+});
+
+it('uses one slot-0 bind and one 16-byte vertex upload for 256 ordinary rows, including fallback rows', () => {
+  const { host, device, pass } = fixture(true, undefined, { mode: 'ordinary' });
+  const op = { ...operation(), attributes: [attribute()] };
+  const inputs = new Uint8Array(16).fill(8);
+  host.draw(op);
+  host.flush(); // Warm the driver, vertex and present resources.
+  device.queue.writeBuffer.mockClear();
+  pass.setBindGroup.mockClear();
+  pass.draw.mockClear();
+  const before = host.stats.uploadedBytes;
+  for (let row = 0; row < 128; row++) {
+    const bytes = row % 2 ? inputs : inputs.slice();
+    host.drawRun({ ...op, vertexUniforms: bytes }, bytes, 16, 1);
+    bytes.fill(0xff);
+    inputs.fill(8);
+  }
+  expect(pass.draw.mock.calls).toHaveLength(256);
+  expect(pass.setBindGroup.mock.calls.filter(([slot]) => slot === 0)).toHaveLength(1);
+  host.flush();
+  expect(host.stats.uploadedBytes - before).toBe(16);
+  const [[, , write, , count]] = device.queue.writeBuffer.mock.calls;
+  expect(count).toBe(16);
+  expect(Array.from((write as Uint8Array).subarray(0, 16))).toEqual(Array(16).fill(8));
+});
+
+it('recovers the shortest warm capacity after clear, including duplicates, without a second owning cache', async () => {
+  const { host, device, pass } = fixture();
+  const op = operation();
+  const a = attribute(), b = { ...attribute('short', 7), location: 2 };
+  const attributes = [a, { ...a, location: 1 }, b];
+  const draw = (first: number, end: number, input = attributes) =>
+    host.draw({ ...op, attributes: input, first, count: end - first, vertexCount: end });
+  draw(0, 3);
+  draw(3, 6);
+  const grown = host['residentGeometry']!;
+  expect(grown).toMatchObject({ capacityVertices: 7 });
+  expect(grown.vertexBuffers[0]).toBe(grown.vertexBuffers[1]);
+  host.flush();
+  host.clear(op.target, op.state, GL.COLOR_BUFFER_BIT, [0, 0, 0, 1], 1);
+  device.createBuffer.mockClear();
+  pass.setVertexBuffer.mockClear();
+  const get = vi.spyOn(host['geometryCache'], 'getCovering');
+  draw(0, 3);
+  draw(3, 6);
+  draw(6, 7);
+  expect(get).toHaveBeenCalledOnce();
+  expect(host['residentGeometry']).toMatchObject({ capacityVertices: 7, vertexBuffers: grown.vertexBuffers });
+  expect(pass.setVertexBuffer).toHaveBeenCalledTimes(3);
+  expect(device.createBuffer).not.toHaveBeenCalled();
+
+  for (const changed of [{ ...b, location: 3 }, { ...b, bufferVersion: 'new' },
+    { ...b, type: GL.SHORT, normalized: true }, { ...b, offset: 4 }, { ...b, stride: 8 },
+    { ...b, bufferVersion: undefined, data: null }, { ...b, data: new Uint8Array(8) }]) {
+    host.clear(op.target, op.state, GL.COLOR_BUFFER_BIT, [0, 0, 0, 1], 1);
+    draw(0, 3, [a, attributes[1]!, changed]);
+    expect(host['residentGeometry']).not.toMatchObject({ capacityVertices: 7 });
+  }
+  expect(get).toHaveBeenCalledOnce();
+
+  // Evict both warmed keys with distinct versions. No owner besides the
+  // cache may keep the old GPU buffers alive after the queued fence.
+  for (let i = 0; i < 512; i++) draw(0, 3, [attribute(`evict-${i}`)]);
+  host.flush();
+  await host['completion'].observe();
+  expect(grown.vertexBuffers[0]!.destroy).toHaveBeenCalledOnce();
+  host.clear(op.target, op.state, GL.COLOR_BUFFER_BIT, [0, 0, 0, 1], 1);
+  draw(0, 3);
+  expect(get).toHaveBeenCalledTimes(2);
+  expect(get.mock.results[1]!.value).toBeUndefined();
+  expect(host['coveringGeometry']).toBeNull();
+  expect(host['residentGeometry']?.vertexBuffers[0]).not.toBe(grown.vertexBuffers[0]);
+});

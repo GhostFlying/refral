@@ -5,7 +5,7 @@ import type { TextureVersion } from './resources.js';
 export interface DrawingSurface {
   readonly width: number;
   readonly height: number;
-  /** Replay preceding draws before an observed canvas resize. Poll before queuing or replaying draws. */
+  /** Replay preceding draws before an observed canvas resize. Check synchronously before queuing or replaying draws. */
   bindResizeBarrier?(replay: () => void): () => void;
   /** Consume a synchronous batch reply after the resize barrier has already been polled. */
   runBatchReplay?<T>(consume: () => T): T;

@@ -7,6 +7,8 @@ export interface DrawingSurface {
   readonly height: number;
   /** Replay preceding draws before an observed canvas resize. Poll before queuing or replaying draws. */
   bindResizeBarrier?(replay: () => void): () => void;
+  /** Consume a synchronous batch reply after the resize barrier has already been polled. */
+  runBatchReplay?<T>(consume: () => T): T;
 }
 export interface ContextAttributes {
   alpha?: boolean;
@@ -193,6 +195,7 @@ export interface DrawOperation {
   program: LinkedProgram;
   mode: DrawMode;
   target: TargetSnapshot;
+  /** The raster snapshot and ordered attribute/texture descriptors are immutable after dispatch. */
   state: RasterState;
   attributes: AttributeSnapshot[];
   vertexCount: number;

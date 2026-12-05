@@ -179,15 +179,19 @@ export function createCommandBatch(exports: WebAssembly.Exports,
         const reply = memory((output as () => number)(), length).slice();
         const reader = new Reader(reply, true);
         const previous: BatchDrawReferences = { supported };
-        for (let kind; (kind = reader.nextRecord()) !== undefined;) {
-          if (kind === 5) {
-            const callback = acknowledgments?.[acknowledged++];
-            if (!callback || reader.remaining !== 4) throw new Error('Invalid Rust VAO acknowledgment.');
-            callback(reader.u32() === 1);
-          } else {
-            apply(kind, reader, previous);
+        const consume = () => {
+          for (let kind; (kind = reader.nextRecord()) !== undefined;) {
+            if (kind === 5) {
+              const callback = acknowledgments?.[acknowledged++];
+              if (!callback || reader.remaining !== 4) throw new Error('Invalid Rust VAO acknowledgment.');
+              callback(reader.u32() === 1);
+            } else {
+              apply(kind, reader, previous);
+            }
           }
-        }
+        };
+        if (surface.runBatchReplay) surface.runBatchReplay(consume);
+        else consume();
       }
       if (acknowledged !== (acknowledgments?.length ?? 0)) throw new Error('Missing Rust VAO acknowledgment.');
     } finally {

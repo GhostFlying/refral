@@ -85,3 +85,41 @@ it('rolls pages using the single active binding and restarts after upload', () =
   expect(arena.stage(layout, bytes, null).group).toBe(first.group);
   expect(allocate).toHaveBeenCalledTimes(2);
 });
+
+it('binds reusable offsets immediately without changing stage value semantics or page retention', () => {
+  const { arena, allocate, createBindGroup } = fixture();
+  const single = {} as GPUBindGroupLayout, dual = {} as GPUBindGroupLayout;
+  const small = new Uint8Array([9, 8, 7]);
+  const large = new Uint8Array(65536).fill(0xff);
+  const seen: { group: GPUBindGroup; offsets: number[]; scratch: Uint32Array }[] = [];
+  const pass = { setBindGroup(slot: number, group: GPUBindGroup, scratch: Uint32Array, start: number, length: number) {
+    expect(slot).toBe(0);
+    expect(start).toBe(0);
+    expect(length).toBe(scratch.length);
+    seen.push({ group, offsets: Array.from(scratch), scratch });
+  } } as unknown as GPURenderPassEncoder;
+  const first = arena.stage(single, small, null);
+  arena.stageBind(pass, single, small, null);
+  const second = arena.stage(dual, large, large);
+  for (let i = 0; i < 4; i++) arena.stageBind(pass, dual, large, large);
+  expect(first.offsets).toEqual([0]);
+  expect(second.offsets).toEqual([512, 66048]);
+  expect(seen.map(call => call.offsets)).toEqual([[256], [0, 65536], [131072, 196608], [0, 65536], [131072, 196608]]);
+  expect(seen[0]!.group).toBe(first.group);
+  expect(seen[1]!.group).toBe(seen[2]!.group);
+  expect(seen[1]!.group).not.toBe(seen[3]!.group);
+  expect(seen[1]!.scratch).toBe(seen[4]!.scratch);
+  expect(createBindGroup).toHaveBeenCalledTimes(4);
+  const writes = vi.fn(), retire = vi.fn();
+  arena.upload(writes, retire);
+  expect(writes.mock.calls.map(call => call[2])).toEqual([131584, 262144, 262144]);
+  expect(retire).toHaveBeenCalledExactlyOnceWith(allocate.mock.results[2]!.value);
+  arena.stageBind(pass, single, small, null);
+  expect(seen[5]).toMatchObject({ group: first.group, offsets: [0] });
+  expect(seen[5]!.scratch).toBe(seen[0]!.scratch);
+  arena.upload((_buffer, data, length) => {
+    expect(length).toBe(4);
+    expect(Array.from(data.subarray(0, 4))).toEqual([9, 8, 7, 0]);
+  }, retire);
+  expect(allocate).toHaveBeenCalledTimes(3);
+});

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ExecutionResources, GL, createRasterState } from '@refral/core-api';
-import type { DrawOperation, LinkedProgram, TargetSnapshot, TextureParameters, TextureStorage, TextureVersion } from '@refral/core-api';
+import type { AttributeSnapshot, DrawOperation, LinkedProgram, TargetSnapshot, TextureParameters, TextureStorage,
+  TextureVersion } from '@refral/core-api';
 import { BrowserHost } from './index.js';
 
 const parameters: TextureParameters = { minFilter: GL.NEAREST, magFilter: GL.NEAREST,
@@ -20,17 +21,17 @@ const operation = (color: TextureStorage | null = null): DrawOperation => ({
 });
 
 beforeEach(() => {
-  vi.stubGlobal('GPUBufferUsage', { UNIFORM: 64, COPY_DST: 8, COPY_SRC: 4 });
+  vi.stubGlobal('GPUBufferUsage', { UNIFORM: 64, VERTEX: 32, INDEX: 16, COPY_DST: 8, COPY_SRC: 4 });
   vi.stubGlobal('GPUTextureUsage', { RENDER_ATTACHMENT: 16 });
   vi.stubGlobal('GPUShaderStage', { VERTEX: 1, FRAGMENT: 2 });
   vi.stubGlobal('navigator', { userAgent: 'host unit test' });
 });
 afterEach(() => vi.unstubAllGlobals());
 
-function fixture(float32Filterable = true) {
+function fixture(float32Filterable = true, canvas: object = { width: 4, height: 4 }) {
   const pass = {
     end: vi.fn(), setPipeline: vi.fn(), setViewport: vi.fn(), setScissorRect: vi.fn(), setBlendConstant: vi.fn(),
-    setBindGroup: vi.fn(), draw: vi.fn(),
+    setBindGroup: vi.fn(), setVertexBuffer: vi.fn(), setIndexBuffer: vi.fn(), draw: vi.fn(), drawIndexed: vi.fn(),
   };
   const encoder = {
     beginRenderPass: vi.fn(() => pass), copyTextureToTexture: vi.fn(), copyBufferToTexture: vi.fn(), finish: vi.fn(),
@@ -56,10 +57,243 @@ function fixture(float32Filterable = true) {
   const context = { configure: vi.fn(), unconfigure: vi.fn(), getCurrentTexture: vi.fn(() =>
     texture({ size: { width: 4, height: 4 }, format: 'bgra8unorm', usage: 16 })) };
   const MockHost = BrowserHost as unknown as new (...args: unknown[]) => BrowserHost;
-  const host = new MockHost({ width: 4, height: 4 }, device, context, 'bgra8unorm',
+  const host = new MockHost(canvas, device, context, 'bgra8unorm',
     { info: {}, features: new Set() }, true, false, false, true, null);
   return { host, device, pass, encoder, createBindGroup, hasFeature };
 }
+
+function attribute(bufferVersion = 'v1', vertices = 64): AttributeSnapshot {
+  return { location: 0, shaderType: GL.FLOAT, type: GL.FLOAT, size: 1, offset: 0, stride: 0,
+    normalized: false, data: new Uint8Array(vertices * 4), bufferVersion, constant: [0, 0, 0, 1] };
+}
+
+it('hits packed capacity without cache access and advances contiguous growth through both hit paths', () => {
+  const { host, pass } = fixture();
+  const op = { ...operation(), attributes: [attribute()] };
+  const plan = vi.spyOn(host['vertexPrefixes'], 'plan');
+  const get = vi.spyOn(host['geometryCache'], 'get');
+  const geometry = vi.spyOn(host as unknown as { drawGeometry: typeof host['drawGeometry'] }, 'drawGeometry');
+  const resident = () => host['residentGeometry'];
+  // Change raster identity for the first capacity hit, exercising the resident
+  // geometry path independently of the later uniform-only hits.
+  const raster = { ...op.state };
+  let first = 0;
+  function advance(end: number, state = raster) {
+    host.draw({ ...op, state, first, count: end - first, vertexCount: end });
+    first = end;
+  }
+  advance(3, op.state);
+  advance(6, op.state);
+  expect(resident()).toMatchObject({ kind: 'array', capacityVertices: 8 });
+  advance(8);
+  expect([geometry.mock.calls.length, plan.mock.calls.length, get.mock.calls.length]).toEqual([3, 2, 2]);
+  advance(9);
+  expect(resident()).toMatchObject({ kind: 'array', capacityVertices: 16 });
+  for (const end of [12, 15, 16]) advance(end);
+  expect([geometry.mock.calls.length, plan.mock.calls.length, get.mock.calls.length]).toEqual([4, 3, 3]);
+  advance(19);
+  expect(resident()).toMatchObject({ kind: 'array', capacityVertices: 32 });
+  advance(32);
+  expect([geometry.mock.calls.length, plan.mock.calls.length, get.mock.calls.length]).toEqual([5, 4, 4]);
+  advance(33);
+  expect(resident()).toMatchObject({ kind: 'array', capacityVertices: 64 });
+  expect(pass.draw.mock.calls).toEqual([[3, 1, 0], [3, 1, 3], [2, 1, 6], [1, 1, 8], [3, 1, 9], [3, 1, 12],
+    [1, 1, 15], [3, 1, 16], [13, 1, 19], [1, 1, 32]]);
+});
+
+it('uses the shortest stream capacity and rejects changed versions, formats and sparse misses', () => {
+  const { host } = fixture();
+  const op = operation();
+  const draw = (attributes: AttributeSnapshot[], first: number, vertexCount: number) =>
+    host.draw({ ...op, attributes, first, vertexCount, count: vertexCount - first });
+  const a = attribute(), b = { ...attribute('b1', 7), location: 1 };
+  draw([a, b], 0, 3);
+  draw([a, b], 3, 6);
+  const grown = host['residentGeometry'];
+  expect(grown).toMatchObject({ capacityVertices: 7 });
+  draw([a, b], 6, 7);
+  expect(host['residentGeometry']).toBe(grown);
+  const newVersion = { ...a, bufferVersion: 'v2' };
+  draw([newVersion, b], 0, 7);
+  const exact = host['residentGeometry'];
+  expect(exact).toMatchObject({ capacityVertices: 7 });
+  expect(exact?.vertexBuffers[0]).not.toBe(grown?.vertexBuffers[0]);
+  const newFormat = { ...newVersion, type: GL.SHORT, stride: 4, normalized: true };
+  draw([newFormat, b], 0, 7);
+  expect(host['residentGeometry']?.vertexBuffers[0]).not.toBe(exact?.vertexBuffers[0]);
+  draw([newFormat], 12, 15);
+  expect(host['residentGeometry']).toBeNull();
+  draw([newFormat], 12, 15);
+  expect(host['residentGeometry']).toMatchObject({ capacityVertices: 15 });
+  draw([{ ...newFormat, bufferVersion: undefined }], 12, 15);
+  expect(host['residentGeometry']).toBeNull();
+  draw([{ ...newFormat, bufferVersion: undefined, data: null }], 12, 15);
+  expect(host['lastPassDraw']).toBeNull();
+});
+
+it('drops the resident set before an incompatible working set can evict its buffers', async () => {
+  const { host } = fixture();
+  const op = { ...operation(), attributes: [attribute()] };
+  host.draw(op);
+  host.draw(op);
+  const original = host['residentGeometry']!.vertexBuffers[0]!;
+  // One entry per stream, so 512 distinct streams after v1 must evict it.
+  for (let i = 2; i <= 513; i++) host.draw({ ...op, attributes: [attribute(`v${i}`)] });
+  expect(original.destroy).not.toHaveBeenCalled();
+  host.flush();
+  await host['completion'].observe();
+  expect(original.destroy).toHaveBeenCalledOnce();
+  host.draw(op);
+  expect(host['residentGeometry']!.vertexBuffers[0]).not.toBe(original);
+  await host.dispose();
+  expect(host['residentGeometry']).toBeNull();
+  expect(host['lastPassDraw']).toBeNull();
+});
+
+it('restores the draw pipeline after a same-pass clear and does not reuse across end or flush', () => {
+  const { host, pass, encoder } = fixture();
+  const op = { ...operation(), attributes: [attribute()] };
+  host.draw(op);
+  host.draw(op);
+  const slow = vi.spyOn(host as unknown as { programResources: typeof host['programResources'] }, 'programResources');
+  const resources = vi.spyOn(host as unknown as { sampledGroup: typeof host['sampledGroup'] }, 'sampledGroup');
+  const draws = pass.draw.mock.calls.length;
+  const calls = [pass.setPipeline, pass.setViewport, pass.setScissorRect, pass.setVertexBuffer, pass.setBindGroup]
+    .map(mock => mock.mock.calls.length);
+  host.draw({ ...op, attributes: op.attributes.map(a => ({ ...a })), vertexUniforms: new Uint8Array(16).fill(7) });
+  expect(slow).not.toHaveBeenCalled();
+  expect(resources).not.toHaveBeenCalled();
+  expect(pass.draw).toHaveBeenCalledTimes(draws + 1);
+  expect([pass.setPipeline, pass.setViewport, pass.setScissorRect, pass.setVertexBuffer, pass.setBindGroup]
+    .map(mock => mock.mock.calls.length)).toEqual([...calls.slice(0, 4), calls[4]! + 1]);
+  expect(pass.setBindGroup.mock.lastCall?.[0]).toBe(0);
+
+  const pipeline = pass.setPipeline.mock.lastCall?.[0];
+  host.clear(op.target, op.state, GL.COLOR_BUFFER_BIT, [1, 0, 0, 1], 1);
+  expect(host['lastPassDraw']).toBeNull();
+  expect(host['residentGeometry']).toBeNull();
+  expect(pass.setPipeline.mock.lastCall?.[0]).not.toBe(pipeline);
+  host.draw(op);
+  expect(slow).toHaveBeenCalledOnce();
+  expect(pass.setPipeline.mock.lastCall?.[0]).toBe(pipeline);
+  expect(encoder.beginRenderPass).toHaveBeenCalledOnce();
+
+  host['endPass']();
+  expect(host['lastPassDraw']).toBeNull();
+  host.draw(op);
+  expect(slow).toHaveBeenCalledTimes(2);
+  host.flush();
+  expect(host['lastPassDraw']).toBeNull();
+  host.draw(op);
+  expect(slow).toHaveBeenCalledTimes(3);
+});
+
+it('reuses only the identical indexed range, raster, executable, mode and vertex layout', () => {
+  const { host, pass } = fixture();
+  let op: DrawOperation = { ...operation(), attributes: [attribute()], indices: {
+    data: new Uint8Array([0, 1, 2, 0, 1, 2]), bufferVersion: 'i1', offset: 0, type: GL.UNSIGNED_BYTE,
+  } };
+  host.draw(op);
+  host.draw(op);
+  const slow = vi.spyOn(host as unknown as { programResources: typeof host['programResources'] }, 'programResources');
+  host.draw({ ...op, indices: { ...op.indices! } });
+  expect(slow).not.toHaveBeenCalled();
+  expect(pass.drawIndexed.mock.lastCall).toEqual([3, 1, 0]);
+  const changes: Partial<DrawOperation>[] = [
+    { indices: { ...op.indices!, offset: 3 } },
+    { count: 2 },
+    { indices: { ...op.indices!, type: GL.UNSIGNED_SHORT, offset: 0 } },
+    { indices: { ...op.indices!, bufferVersion: 'i2' } },
+    { state: { ...op.state, scissorTest: true } },
+    { program: program() },
+    { attributes: [{ ...op.attributes[0]!, location: 1 }] },
+    { mode: GL.TRIANGLE_STRIP },
+    { target: { ...op.target, width: 5 } },
+    { indices: null },
+  ];
+  for (const change of changes) {
+    slow.mockClear();
+    op = { ...op, ...change };
+    host.draw(op);
+    expect(slow).toHaveBeenCalledOnce();
+  }
+});
+
+it('does not reuse a sampled pass across ordered FBO writes, epoch changes, replacement or retirement', () => {
+  const { host, encoder } = fixture();
+  const resources = new ExecutionResources(1, host);
+  const version: TextureVersion = { texture: { kind: 'texture', contextId: 1, slot: 1, generation: 1 },
+    level: 1, storageGeneration: 1, contentVersion: 1 };
+  resources.apply({ kind: 'define-texture', version, width: 2, height: 2, data: new Uint8Array(16) });
+  const level = resources.texture(version);
+  const images = [storage(), level];
+  const op = { ...operation(), attributes: [attribute()],
+    program: program([{ name: 'tex', type: GL.SAMPLER_2D, size: 1, samplerBinding: 0, textureBinding: 1 }]),
+    textures: [{ storage: null, parameters, mipImages: images }] };
+  host.draw(op);
+  host.draw(op);
+  const sample = vi.spyOn(host as unknown as { sampledGroup: typeof host['sampledGroup'] }, 'sampledGroup');
+  host.draw({ ...op, textures: [{ ...op.textures[0]!, parameters: { ...parameters }, mipImages: [...images] }] });
+  expect(sample).not.toHaveBeenCalled();
+
+  const fbo = operation(level);
+  host.clear(fbo.target, fbo.state, GL.COLOR_BUFFER_BIT, [1, 0, 0, 1], 1);
+  const next = { ...version, contentVersion: 2 };
+  resources.apply({ kind: 'write-texture', previous: version, version: next });
+  host.draw(op);
+  expect(sample).toHaveBeenCalledOnce();
+  expect(encoder.copyTextureToTexture).toHaveBeenCalledTimes(4);
+
+  host.draw({ ...op, textures: [{ ...op.textures[0]!, parameters: { ...parameters, wrapT: GL.REPEAT } }] });
+  expect(sample).toHaveBeenCalledTimes(2);
+  // The epoch itself guards the shortcut even if no pass binding was changed.
+  host['textureWriteEpoch']++;
+  host.draw({ ...op, textures: [{ ...op.textures[0]!, parameters: { ...parameters, wrapT: GL.REPEAT } }] });
+  expect(sample).toHaveBeenCalledTimes(3);
+  expect(host['lastPassDraw']).not.toBeNull();
+  host.replaceStorage(null, storage());
+  expect(host['lastPassDraw']).toBeNull();
+  host.draw(op);
+  expect(host['lastPassDraw']).not.toBeNull();
+  host.retireStorage(level);
+  expect(host['lastPassDraw']).toBeNull();
+});
+
+it('suppresses only replayed target polls, including nested replay and resize barriers', () => {
+  const takeRecords = vi.fn<() => MutationRecord[]>(() => []);
+  vi.stubGlobal('MutationObserver', class {
+    takeRecords = takeRecords;
+    observe = vi.fn();
+  });
+  const canvas = { width: 4, height: 4, ownerDocument: { timeline: { currentTime: null } }, isConnected: false,
+    getAttribute: () => '4' };
+  const { host } = fixture(true, canvas);
+  const op = operation();
+  const replay = host.surface.runBatchReplay!;
+  const poll = host.surface.bindResizeBarrier!(() => {
+    // Replay before a same-size republication, while the resize barrier is active.
+    host.draw(op);
+  });
+  host.draw(op); // JS draws go directly to the host, outside the Rust scope.
+  expect(takeRecords).toHaveBeenCalledTimes(1);
+  poll();
+  replay(() => {
+    host.draw(op);
+    poll(); // A nested drain still polls before consuming its own reply.
+    expect(() => replay(() => {
+      host.draw(op);
+      throw new Error('nested reply failed');
+    })).toThrow('nested reply failed');
+    host.draw(op);
+  });
+  expect(takeRecords).toHaveBeenCalledTimes(3);
+  takeRecords.mockReturnValueOnce([{ attributeName: 'width', oldValue: '4' } as MutationRecord]);
+  poll();
+  expect(takeRecords).toHaveBeenCalledTimes(4);
+  host.draw(op);
+  expect(takeRecords).toHaveBeenCalledTimes(5);
+  expect(host.stats.draws).toBe(6);
+});
 
 it('skips the mip scan on identical snapshots and refreshes identity and epoch on a version match', () => {
   const { host, encoder } = fixture();

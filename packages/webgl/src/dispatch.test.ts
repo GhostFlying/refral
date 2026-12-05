@@ -32,6 +32,9 @@ afterEach(() => {
 });
 
 it('normalizes public draw and pointer arguments once before GL validation', async () => {
+  // A generation captures the fixed entries as it is created.
+  const arrays = vi.spyOn(JsDrawingCore.prototype, 'drawArrays');
+  const elements = vi.spyOn(JsDrawingCore.prototype, 'drawElements');
   const { factory, gl } = await setup();
   const invoke = vi.spyOn(JsDrawingCore.prototype, 'invoke');
   try {
@@ -41,24 +44,25 @@ it('normalizes public draw and pointer arguments once before GL validation', asy
     }) as unknown as number;
     gl.drawArrays(input('mode', 2 ** 32 + GL.TRIANGLES), input('first', 2 ** 32), input('count', 3.9));
     expect(order.splice(0)).toEqual(['mode', 'first', 'count']);
-    expect(invoke).toHaveBeenLastCalledWith('drawArrays', [GL.TRIANGLES, 0, 3]);
+    expect(arrays).toHaveBeenCalledExactlyOnceWith(GL.TRIANGLES, 0, 3);
+    expect(invoke).not.toHaveBeenCalled();
     expect(gl.getError()).toBe(GL.INVALID_OPERATION); // No current program.
 
     const bigInt = vi.fn(BigInt);
     vi.stubGlobal('BigInt', Object.assign(bigInt, { asIntN: BigInt.asIntN }));
     gl.drawElements(input('mode', GL.TRIANGLES), input('count', 3), input('type', GL.UNSIGNED_SHORT), input('offset', 0.9));
     expect(order.splice(0)).toEqual(['mode', 'count', 'type', 'offset']);
-    expect(invoke).toHaveBeenLastCalledWith('drawElements', [GL.TRIANGLES, 3, GL.UNSIGNED_SHORT, 0]);
+    expect(elements).toHaveBeenCalledExactlyOnceWith(GL.TRIANGLES, 3, GL.UNSIGNED_SHORT, 0);
     expect(bigInt).not.toHaveBeenCalled();
     expect(gl.getError()).toBe(GL.INVALID_OPERATION); // No element buffer.
     gl.drawElements(GL.TRIANGLES, 3, GL.UNSIGNED_SHORT, -0.9);
-    const offset = invoke.mock.lastCall![1][3];
+    const offset = elements.mock.lastCall![3];
     expect(Object.is(offset, 0)).toBe(true);
     expect(bigInt).not.toHaveBeenCalled();
     expect(gl.getError()).toBe(GL.INVALID_OPERATION);
 
     gl.drawElements(GL.TRIANGLES, 3, GL.UNSIGNED_SHORT, 2 ** 63);
-    expect(invoke).toHaveBeenLastCalledWith('drawElements', [GL.TRIANGLES, 3, GL.UNSIGNED_SHORT, -(2 ** 63)]);
+    expect(elements).toHaveBeenLastCalledWith(GL.TRIANGLES, 3, GL.UNSIGNED_SHORT, -(2 ** 63));
     expect(bigInt).toHaveBeenCalledTimes(1);
     expect(gl.getError()).toBe(GL.INVALID_VALUE);
     bigInt.mockClear();
@@ -79,6 +83,8 @@ it('normalizes public draw and pointer arguments once before GL validation', asy
     expect(gl.getVertexAttribOffset(0, GL.VERTEX_ATTRIB_ARRAY_POINTER)).toBe(12);
 
     invoke.mockClear();
+    arrays.mockClear();
+    elements.mockClear();
     const bad = 1n as unknown as number;
     expect(() => gl.drawArrays(GL.TRIANGLES, bad, 3)).toThrow(TypeError);
     expect(() => gl.drawElements(GL.TRIANGLES, 3, GL.UNSIGNED_SHORT, bad)).toThrow(TypeError);
@@ -93,6 +99,8 @@ it('normalizes public draw and pointer arguments once before GL validation', asy
       expect(() => Reflect.apply(gl.bindTexture, receiver, [poison, null])).toThrow(TypeError);
     }
     expect(invoke).not.toHaveBeenCalled();
+    expect(arrays).not.toHaveBeenCalled();
+    expect(elements).not.toHaveBeenCalled();
     expect(gl.getError()).toBe(GL.NO_ERROR);
     expect(gl.getVertexAttribOffset(0, GL.VERTEX_ATTRIB_ARRAY_POINTER)).toBe(12);
   } finally { await factory.dispose(); }

@@ -903,3 +903,83 @@ describe("JS hot uniform setters", () => {
     expect(vertex.getFloat32(16, true)).toBe(-0);
   });
 });
+
+it.each([true, false])("retains logical handle and draw semantics with typed dispatch = %s", typed => {
+  const { core, host } = createContext([], {
+    uniforms: [
+      { name: "scalar", type: GL.FLOAT, size: 1, vertexOffset: 0, fragmentOffset: null, arrayStride: 0, matrixStride: 0 },
+      { name: "vec", type: GL.FLOAT_VEC3, size: 1, vertexOffset: 16, fragmentOffset: 0, arrayStride: 0, matrixStride: 0 },
+    ],
+    vertexUniformBufferSize: 32, fragmentUniformBufferSize: 16,
+  });
+  const foreign = createContext();
+  try {
+    const { program, vertex } = createLinkedProgram(core);
+    const other = createLinkedProgram(foreign.core);
+    const foreignLoc = foreign.core.invoke("getUniformLocation", [other.program, "u_color"]) as UniformLocationHandle;
+    const uniform = (name: string) => core.invoke("getUniformLocation", [program, name]) as UniformLocationHandle;
+    const setScalar = (location: UniformLocationHandle, value: number) => typed
+      ? core.uniform1f!(location, value) : core.invoke("uniform1f", [location, value]);
+    const setVec = (location: UniformLocationHandle, value: Float32Array) => typed
+      ? core.uniform3fv!(location, value) : core.invoke("uniform3fv", [location, value]);
+    const arrays = () => typed ? core.drawArrays!(GL.TRIANGLES, 0, 3) : core.invoke("drawArrays", [GL.TRIANGLES, 0, 3]);
+    const elements = (offset: number) => typed ? core.drawElements!(GL.TRIANGLES, 3, GL.UNSIGNED_BYTE, offset)
+      : core.invoke("drawElements", [GL.TRIANGLES, 3, GL.UNSIGNED_BYTE, offset]);
+
+    core.invoke("useProgram", [program]);
+    const value = uniform("scalar");
+    const vec = uniform("vec");
+    const values = new Float32Array([-0, 0.25, Infinity]);
+    setScalar({ ...value }, -0); // Structural and canonical handles use the same validity rules.
+    setVec(vec, values);
+    values.fill(0);
+    arrays();
+    expect(core.invoke("getUniform", [program, vec])).toEqual(new Float32Array([-0, 0.25, Infinity]));
+    expect(core.invoke("getUniform", [program, value])).toBe(-0);
+    expect(core.getError()).toBe(GL.NO_ERROR);
+
+    setVec(foreignLoc, values);
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    const indices = core.createBuffer()!;
+    core.bindBuffer(GL.ELEMENT_ARRAY_BUFFER, indices);
+    core.bufferData(GL.ELEMENT_ARRAY_BUFFER, new Uint8Array([0, 1, 2]), GL.STATIC_DRAW);
+    elements(-0x1_0000_0000);
+    expect(core.getError()).toBe(GL.INVALID_VALUE);
+    elements(0x1_0000_0000);
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+
+    core.invoke("shaderSource", [vertex, "compile-failure"]);
+    core.invoke("compileShader", [vertex]);
+    core.invoke("linkProgram", [program]);
+    setVec(vec, values);
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    arrays();
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    core.invoke("shaderSource", [vertex, "vertex"]);
+    core.invoke("compileShader", [vertex]);
+    core.invoke("linkProgram", [program]);
+    const relinked = uniform("vec");
+    expect(core.invoke("getUniform", [program, relinked])).toEqual(new Float32Array(3));
+    setVec({ ...vec }, values);
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    core.invoke("deleteProgram", [program]);
+    setVec({ ...relinked }, new Float32Array([1, 2, 3]));
+    elements(0);
+    expect(core.getError()).toBe(GL.NO_ERROR);
+    expect(host.draw.mock.calls.map(([draw]) => [...new Float32Array(draw.fragmentUniforms.buffer,
+      draw.fragmentUniforms.byteOffset, 3)])).toEqual([[-0, 0.25, Infinity], [1, 2, 3]]);
+    core.invoke("useProgram", [null]);
+    setVec(relinked, values);
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+
+    core.markLost();
+    expect(core.getError()).toBe(GL.CONTEXT_LOST_WEBGL);
+    setVec(relinked, values);
+    arrays();
+    expect(core.getError()).toBe(GL.NO_ERROR);
+    expect(host.draw).toHaveBeenCalledTimes(2);
+  } finally {
+    core.dispose();
+    foreign.core.dispose();
+  }
+});

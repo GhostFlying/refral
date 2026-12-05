@@ -27,9 +27,16 @@ export function interfaceRecord(prototype: object, values: unknown): object | nu
 }
 
 export type ContextMethods = Record<string, (args: unknown[]) => unknown>;
+export interface ContextSubmission {
+  uniform1f(length: number, location: unknown, x: unknown): unknown;
+  uniform3fv(length: number, location: unknown, values: unknown): unknown;
+  drawArrays(length: number, mode: unknown, first: unknown, count: unknown): unknown;
+  drawElements(length: number, mode: unknown, count: unknown, type: unknown, offset: unknown): unknown;
+}
 export interface ContextDispatch {
   // Replaced on restoration. Prototype methods always use the receiver's live generation.
   methods: ContextMethods;
+  submission?: ContextSubmission;
   fallback(name: string, args: unknown[]): unknown;
   queryResult?(name: string, value: unknown): unknown;
 }
@@ -37,12 +44,52 @@ const receivers = new WeakMap<object, ContextDispatch>();
 const contextPrototypes = new WeakMap<object, { prototype: object; hidden: Set<string> }>();
 const attributes = ['canvas', 'drawingBufferWidth', 'drawingBufferHeight', 'drawingBufferFormat', 'drawingBufferColorSpace'];
 
-function invokeContext(receiver: object, name: string, args: unknown[]): unknown {
+function contextDispatch(receiver: object): ContextDispatch {
   const dispatch = receivers.get(receiver);
   if (!dispatch) throw new TypeError('Expected a Refral WebGL context receiver.');
-  const method = dispatch.methods[name];
-  const result = method ? method(args) : dispatch.fallback(name, args);
+  return dispatch;
+}
+
+function adaptResult(dispatch: ContextDispatch, name: string, result: unknown): unknown {
   return dispatch.queryResult ? dispatch.queryResult(name, result) : result;
+}
+
+function invokeDispatch(dispatch: ContextDispatch, name: string, args: unknown[]): unknown {
+  const method = dispatch.methods[name];
+  return adaptResult(dispatch, name, method ? method(args) : dispatch.fallback(name, args));
+}
+
+function invokeContext(receiver: object, name: string, args: unknown[]): unknown {
+  return invokeDispatch(contextDispatch(receiver), name, args);
+}
+
+function createFixedOperations() {
+  return {
+    uniform1f(this: object, location: unknown, x: unknown) {
+      const dispatch = contextDispatch(this);
+      const submission = dispatch.submission;
+      if (!submission) return invokeDispatch(dispatch, 'uniform1f', Array.from(arguments));
+      return adaptResult(dispatch, 'uniform1f', submission.uniform1f(arguments.length, location, x));
+    },
+    uniform3fv(this: object, location: unknown, values: unknown) {
+      const dispatch = contextDispatch(this);
+      const submission = dispatch.submission;
+      if (!submission) return invokeDispatch(dispatch, 'uniform3fv', Array.from(arguments));
+      return adaptResult(dispatch, 'uniform3fv', submission.uniform3fv(arguments.length, location, values));
+    },
+    drawArrays(this: object, mode: unknown, first: unknown, count: unknown) {
+      const dispatch = contextDispatch(this);
+      const submission = dispatch.submission;
+      if (!submission) return invokeDispatch(dispatch, 'drawArrays', Array.from(arguments));
+      return adaptResult(dispatch, 'drawArrays', submission.drawArrays(arguments.length, mode, first, count));
+    },
+    drawElements(this: object, mode: unknown, count: unknown, type: unknown, offset: unknown) {
+      const dispatch = contextDispatch(this);
+      const submission = dispatch.submission;
+      if (!submission) return invokeDispatch(dispatch, 'drawElements', Array.from(arguments));
+      return adaptResult(dispatch, 'drawElements', submission.drawElements(arguments.length, mode, count, type, offset));
+    },
+  };
 }
 
 export function createContextInterface(parent: object = Object.prototype, dispatch: ContextDispatch): object {
@@ -52,8 +99,13 @@ export function createContextInterface(parent: object = Object.prototype, dispat
     for (const [key, value] of Object.entries(GL)) {
       Object.defineProperty(prototype, key, { value, enumerable: true });
     }
+    const fixedOperations = createFixedOperations();
     for (const key of webgl1Methods) {
-      const operation = { [key](this: object, ...args: unknown[]) { return invokeContext(this, key, args); } }[key];
+      const fixed = Object.hasOwn(fixedOperations, key) ? fixedOperations[key as keyof ContextSubmission] : undefined;
+      // Preserve the existing rest-handler length, independent of the fixed JS signature.
+      if (fixed) Object.defineProperty(fixed, 'length', { value: 0 });
+      const operation = fixed
+        ?? { [key](this: object, ...args: unknown[]) { return invokeContext(this, key, args); } }[key];
       Object.defineProperty(prototype, key, { value: operation, enumerable: true, writable: true, configurable: true });
     }
     for (const key of attributes) {

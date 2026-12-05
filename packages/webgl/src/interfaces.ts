@@ -63,30 +63,38 @@ function invokeContext(receiver: object, name: string, args: unknown[]): unknown
   return invokeDispatch(contextDispatch(receiver), name, args);
 }
 
+// Keep collection in the generic route. Fixed calls read only the actual
+// arity and named operands; excess operands are needed only by generic dispatch.
+function invokeFixedFallback(dispatch: ContextDispatch, name: string, length: number,
+  operands: unknown[], extra: unknown[]): unknown {
+  if (length < operands.length) operands.length = length;
+  return invokeDispatch(dispatch, name, extra.length ? operands.concat(extra) : operands);
+}
+
 function createFixedOperations() {
   return {
-    uniform1f(this: object, location: unknown, x: unknown) {
+    uniform1f(this: object, location: unknown, x: unknown, ...extra: unknown[]) {
       const dispatch = contextDispatch(this);
       const submission = dispatch.submission;
-      if (!submission) return invokeDispatch(dispatch, 'uniform1f', Array.from(arguments));
+      if (!submission) return invokeFixedFallback(dispatch, 'uniform1f', arguments.length, [location, x], extra);
       return adaptResult(dispatch, 'uniform1f', submission.uniform1f(arguments.length, location, x));
     },
-    uniform3fv(this: object, location: unknown, values: unknown) {
+    uniform3fv(this: object, location: unknown, values: unknown, ...extra: unknown[]) {
       const dispatch = contextDispatch(this);
       const submission = dispatch.submission;
-      if (!submission) return invokeDispatch(dispatch, 'uniform3fv', Array.from(arguments));
+      if (!submission) return invokeFixedFallback(dispatch, 'uniform3fv', arguments.length, [location, values], extra);
       return adaptResult(dispatch, 'uniform3fv', submission.uniform3fv(arguments.length, location, values));
     },
-    drawArrays(this: object, mode: unknown, first: unknown, count: unknown) {
+    drawArrays(this: object, mode: unknown, first: unknown, count: unknown, ...extra: unknown[]) {
       const dispatch = contextDispatch(this);
       const submission = dispatch.submission;
-      if (!submission) return invokeDispatch(dispatch, 'drawArrays', Array.from(arguments));
+      if (!submission) return invokeFixedFallback(dispatch, 'drawArrays', arguments.length, [mode, first, count], extra);
       return adaptResult(dispatch, 'drawArrays', submission.drawArrays(arguments.length, mode, first, count));
     },
-    drawElements(this: object, mode: unknown, count: unknown, type: unknown, offset: unknown) {
+    drawElements(this: object, mode: unknown, count: unknown, type: unknown, offset: unknown, ...extra: unknown[]) {
       const dispatch = contextDispatch(this);
       const submission = dispatch.submission;
-      if (!submission) return invokeDispatch(dispatch, 'drawElements', Array.from(arguments));
+      if (!submission) return invokeFixedFallback(dispatch, 'drawElements', arguments.length, [mode, count, type, offset], extra);
       return adaptResult(dispatch, 'drawElements', submission.drawElements(arguments.length, mode, count, type, offset));
     },
   };

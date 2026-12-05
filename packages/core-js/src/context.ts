@@ -50,6 +50,7 @@ interface UniformState {
   boolean: boolean;
   array: boolean;
   stages: DataView[];
+  scalarStage?: Float32Array;
 }
 
 interface SamplerState {
@@ -124,6 +125,41 @@ interface SampledTexturePlan {
   readonly textures: TextureBinding[];
 }
 
+// The prefix is certified before the live surface observation. Everything
+// retained here is validation state or an immutable execution descriptor.
+interface RepeatDrawProof {
+  readonly first: number;
+  readonly count: number;
+  readonly indexType: number | undefined;
+  readonly indexOffset: number;
+  readonly program: ProgramObject;
+  readonly executable: LinkedProgram;
+  readonly generation: number;
+  readonly vertexPlan: VertexInputPlan;
+  readonly element: BufferObject | null;
+  readonly elementVersion: string | undefined;
+  readonly elementIndexUint: boolean;
+  readonly textureRevision: number;
+  readonly raster: RasterState;
+  readonly stencil: boolean;
+  readonly target: TargetSnapshot;
+  readonly vertexCount: number;
+  readonly indices: IndexSnapshot | null;
+  readonly textures: TextureBinding[];
+}
+
+function hasDrawableArea(target: TargetSnapshot, raster: RasterState): boolean {
+  const { width, height } = target;
+  const [x, y, w, h] = raster.viewport;
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height)) return false;
+  if (!(width > 0 && height > 0 && w > 0 && h > 0 &&
+        x < width && y < height && x + w > 0 && y + h > 0)) return false;
+  if (!raster.scissorTest) return true;
+  const [sx, sy, sw, sh] = raster.scissor;
+  return Math.min(width, x + w, sx + sw) > Math.max(0, x, sx) &&
+    Math.min(height, y + h, sy + sh) > Math.max(0, y, sy);
+}
+
 export class SemanticContext {
   private readonly owner = {};
   private readonly uniformSnapshots = new UniformSnapshots();
@@ -149,6 +185,9 @@ export class SemanticContext {
   private lastVertexInputPlan?: VertexInputPlan;
   private lastIndexSnapshot?: Readonly<IndexSnapshot>;
   private lastDefaultTarget?: Readonly<TargetSnapshot>;
+  private lastDrawProof: RepeatDrawProof | undefined;
+  private drawing = false;
+  private drawInterrupted = false;
   private textureStateRevision = 0;
   private lastSampledTexturePlan?: SampledTexturePlan;
   private arraysEnabled = false;
@@ -244,12 +283,17 @@ export class SemanticContext {
     const retained = (object instanceof ShaderObject || object instanceof ProgramObject) && this.objects.has(object);
     if (!(object instanceof type) || object.owner !== this.owner ||
         (!allowDeleted && object.deleted && !retained)) {
-      this.errors.set(GL.INVALID_OPERATION);
+      this.error(GL.INVALID_OPERATION);
       return false;
     }
     return true;
   }
-  private error(code: number): void { if (!this.lost) this.errors.set(code); }
+  private error(code: number): void {
+    if (this.lost) return;
+    this.lastDrawProof = undefined;
+    if (this.drawing) this.drawInterrupted = true;
+    this.errors.set(code);
+  }
 
   /** Shared contract adapters add validation errors to the same GL error state. */
   recordError(code: number): void { this.error(code); }
@@ -556,8 +600,16 @@ export class SemanticContext {
       const stages: DataView[] = [];
       if (uniform.vertexOffset !== null) stages.push(new DataView(program.vertexUniforms.buffer, uniform.vertexOffset));
       if (uniform.fragmentOffset !== null) stages.push(new DataView(program.fragmentUniforms.buffer, uniform.fragmentOffset));
+      // Aligned little-endian float scalars can use a native typed write.
+      // Leave unusual layouts and other setters on the existing DataView path.
+      const view = stages[0];
+      const stride = uniform.arrayStride || 4;
+      const scalarStage = littleEndian && !integer && components === 1 && view && stages.length === 1 &&
+        view.byteOffset % 4 === 0 && stride % 4 === 0 && (uniform.size - 1) * stride + 4 <= view.byteLength
+        ? new Float32Array(view.buffer, view.byteOffset, Math.floor(view.byteLength / 4)) : undefined;
       program.uniforms.set(baseName(uniform.name), { kind: "numeric", uniform, components, dimension, boolean,
-        integer, stages, array: isUniformArray(uniform), values: integer ? new Int32Array(size) : new Float32Array(size) });
+        integer, stages, scalarStage, array: isUniformArray(uniform),
+        values: integer ? new Int32Array(size) : new Float32Array(size) });
     }
     for (const uniform of executable.samplers) {
       const state: SamplerState = { kind: "sampler", uniform, units: new Int32Array(uniform.size),
@@ -805,7 +857,12 @@ export class SemanticContext {
         state.components !== 1) return this.error(GL.INVALID_OPERATION);
     const index = location.index;
     const offset = index * (state.uniform.arrayStride || 4);
-    if (!state.integer && state.stages.length === 1) {
+    const stage = state.scalarStage;
+    if (stage) {
+      const value = Number(x);
+      state.values[index] = value;
+      stage[offset / 4] = value;
+    } else if (!state.integer && state.stages.length === 1) {
       state.values[index] = Number(x);
       state.stages[0]!.setFloat32(offset, state.values[index]!, true);
     } else {
@@ -936,7 +993,8 @@ export class SemanticContext {
     const array = this.currentArray;
     const revision = this.geometryRevision;
     const cached = this.lastVertexInputPlan;
-    if (cached && cached.array === array && cached.executable === executable && cached.revision === revision) return cached;
+    if (cached && cached.array === array && cached.executable === executable && cached.revision === revision &&
+        revision < Number.MAX_SAFE_INTEGER) return cached;
 
     const hasMissingEnabledBuffer = array.attributes.some(attribute => attribute.enabled && !attribute.buffer);
     const attributes: AttributeSnapshot[] = [];
@@ -977,7 +1035,8 @@ export class SemanticContext {
     const framebuffer = this.framebuffer;
     const revision = this.textureStateRevision;
     const plan = this.lastSampledTexturePlan;
-    if (!framebuffer && plan && plan.executable === executable && plan.revision === revision) return plan.textures;
+    if (!framebuffer && plan && plan.executable === executable && plan.revision === revision &&
+        revision < Number.MAX_SAFE_INTEGER) return plan.textures;
 
     const textures: TextureBinding[] = [];
     for (const { uniform: sampler, units, cube } of program.samplers) {
@@ -1021,27 +1080,93 @@ export class SemanticContext {
     this.draw(mode, 0, count, type === undefined ? 0 : type, offset);
   }
   private draw(mode: number, first: number, count: number, indexType: number | undefined, indexOffset: number): void {
+    if (this.drawing) {
+      this.lastDrawProof = undefined;
+      this.drawInterrupted = true;
+      this.validateDraw(mode, first, count, indexType, indexOffset);
+      return;
+    }
     if (this.lost) return;
-    if (!isDrawMode(mode)) return this.error(GL.INVALID_ENUM);
-    if (first < 0 || count < 0 || !Number.isInteger(first) || !Number.isInteger(count)) return this.error(GL.INVALID_VALUE);
+    this.drawing = true;
+    this.drawInterrupted = false;
+    try {
+      this.validateDraw(mode, first, count, indexType, indexOffset);
+    } catch (cause) {
+      this.lastDrawProof = undefined;
+      throw cause;
+    } finally {
+      this.drawing = false;
+    }
+  }
+
+  private matchesDrawState(proof: RepeatDrawProof): boolean {
+    const { program, executable, vertexPlan } = proof;
+    return !this.framebuffer && this.program === program && program.linkStatus &&
+      program.executable === executable && program.generation === proof.generation &&
+      this.currentArray === vertexPlan.array && this.geometryRevision === vertexPlan.revision &&
+      (proof.indexType === undefined ||
+        (this.elementBuffer === proof.element && proof.element!.executionVersion === proof.elementVersion)) &&
+      this.lastRasterSnapshot === proof.raster && this.textureStateRevision === proof.textureRevision;
+  }
+
+  private validateDraw(mode: number, first: number, count: number, indexType: number | undefined, indexOffset: number): void {
+    if (this.lost) return;
+    const previous = this.lastDrawProof;
+    const proof = previous && mode === GL.TRIANGLES && previous.count === count && previous.indexType === indexType &&
+      Object.is(previous.first, first) && Object.is(previous.indexOffset, indexOffset) &&
+      previous.elementIndexUint === this.elementIndexUint && this.matchesDrawState(previous) ? previous : undefined;
+
     let element: BufferObject | null = null;
     let indexBytes = 0;
-    if (indexType !== undefined) {
-      if (indexType !== GL.UNSIGNED_BYTE && indexType !== GL.UNSIGNED_SHORT
-        && !(indexType === GL.UNSIGNED_INT && this.elementIndexUint)) return this.error(GL.INVALID_ENUM);
-      if (indexOffset < 0) return this.error(GL.INVALID_VALUE);
-      element = this.elementBuffer;
-      indexBytes = elementIndexBytes(indexType);
-      if (!element || !Number.isInteger(indexOffset) || indexOffset % indexBytes) return this.error(GL.INVALID_OPERATION);
+    let program: ProgramObject;
+    let executable: LinkedProgram;
+    let plan: VertexInputPlan;
+    let drawMode: DrawOperation["mode"];
+    if (proof) {
+      drawMode = GL.TRIANGLES;
+      ({ program, executable, vertexPlan: plan, element } = proof);
+    } else {
+      this.lastDrawProof = undefined;
+      if (!isDrawMode(mode)) return this.error(GL.INVALID_ENUM);
+      drawMode = mode;
+      if (first < 0 || count < 0 || !Number.isInteger(first) || !Number.isInteger(count)) return this.error(GL.INVALID_VALUE);
+      if (indexType !== undefined) {
+        if (indexType !== GL.UNSIGNED_BYTE && indexType !== GL.UNSIGNED_SHORT
+          && !(indexType === GL.UNSIGNED_INT && this.elementIndexUint)) return this.error(GL.INVALID_ENUM);
+        if (indexOffset < 0) return this.error(GL.INVALID_VALUE);
+        element = this.elementBuffer;
+        indexBytes = elementIndexBytes(indexType);
+        if (!element || !Number.isInteger(indexOffset) || indexOffset % indexBytes) return this.error(GL.INVALID_OPERATION);
+      }
+      const current = this.program;
+      if (!current?.linkStatus || !current.executable) return this.error(GL.INVALID_OPERATION);
+      program = current;
+      executable = current.executable;
+      plan = this.vertexInputPlan(program, executable);
+      if (plan.hasMissingEnabledBuffer) return this.error(GL.INVALID_OPERATION);
+      if (this.samplerTypeConflict(program)) return this.error(GL.INVALID_OPERATION);
     }
-    const program = this.program;
-    if (!program?.linkStatus || !program.executable) return this.error(GL.INVALID_OPERATION);
-    const executable = program.executable;
-    const plan = this.vertexInputPlan(program, executable);
-    if (plan.hasMissingEnabledBuffer) return this.error(GL.INVALID_OPERATION);
-    if (this.samplerTypeConflict(program)) return this.error(GL.INVALID_OPERATION);
-    const target = this.target(); if (!target) return;
-    if (this.state.stencilTest && (target.isDefault ? this.contextAttributes.stencil : isStencilRenderbufferFormat(target.depthFormat))) {
+    const generation = program.generation;
+    const indexedBuffer = element;
+    const elementVersion = proof ? proof.elementVersion : element?.executionVersion;
+    const elementIndexUint = this.elementIndexUint;
+    const textureRevision = this.textureStateRevision;
+    const target = this.target(); if (!target || this.lost) return;
+    const stencil = this.state.stencilTest &&
+      (target.isDefault ? !!this.contextAttributes.stencil : isStencilRenderbufferFormat(target.depthFormat));
+    if (proof) {
+      if (this.lastDrawProof === proof && target === proof.target && stencil === proof.stencil && !this.lost &&
+          elementIndexUint === this.elementIndexUint && this.matchesDrawState(proof)) {
+        this.emitDraw(program, executable, drawMode, first, count, target, proof.raster,
+          plan.attributes, proof.vertexCount, proof.indices, proof.textures);
+        return;
+      }
+      // Keep the prefix observed before the getter(s), even if they changed
+      // state. In particular, do not retry earlier validation or read them twice.
+      this.lastDrawProof = undefined;
+      indexBytes = indexType === undefined ? 0 : elementIndexBytes(indexType);
+    }
+    if (stencil) {
       const { stencilFront: front, stencilBack: back } = this.state;
       if (((front.writeMask ^ back.writeMask) & 0xff) || ((front.valueMask ^ back.valueMask) & 0xff)
         || stencilReference(front.reference) !== stencilReference(back.reference)) return this.error(GL.INVALID_OPERATION);
@@ -1063,6 +1188,28 @@ export class SemanticContext {
     if (!textures) return;
     if (!count || !target.width || !target.height ||
         (mode >= GL.TRIANGLES && this.state.cull && this.state.cullFace === GL.FRONT_AND_BACK)) return;
+    const raster = this.captureRaster();
+    const indices = element ? this.indexSnapshot(element, indexType!, indexOffset) : null;
+    // The fallback may have observed state changes at the target boundary.
+    // Only certify one coherent state, and never arm for host-clipped draws.
+    const candidate: RepeatDrawProof | undefined = !this.drawInterrupted && !this.lost &&
+      mode === GL.TRIANGLES && target.isDefault && count >= 3 && count <= 0x7fff_ffff &&
+      first <= 0x7fff_ffff && !Object.is(first, -0) &&
+      Number.isSafeInteger(indexOffset) && !Object.is(indexOffset, -0) &&
+      generation < Number.MAX_SAFE_INTEGER && plan.revision < Number.MAX_SAFE_INTEGER &&
+      textureRevision === this.textureStateRevision && textureRevision < Number.MAX_SAFE_INTEGER && hasDrawableArea(target, raster) ? {
+        first, count, indexType, indexOffset, program, executable, generation, vertexPlan: plan,
+        element: indexedBuffer,
+        elementVersion, elementIndexUint, textureRevision, raster, stencil, target, vertexCount: vertices, indices, textures,
+      } : undefined;
+    this.emitDraw(program, executable, drawMode, first, count, target, raster, plan.attributes, vertices, indices, textures);
+    if (candidate && !this.drawInterrupted && !this.lost && this.lastDefaultTarget === target &&
+        elementIndexUint === this.elementIndexUint && this.matchesDrawState(candidate)) this.lastDrawProof = candidate;
+  }
+
+  private emitDraw(program: ProgramObject, executable: LinkedProgram, mode: DrawOperation["mode"], first: number, count: number,
+    target: TargetSnapshot, raster: RasterState, attributes: AttributeSnapshot[], vertices: number,
+    indices: IndexSnapshot | null, textures: TextureBinding[]): void {
     const vertexUniforms = this.uniformSnapshots.copy(program.vertexUniforms);
     let fragmentUniforms: Uint8Array = emptyUniforms;
     let fragmentUniformUnchanged = false;
@@ -1078,9 +1225,8 @@ export class SemanticContext {
         this.lastFragment = { program, executable, generation: program.generation, version, snapshot: fragmentUniforms };
       }
     } else this.lastFragment = undefined;
-    this.host.draw({ program: executable, mode, target, state: this.captureRaster(),
-      attributes: plan.attributes, vertexCount: vertices, first, count,
-      indices: element ? this.indexSnapshot(element, indexType!, indexOffset) : null,
+    this.host.draw({ program: executable, mode, target, state: raster,
+      attributes, vertexCount: vertices, first, count, indices,
       vertexUniforms, fragmentUniforms, fragmentUniformUnchanged,
       textures });
     this.wroteColorTarget();
@@ -2050,6 +2196,7 @@ export class SemanticContext {
     this.lastVertexInputPlan = undefined;
     this.lastIndexSnapshot = undefined;
     this.lastDefaultTarget = undefined;
+    this.lastDrawProof = undefined;
     this.lastSampledTexturePlan = undefined;
     this.lastFragment = undefined;
     this.uniformSnapshots.clear();

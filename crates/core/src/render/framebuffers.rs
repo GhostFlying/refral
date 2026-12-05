@@ -582,6 +582,8 @@ impl ContextCore {
         let face = textures::image_index(previous.image_target).unwrap();
         let level = previous.level as usize;
         debug_assert_eq!(self.texture_image_version(index, face, level), previous);
+        self.render.invalidate_repeat_draw();
+        self.render.textures.invalidate_sampling();
         self.render.textures.slots[index]
             .value
             .as_mut()

@@ -58,3 +58,5 @@ ADR 011 records [vertex component formats, triangle strips and the ABI4 draw sna
 [ADR 012](adr/012-ordered-texture-mipmaps.md) records ordered texture mip chains, GPU generation and the resource5 protocol.
 
 [ADR 013](adr/013-framebuffer-color-copies.md) records color renderbuffer storage, ordered framebuffer-to-texture copies and the resource6 protocol.
+
+ADR 015 records [optional validated Rust draw-run replies](adr/015-validated-rust-draw-runs.md) and their shared host consumption.

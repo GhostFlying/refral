@@ -255,6 +255,10 @@ test('a no-attribute entry can fuse, while insufficient granted storage and bind
     const runtimeURL = '/packages/webgl/src/index.ts';
     const { drawRunTesting } = await import(hostURL) as typeof import('../../packages/browser-host/src/draw-runs.js');
     const { createWebGLOnWebGPU, getTestingHooks } = await import(runtimeURL) as typeof import('../../packages/webgl/src/index.js');
+    const wasmURL = '/packages/core-wasm/src/render.ts';
+    const { prepareRustModule } = await import(wasmURL) as typeof import('../../packages/core-wasm/src/render.js');
+    const bulkRust = WebAssembly.Module.exports(await prepareRustModule())
+      .some(entry => entry.name === 'rf_batch_optional_capabilities');
     const results = [];
     for (const core of ['js', 'rust'] as const) for (const limit of ['none', 'slots', 'bytes']) {
       const canvas = document.createElement('canvas');
@@ -279,7 +283,7 @@ test('a no-attribute entry can fuse, while insufficient granted storage and bind
       if (limit !== 'slots') for (let i = 0; i < 100 && !verdicts.length; i++) await new Promise(resolve => setTimeout(resolve, 10));
       for (let i = 0; i < 5; i++) gl.drawArrays(gl.TRIANGLES, 0, 3);
       gl.flush();
-      const result = { core, limit, fused: hooks.stats.fusedDraws, verdicts, gpuErrors: [...hooks.errors],
+      const result = { core, limit, bulkRust, draws: hooks.stats.draws, fused: hooks.stats.fusedDraws, verdicts, gpuErrors: [...hooks.errors],
         error: gl.getError(), linked: gl.getProgramParameter(p, gl.LINK_STATUS) };
       await hooks.dispose();
       results.push(result);
@@ -287,8 +291,11 @@ test('a no-attribute entry can fuse, while insufficient granted storage and bind
     return results;
   });
   for (const result of results) {
-    expect(result).toMatchObject({ error: 0, gpuErrors: [], linked: true });
-    if (result.limit === 'none') expect(result).toMatchObject({ verdicts: ['ready'], fused: 4 });
+    expect(result).toMatchObject({ error: 0, gpuErrors: [], linked: true, draws: 7 });
+    // The ready wire path already owns its first row. Ordinary host admission
+    // still draws one row before it can compare the rest of the burst.
+    const expectedFused = result.core === 'rust' && result.bulkRust ? 5 : 4;
+    if (result.limit === 'none') expect(result).toMatchObject({ verdicts: ['ready'], fused: expectedFused });
     else expect(result).toMatchObject({ verdicts: result.limit === 'bytes' ? ['limits'] : [], fused: 0 });
   }
 });
@@ -407,6 +414,10 @@ test('instances preserve equal-depth and stencil ordering across finish and rast
     const hostURL = '/packages/browser-host/src/draw-runs.ts', runtimeURL = '/packages/webgl/src/index.ts';
     const { drawRunTesting } = await import(hostURL) as typeof import('../../packages/browser-host/src/draw-runs.js');
     const { createWebGLOnWebGPU, getTestingHooks } = await import(runtimeURL) as typeof import('../../packages/webgl/src/index.js');
+    const wasmURL = '/packages/core-wasm/src/render.ts';
+    const { prepareRustModule } = await import(wasmURL) as typeof import('../../packages/core-wasm/src/render.js');
+    const bulkRust = WebAssembly.Module.exports(await prepareRustModule())
+      .some(entry => entry.name === 'rf_batch_optional_capabilities');
     const records = [];
     for (const route of ['native', 'ordinary-js', 'ordinary-rust', 'ready-js', 'ready-rust'] as Route[]) {
       const native = route === 'native', ready = route.startsWith('ready');
@@ -459,6 +470,7 @@ test('instances preserve equal-depth and stencil ordering across finish and rast
           await new Promise(resolve => setTimeout(resolve, 10));
         gl.clear(frameClear);
         const before = hooks?.stats.fusedDraws ?? 0;
+        const beforeDraws = hooks?.stats.draws;
         draw(1, 0, 0); draw(0, 1, 0); draw(0, 1, 0); draw(0, 0, 1);
         try { gl.finish(); finish.push('completed'); }
         catch (error) {
@@ -466,7 +478,7 @@ test('instances preserve equal-depth and stencil ordering across finish and rast
           finish.push('submitted');
         }
         const fused = (hooks?.stats.fusedDraws ?? 0) - before;
-        samples.push({ fused, depth: read() });
+        samples.push({ fused, draws: hooks ? hooks.stats.draws - beforeDraws! : 4, depth: read() });
         gl.disable(gl.DEPTH_TEST);
         gl.stencilFunc(gl.EQUAL, expectedStencil, 0xff);
         gl.stencilMask(0);
@@ -477,15 +489,15 @@ test('instances preserve equal-depth and stencil ordering across finish and rast
       }
       const gpuErrors = hooks ? [...hooks.errors] : [];
       await hooks?.dispose();
-      records.push({ route, verdicts, samples, finish, errors, gpuErrors });
+      records.push({ route, bulkRust, verdicts, samples, finish, errors, gpuErrors });
     }
     return records;
   });
   for (const result of records) {
-    const fused = result.route.startsWith('ready') ? 3 : 0;
+    const fused = result.route === 'ready-rust' && result.bulkRust ? 4 : result.route.startsWith('ready') ? 3 : 0;
     expect(result.samples, result.route).toEqual([
-      { fused, depth: [255, 0, 0, 255] }, { stencil: [255, 255, 0, 255] },
-      { fused, depth: [0, 0, 255, 255] }, { stencil: [255, 255, 0, 255] },
+      { fused, draws: 4, depth: [255, 0, 0, 255] }, { stencil: [255, 255, 0, 255] },
+      { fused, draws: 4, depth: [0, 0, 255, 255] }, { stencil: [255, 255, 0, 255] },
     ]);
     expect(result.errors, result.route).toEqual([0, 0]);
     expect(result.gpuErrors, result.route).toEqual([]);

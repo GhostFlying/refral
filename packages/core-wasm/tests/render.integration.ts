@@ -2693,3 +2693,188 @@ it('does not hide a missing executable released during a nested drain', () => {
     expect(draws).toHaveLength(1);
   } finally { core.dispose(); }
 });
+
+function runCapable() {
+  return WebAssembly.Module.exports(module).some(entry => entry.name === 'rf_batch_optional_capabilities');
+}
+
+function makeRunScene(state: ReturnType<typeof setup>) {
+  const { core } = state;
+  state.setLayout({
+    vertexUniformBufferSize: 16, fragmentUniformBufferSize: 16,
+    uniforms: [
+      { name: 'v', type: GL.FLOAT, size: 1, vertexOffset: 0, fragmentOffset: null, arrayStride: 0, matrixStride: 0 },
+      { name: 'f', type: GL.FLOAT, size: 1, vertexOffset: null, fragmentOffset: 0, arrayStride: 0, matrixStride: 0 },
+    ],
+  });
+  const { program } = scene(core);
+  const v = core.invoke('getUniformLocation', [program, 'v']);
+  const f = core.invoke('getUniformLocation', [program, 'f']);
+  return {
+    program,
+    fragment(value: number) { core.invoke('uniform1f', [f, value]); },
+    draw(value: number, count = 3) {
+      core.invoke('uniform1f', [v, value]);
+      core.invoke('drawArrays', [GL.TRIANGLES, 0, count]);
+    },
+    bare() { core.invoke('drawArrays', [GL.TRIANGLES, 0, 3]); },
+  };
+}
+
+function firstFloat(bytes: Uint8Array, offset = 0) {
+  return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getFloat32(offset, true);
+}
+
+for (const bulk of [false, true]) it(`keeps full → run → ordinary order and fragment anchors (drawRun=${bulk})`, ({ skip }) => {
+  if (!runCapable()) skip();
+  const { state, batches } = observeBatchDraws(() => setup(), { runs: true });
+  const { core, host, draws, events } = state;
+  try {
+    const { draw, fragment } = makeRunScene(state);
+    if (bulk) {
+      host.drawRun = vi.fn((template, rows, stride, count) => {
+        expect(rows).toHaveLength(count * stride);
+        host.draw(template);
+        for (let row = 0; row < count; row++)
+          host.draw({ ...template, vertexUniforms: rows.subarray(row * stride, (row + 1) * stride) });
+      });
+    }
+    fragment(9);
+    draw(1, 2);
+    draw(2); draw(3); draw(4);
+    draw(5, 2);
+    draw(6, 1);
+    core.invoke('clear', [GL.COLOR_BUFFER_BIT]);
+    fragment(8);
+    draw(7); draw(8);
+    expect(core.getError()).toBe(GL.NO_ERROR);
+    expect(batches.at(-1)).toMatchObject({ supported: 31, kinds: [1, 6, 1, 1, 2, 6], tags: [8, 8, 0xb08] });
+    expect(events).toEqual(['draw', 'draw', 'draw', 'draw', 'draw', 'draw', 'clear', 'draw', 'draw']);
+    expect(draws.map(d => firstFloat(d.vertexUniforms))).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(draws.map(d => firstFloat(d.fragmentUniforms))).toEqual([9, 9, 9, 9, 9, 9, 8, 8]);
+    expect(draws.map(d => !!d.fragmentUniformUnchanged)).toEqual([false, false, false, false, false, true, false, false]);
+    if (bulk) expect(host.drawRun).toHaveBeenCalledTimes(2);
+  } finally { core.dispose(); }
+});
+
+it('cuts runs on skipped draws, repeated GL errors, VAO acknowledgments and releases', ({ skip }) => {
+  if (!runCapable()) skip();
+  const { state, batches } = observeBatchDraws(() => setup(), { runs: true });
+  try {
+    const { core, draws } = state;
+    const run = makeRunScene(state);
+    core.invoke('enableVertexArrayObjects', []);
+    core.invoke('deleteProgram', [run.program]); // Retained while current.
+    run.draw(1); run.draw(2);
+    run.draw(98, 0);
+    run.draw(3); run.draw(4);
+    core.invoke('uniform1f', [{ kind: 'uniform-location', contextId: 9, slot: 1, generation: 1 }, 0]);
+    run.draw(5); run.draw(6);
+    core.invoke('uniform1f', [{ kind: 'uniform-location', contextId: 9, slot: 1, generation: 1 }, 0]);
+    run.draw(7); run.draw(8);
+    expect(core.enqueueVertexArrayBind?.(null, accepted => expect(accepted).toBe(true))).toBe(true);
+    run.draw(9); run.draw(10);
+    core.invoke('useProgram', [null]); // Releases the current deleted executable.
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    expect(core.getError()).toBe(GL.NO_ERROR);
+    expect(batches.at(-1)!.kinds).toEqual([6, 6, 6, 6, 5, 6, 4]);
+    expect(draws.map(d => firstFloat(d.vertexUniforms))).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  } finally { state.core.dispose(); }
+});
+
+it('keeps owned run rows and retired geometry through a capacity drain, memory growth and nested replay', ({ skip }) => {
+  if (!runCapable()) skip();
+  let memory!: WebAssembly.Memory;
+  const { state, batches } = observeBatchDraws(() => setup(), { runs: true, memory: value => { memory = value; } });
+  const { core, host, draws } = state;
+  try {
+    const run = makeRunScene(state);
+    core.invoke('enableVertexArrayObjects', []);
+    const vao = core.invoke('createVertexArrayOES', []);
+    core.invoke('bindVertexArrayOES', [vao]);
+    const retired = core.createBuffer()!;
+    core.bindBuffer(GL.ARRAY_BUFFER, retired);
+    core.bufferData(GL.ARRAY_BUFFER, new Uint8Array(24).fill(73), GL.STATIC_DRAW);
+    core.invoke('vertexAttribPointer', [0, 2, GL.FLOAT, false, 0, 0]);
+    core.invoke('enableVertexAttribArray', [0]);
+    core.invoke('bindVertexArrayOES', [null]);
+    core.deleteBuffer(retired);
+    core.invoke('bindVertexArrayOES', [vao]);
+    const record = vi.mocked(host.draw).getMockImplementation()!;
+    vi.mocked(host.draw).mockImplementationOnce(op => {
+      record(op);
+      memory.grow(1);
+      core.invoke('bindVertexArrayOES', [null]);
+      run.bare();
+      expect(core.getError()).toBe(GL.NO_ERROR);
+      core.invoke('bindVertexArrayOES', [vao]);
+    });
+    for (let i = 0; i < 2500; i++) run.draw(i);
+    core.invoke('bindVertexArrayOES', [null]);
+    core.invoke('deleteVertexArrayOES', [vao]);
+    expect(core.getError()).toBe(GL.NO_ERROR);
+    expect(batches.filter(b => b.kinds.includes(6)).length).toBeGreaterThan(1);
+    expect(draws.map(d => firstFloat(d.vertexUniforms))).toEqual([0, 2184, ...Array.from({ length: 2499 }, (_, i) => i + 1)]);
+    expect(draws.filter((_, i) => i !== 1).every(d => d.attributes[0].data?.[0] === 73)).toBe(true);
+    expect(core.createBuffer()).toMatchObject({ slot: retired.slot, generation: retired.generation + 1 });
+  } finally { core.dispose(); }
+});
+
+const badRuns = [
+  ['zero rows', (p: DataView, _t: number, e: number) => p.setUint32(e, 0, true)],
+  ['overflow rows', (p: DataView, _t: number, e: number) => p.setUint32(e, 0xffff_ffff, true)],
+  ['overflow stride', (p: DataView, _t: number, e: number) => p.setUint32(e + 4, 0xffff_fffc, true)],
+  ['truncated slab', (p: DataView, _t: number, e: number) => p.setUint32(e + 4, 32, true)],
+  ['overlong template', (p: DataView, t: number) => p.setUint32(t - 4, 0xffff_ffff, true)],
+  ['truncated template', (p: DataView, t: number) => p.setUint32(t - 4, 8, true)],
+  ['bad flags', (p: DataView, t: number) => p.setUint32(t + 4, 0x108, true)],
+  ['unknown executable', (p: DataView, t: number) => p.setUint32(t + 8, 0xffff_ffff, true)],
+  ['foreign executable', (p: DataView, t: number) => p.setUint32(t + 12, 12, true)],
+  ['bad target', (p: DataView, t: number) => p.setUint32(t + 40, 0, true)],
+  ['bad fragment length', (p: DataView, _t: number, e: number) => p.setUint32(e - 24, 8, true)],
+] as const;
+for (const [label, mutate] of badRuns) it(`rejects a kind-6 record with ${label} before execution`, ({ skip }) => {
+  if (!runCapable()) skip();
+  const { state } = observeBatchDraws(() => setup(), {
+    runs: true,
+    runRecord(records, offset) {
+      const template = offset + 12;
+      mutate(records, template, template + records.getUint32(offset + 8, true));
+    },
+  });
+  const { core, host } = state;
+  try {
+    host.drawRun = vi.fn();
+    const run = makeRunScene(state);
+    run.draw(1); run.draw(2);
+    expect(() => core.getError()).toThrow(/Rust|missing artifact/);
+    expect(host.draw).not.toHaveBeenCalled();
+    expect(host.drawRun).not.toHaveBeenCalled();
+  } finally { core.dispose(); }
+});
+
+it('starts a new full template after a program release and rejects a following stale reference', ({ skip }) => {
+  if (!runCapable()) skip();
+  let corrupt = false;
+  const { state, batches } = observeBatchDraws(() => setup(), {
+    runs: true,
+    editTag: tag => corrupt ? tag | 0x800 : tag,
+  });
+  const { core, draws } = state;
+  try {
+    const first = makeRunScene(state);
+    const second = makeRunScene(state);
+    core.invoke('useProgram', [first.program]);
+    core.getError();
+    core.invoke('deleteProgram', [first.program]);
+    first.draw(1); first.draw(2);
+    core.invoke('useProgram', [second.program]);
+    second.draw(3); second.draw(4);
+    second.draw(5, 2);
+    corrupt = true;
+    expect(() => core.getError()).toThrow(/Missing Rust batch fragment uniform reference/);
+    expect(batches.at(-1)!.kinds).toEqual([6, 4, 6, 1]);
+    expect(draws.map(d => firstFloat(d.vertexUniforms))).toEqual([1, 2, 3, 4]);
+    expect(draws[0].program).not.toBe(draws[3].program);
+  } finally { core.dispose(); }
+});

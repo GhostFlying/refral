@@ -1066,3 +1066,149 @@ fn fragment_write_versions_follow_validated_numeric_writes_and_link_generations(
     assert_ne!(relinked.link_generation, first.link_generation);
     assert_eq!(relinked.fragment_uniforms, vec![0; 16]);
 }
+
+#[test]
+fn repeat_proof_never_crosses_mutations_errors_or_reply_boundaries() {
+    let numbers = [4.0, 0.0, 3.0, 0.0];
+    let (mut core, program, _, _, fragment, buffer) = scene();
+    core.begin_draw_reply();
+    let arm = |core: &mut ContextCore| {
+        let plan = core
+            .plan_draw(false, numbers, None, None, &mut Vec::new())
+            .unwrap();
+        core.arm_repeat_draw(false, numbers, &plan.snapshot);
+        assert!(core.repeated_draw_vertex(false, numbers).is_some());
+        assert!(core
+            .repeated_draw_vertex(false, [4.0, 0.0, 0.0, 0.0])
+            .is_none());
+        assert!(core.repeated_draw_vertex(true, numbers).is_none());
+    };
+    arm(&mut core);
+    core.buffer_sub_data(ARRAY_BUFFER, 0.0, &[13]);
+    assert!(core.repeated_draw_vertex(false, numbers).is_none());
+    arm(&mut core);
+    core.configure_surface(32, 24);
+    assert!(core.repeated_draw_vertex(false, numbers).is_none());
+    arm(&mut core);
+    core.render_invoke("stencilMask", &[n(1.0)]);
+    assert!(core.repeated_draw_vertex(false, numbers).is_none());
+    arm(&mut core);
+    core.set_uniform_typed(
+        Some(fragment),
+        UniformSetter::Float(UniformWidth::Four),
+        false,
+        UniformInput::Scalar([0.0; 4]),
+    );
+    assert!(core.repeated_draw_vertex(false, numbers).is_none());
+    arm(&mut core);
+    core.record_error(INVALID_OPERATION);
+    assert!(core.repeated_draw_vertex(false, numbers).is_none());
+    arm(&mut core);
+    core.finish_draw_reply();
+    assert!(core.repeated_draw_vertex(false, numbers).is_none());
+    core.begin_draw_reply();
+    arm(&mut core);
+    core.render_invoke("useProgram", &[h(program)]);
+    assert!(core.repeated_draw_vertex(false, numbers).is_none());
+    arm(&mut core);
+    core.delete_buffer(Some(buffer));
+    assert!(core.repeated_draw_vertex(false, numbers).is_none());
+    assert!(core
+        .plan_draw(false, numbers, None, None, &mut Vec::new())
+        .is_none());
+    core.mark_lost();
+    assert!(core.repeated_draw_vertex(false, numbers).is_none());
+}
+
+#[test]
+fn float_word_fast_paths_preserve_stage_layout_and_query_bits() {
+    let (mut core, program, _, _, _, _) = scene();
+    let Reply::Link(request) = core.prepare_link(Some(program)) else {
+        panic!("expected link");
+    };
+    let mut layout = layout();
+    layout.vertex_bytes = 144;
+    layout.fragment_bytes = 144;
+    layout.uniforms = [
+        (0x1406, 0, 0),
+        (0x8b51, 4, 0),
+        (0x8b5b, 16, 16),
+        (0x8b5c, 64, 16),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (ty, offset, matrix_stride))| UniformInfo {
+        active: ActiveInfo {
+            name: format!("u_{i}"),
+            size: 1,
+            ty,
+        },
+        vertex_offset: Some(offset),
+        fragment_offset: Some(offset + 16),
+        array_stride: 0,
+        matrix_stride,
+    })
+    .collect();
+    assert!(core.commit_link(
+        program,
+        request.request_id,
+        LinkOutcome {
+            artifact_id: 4,
+            success: true,
+            log: String::new(),
+            layout,
+        }
+    ));
+    let loc = |core: &mut ContextCore, i: usize| {
+        handle(core.render_invoke("getUniformLocation", &[h(program), s(&format!("u_{i}"))]))
+    };
+    let scalar = loc(&mut core, 0);
+    core.set_uniform_typed(
+        Some(scalar),
+        UniformSetter::Float(UniformWidth::One),
+        false,
+        UniformInput::Scalar([-0.0; 4]),
+    );
+    let words = [0x7fa1_2345_u32, 0x8000_0000, 0xff80_0000, 0x3f80_0000];
+    let words: [[u8; 4]; 16] = std::array::from_fn(|i| words[i % 4].to_le_bytes());
+    let checked = [0x7fe1_2345, 0x8000_0000, 0xff80_0000, 0x3f80_0000];
+    for (i, setter, len) in [
+        (1, UniformSetter::FloatList(UniformWidth::Three), 3),
+        (2, UniformSetter::Matrix3, 9),
+        (3, UniformSetter::Matrix4, 16),
+    ] {
+        let location = loc(&mut core, i);
+        core.set_uniform_typed(
+            Some(location),
+            setter,
+            false,
+            UniformInput::ListWords(&words[..len]),
+        );
+        let Reply::Floats(values) = core.render_invoke("getUniform", &[h(program), h(location)])
+        else {
+            panic!("expected query values");
+        };
+        assert_eq!(
+            values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            (0..len).map(|i| checked[i % 4]).collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(core.get_error(), NO_ERROR);
+    let draw = draw(&mut core);
+    for (stage, base) in [(draw.vertex_uniforms, 0), (draw.fragment_uniforms, 16)] {
+        let at = |n: usize| u32::from_le_bytes(stage[base + n..base + n + 4].try_into().unwrap());
+        assert_eq!(at(0), 0x8000_0000);
+        for (i, word) in checked[..3].iter().enumerate() {
+            assert_eq!(at(4 + 4 * i), *word);
+        }
+        for i in 0..9 {
+            assert_eq!(at(16 + 16 * (i / 3) + 4 * (i % 3)), checked[i % 4]);
+        }
+        for i in 0..3 {
+            assert_eq!(at(28 + 16 * i), 0);
+        }
+        for i in 0..16 {
+            assert_eq!(at(64 + 4 * i), checked[i % 4]);
+        }
+    }
+}

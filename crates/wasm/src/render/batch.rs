@@ -5,6 +5,12 @@ use UniformWidth::*;
 
 const INPUT_BYTES: usize = 128 * 1024;
 const INVALID_BATCH: u32 = u32::MAX;
+const DRAW_RUN: u32 = 6;
+const VALIDATED_DRAW_RUNS: u32 = 1 << 4;
+const REFERENCE_MASK: u32 =
+    RASTER_REFERENCE | GEOMETRY_REFERENCE | TEXTURE_REFERENCE | COMPACT_FRAGMENT_UNIFORMS;
+const MAX_RUN_ROWS: u32 = 4096;
+const MAX_RUN_PAYLOAD: usize = 8 * 1024 * 1024;
 const VAO: u32 = 19;
 const USE_PROGRAM: u32 = 20;
 const DRAW_ARRAYS: u32 = 21;
@@ -143,6 +149,11 @@ pub extern "C" fn rf_batch_protocol_version() -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn rf_batch_optional_capabilities() -> u32 {
+    VALIDATED_DRAW_RUNS
+}
+
+#[no_mangle]
 pub extern "C" fn rf_batch_numeric_opcode_max() -> u32 {
     FIRST_NUMERIC + NUMERIC.len() as u32 - 1
 }
@@ -222,11 +233,13 @@ fn run(length: u32, width: u32, height: u32, supported: u32, state_opcodes: bool
             ],
         );
         let mut previous = DrawReferences {
-            enabled: supported
-                & (RASTER_REFERENCE
-                    | GEOMETRY_REFERENCE
-                    | TEXTURE_REFERENCE
-                    | COMPACT_FRAGMENT_UNIFORMS),
+            enabled: supported & REFERENCE_MASK,
+            ..Default::default()
+        };
+        let mut run = RunReply {
+            enabled: state_opcodes
+                && supported & (VALIDATED_DRAW_RUNS | REFERENCE_MASK)
+                    == VALIDATED_DRAW_RUNS | REFERENCE_MASK,
             ..Default::default()
         };
         while !input.0.is_empty() {
@@ -244,17 +257,23 @@ fn run(length: u32, width: u32, height: u32, supported: u32, state_opcodes: bool
                     opcode == DRAW_ELEMENTS,
                     numbers,
                     &mut previous,
+                    &mut run,
                 ) {
                     return INVALID_BATCH;
                 }
                 continue;
             }
             if opcode <= 18 || opcode == UNIFORM_1F {
+                let errors = core.error_revision();
                 if uniform(core, &mut input, opcode).is_none() {
                     return INVALID_BATCH;
                 }
+                if run.enabled && (errors == u64::MAX || errors != core.error_revision()) {
+                    run.finish(&mut storage.output);
+                }
                 continue;
             }
+            run.finish(&mut storage.output);
             if opcode >= FIRST_STATE {
                 if !state_opcodes || dispatch_state(core, &mut input, opcode).is_none() {
                     return INVALID_BATCH;
@@ -274,6 +293,7 @@ fn run(length: u32, width: u32, height: u32, supported: u32, state_opcodes: bool
                 return INVALID_BATCH;
             }
         }
+        run.finish(&mut storage.output);
         u32::try_from(storage.output.len()).unwrap_or(INVALID_BATCH)
     })
 }
@@ -385,6 +405,103 @@ fn dispatch(core: &mut BufferCore, input: &mut Input<'_>, opcode: u32) -> Option
     }
 }
 
+// Keep the ordinary record until a second validated row actually matches.
+#[derive(Clone, Copy)]
+struct RunKey {
+    indexed: bool,
+    numbers: [f64; 4],
+    artifact: u32,
+    program: ObjectHandle,
+    link: u64,
+    fragment: Option<FragmentKey>,
+    stride: usize,
+}
+
+#[derive(Default)]
+struct RunReply {
+    enabled: bool,
+    head: Option<(RunKey, usize, usize)>, // key, record start, first vertex bytes
+    open: Option<OpenRun>,
+    reset: bool,
+}
+
+struct OpenRun {
+    start: usize,
+    count_offset: usize,
+    extra: u32,
+}
+
+impl RunReply {
+    fn finish(&mut self, output: &mut [u8]) {
+        self.head = None;
+        if let Some(open) = self.open.take() {
+            let length = u32::try_from(output.len() - open.start - 8).unwrap();
+            output[open.start + 4..open.start + 8].copy_from_slice(&length.to_le_bytes());
+            output[open.count_offset..open.count_offset + 4]
+                .copy_from_slice(&open.extra.to_le_bytes());
+            self.reset = true;
+        }
+    }
+
+    fn append(&mut self, output: &mut Vec<u8>, vertex: &[u8]) -> Option<bool> {
+        let open = self.open.as_mut()?;
+        // A full run is closed by the caller and this row starts a full record.
+        if open.extra + 1 >= MAX_RUN_ROWS
+            || output.len() - open.start - 8 + vertex.len() > MAX_RUN_PAYLOAD
+        {
+            return None;
+        }
+        if output.try_reserve(vertex.len()).is_err() {
+            return Some(false);
+        }
+        output.extend_from_slice(vertex);
+        open.extra += 1;
+        Some(true)
+    }
+
+    fn promote(
+        &mut self,
+        output: &mut Vec<u8>,
+        snapshot: &DrawSnapshot<()>,
+        vertex: &[u8],
+        fragment: &[u8],
+    ) -> Option<bool> {
+        let (_, start, first_vertex) = self.head?;
+        let capacity = draw_capacity(snapshot, vertex.len(), fragment.len(), 0)?
+            .checked_add(vertex.len())?
+            .checked_add(20)?;
+        if capacity - 8 > MAX_RUN_PAYLOAD {
+            return None;
+        }
+        if output.try_reserve(capacity).is_err() {
+            return Some(false);
+        }
+        // The old record owns the first V row, even if its other groups were
+        // references. Rebuild the template once from the current equal groups.
+        let scratch = output.len();
+        u32_value(output, DRAW_RUN);
+        u32_value(output, 0);
+        u32_value(output, 0);
+        let vertex_start = encode_draw(output, snapshot, vertex, fragment, 0);
+        let template_end = output.len();
+        let template_len = u32::try_from(template_end - scratch - 12).unwrap();
+        output[scratch + 8..scratch + 12].copy_from_slice(&template_len.to_le_bytes());
+        output.copy_within(first_vertex..first_vertex + vertex.len(), vertex_start);
+        u32_value(output, 0);
+        u32_value(output, u32::try_from(vertex.len()).unwrap());
+        output.extend_from_slice(vertex);
+        let end = output.len();
+        output.copy_within(scratch..end, start);
+        output.truncate(start + end - scratch);
+        self.open = Some(OpenRun {
+            start,
+            count_offset: start + template_end - scratch,
+            extra: 1,
+        });
+        Some(true)
+    }
+}
+
 fn publish_draw(
     core: &mut BufferCore,
     output: &mut Vec<u8>,
@@ -392,14 +509,28 @@ fn publish_draw(
     indexed: bool,
     numbers: [f64; 4],
     previous: &mut DrawReferences,
+    run: &mut RunReply,
 ) -> bool {
+    if run.open.is_some() {
+        if let Some(vertex) = core.repeated_draw_vertex(indexed, numbers) {
+            if let Some(ok) = run.append(output, vertex) {
+                if !ok {
+                    core.record_error(OUT_OF_MEMORY);
+                }
+                return ok;
+            }
+        }
+        // A proof miss or capacity limit is resolved through the full planner.
+        // It must advance validation even when the eventual draw is skipped.
+        run.finish(output);
+    }
     let texture_reference = (!previous.textures.is_empty())
         .then_some((&previous.texture_signature, previous.textures.as_slice()));
     let geometry_reference = previous
         .geometry_key
         .zip(previous.geometry.as_ref().map(|geometry| geometry.indices));
     let Some(PlannedDraw {
-        snapshot,
+        mut snapshot,
         texture_hit,
         geometry_key,
         geometry_hit,
@@ -411,10 +542,12 @@ fn publish_draw(
         &mut previous.attributes,
     )
     else {
+        run.finish(output);
         return true;
     };
     let target = snapshot.target;
     if !core.prepare_color_write(&target) {
+        run.finish(output);
         previous.attributes = snapshot.attributes;
         return true;
     }
@@ -423,8 +556,74 @@ fn publish_draw(
     } else {
         None
     };
-    let flags = previous.flags(&snapshot, texture_hit, geometry_hit, fragment_key);
-    let (vertex, fragment) = core.draw_uniforms(&snapshot);
+    let (vertex, fragment, uniform_eligible) = if run.enabled {
+        core.draw_run_uniforms(&snapshot)
+    } else {
+        let (vertex, fragment) = core.draw_uniforms(&snapshot);
+        (vertex, fragment, false)
+    };
+    if run.enabled {
+        let matches = run.head.is_some_and(|(key, _, _)| {
+            geometry_hit
+                && (texture_hit || previous.textures.is_empty() && snapshot.textures.is_empty())
+                && key.indexed == indexed
+                && key.numbers == numbers
+                && key.artifact == snapshot.artifact_id
+                && key.program == snapshot.program
+                && key.link == snapshot.link_generation
+                && key.stride == vertex.len()
+                && key.fragment == fragment_key
+                && uniform_eligible
+                && BufferCore::canonical_run_numbers(indexed, numbers)
+            // Surface/raster cannot change between these rows: every nonuniform
+            // command closes the run. Sampler writes are covered by texture_hit.
+        });
+        let promote = matches;
+        if !promote {
+            run.finish(output);
+        }
+        if promote || run.reset {
+            // plan_draw can omit hit groups. Lend owned descriptors to the full
+            // encoder; restore them for normal reference tracking afterwards.
+            if geometry_hit {
+                std::mem::swap(
+                    &mut snapshot.attributes,
+                    &mut previous.geometry.as_mut().unwrap().attributes,
+                );
+            }
+            if texture_hit {
+                std::mem::swap(&mut snapshot.textures, &mut previous.textures);
+            }
+            if promote {
+                let result = run.promote(output, &snapshot, vertex, fragment);
+                if geometry_hit {
+                    std::mem::swap(
+                        &mut snapshot.attributes,
+                        &mut previous.geometry.as_mut().unwrap().attributes,
+                    );
+                }
+                if texture_hit {
+                    std::mem::swap(&mut snapshot.textures, &mut previous.textures);
+                }
+                if let Some(ok) = result {
+                    if ok {
+                        core.arm_repeat_draw(indexed, numbers, &snapshot);
+                    }
+                    previous.attributes = snapshot.attributes;
+                    if !ok {
+                        core.record_error(OUT_OF_MEMORY);
+                    }
+                    return ok;
+                }
+                run.finish(output);
+            }
+        }
+    }
+    let flags = if run.reset {
+        0
+    } else {
+        previous.flags(&snapshot, texture_hit, geometry_hit, fragment_key)
+    };
     // A draw emits only the draw record and (for a color texture) a following write
     // record. Every preceding command has already published its operations.
     let color_write = usize::from(target.color.is_some());
@@ -440,9 +639,33 @@ fn publish_draw(
     if previous.enabled & TEXTURE_REFERENCE != 0 && !snapshot.textures.is_empty() {
         core.capture_texture_signature(&snapshot, &mut previous.texture_signature);
     }
+    let start = output.len();
+    let mut vertex_start = 0;
     record(output, 1, |bytes| {
-        encode_draw(bytes, &snapshot, vertex, fragment, flags)
+        vertex_start = encode_draw(bytes, &snapshot, vertex, fragment, flags);
     });
+    run.reset = false;
+    if run.enabled
+        && target.is_default
+        && snapshot.mode == refral_core::TRIANGLES
+        && snapshot.count > 0
+        && uniform_eligible
+        && !viewport_skips(&snapshot)
+    {
+        run.head = Some((
+            RunKey {
+                indexed,
+                numbers,
+                artifact: snapshot.artifact_id,
+                program: snapshot.program,
+                link: snapshot.link_generation,
+                fragment: fragment_key,
+                stride: vertex.len(),
+            },
+            start,
+            vertex_start,
+        ));
+    }
     previous.fragment = fragment_key;
     previous.advance(snapshot, flags, geometry_key);
     if color_write != 0 {
@@ -455,6 +678,22 @@ fn publish_draw(
         owners.extend(after);
     }
     true
+}
+
+fn viewport_skips(snapshot: &DrawSnapshot<()>) -> bool {
+    let [x, y, width, height] = snapshot.state.viewport;
+    let (x, y, width, height) = (
+        i64::from(x),
+        i64::from(y),
+        i64::from(width),
+        i64::from(height),
+    );
+    width == 0
+        || height == 0
+        || x >= i64::from(snapshot.target.width)
+        || y >= i64::from(snapshot.target.height)
+        || x + width <= 0
+        || y + height <= 0
 }
 
 // Reply records are ordered around the GL command. Resource payload pointers
@@ -529,6 +768,85 @@ fn record(output: &mut Vec<u8>, kind: u32, encode: impl FnOnce(&mut Vec<u8>)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn promotes_an_ordinary_head_and_patches_exact_bounds_at_capacity() {
+        let mut output = Vec::new();
+        let snapshot = DrawSnapshot {
+            artifact_id: 1,
+            mode: 4,
+            program: ObjectHandle {
+                kind: ObjectKind::Program,
+                context_id: 1,
+                slot: 1,
+                generation: 1,
+            },
+            link_generation: 1,
+            fragment_uniform_version: 3,
+            state: refral_core::RasterState::default(),
+            target: refral_core::TargetSnapshot {
+                width: 16,
+                height: 16,
+                is_default: true,
+                color: None,
+                color_texture_opaque: false,
+                color_renderbuffer: None,
+                depth: None,
+            },
+            attributes: Vec::new(),
+            vertex_count: 3,
+            first: 0,
+            count: 3,
+            indices: None,
+            vertex_uniforms: (),
+            fragment_uniforms: (),
+            textures: Vec::new(),
+        };
+        let mut start = 0;
+        record(&mut output, 1, |bytes| {
+            start = encode_draw(bytes, &snapshot, &[1; 16], &[7; 16], RASTER_REFERENCE);
+        });
+        let mut run = RunReply {
+            enabled: true,
+            head: Some((
+                RunKey {
+                    indexed: false,
+                    numbers: [4.0, 0.0, 3.0, 0.0],
+                    artifact: 1,
+                    program: snapshot.program,
+                    link: 1,
+                    fragment: FragmentKey::from_draw(&snapshot),
+                    stride: 16,
+                },
+                0,
+                start,
+            )),
+            ..Default::default()
+        };
+        assert_eq!(
+            run.promote(&mut output, &snapshot, &[2; 16], &[7; 16]),
+            Some(true)
+        );
+        for _ in 2..MAX_RUN_ROWS {
+            assert_eq!(run.append(&mut output, &[3; 16]), Some(true));
+        }
+        assert_eq!(run.append(&mut output, &[4; 16]), None);
+        run.finish(&mut output);
+        let word =
+            |offset| u32::from_le_bytes(output[offset..offset + 4].try_into().unwrap()) as usize;
+        let count = 12 + word(8);
+        assert_eq!(word(0), DRAW_RUN as usize);
+        assert_eq!(word(4) + 8, output.len());
+        assert_eq!(word(16), 8); // Embedded snapshot flags zero.
+        assert_eq!(&output[count - 40..count - 24], &[1; 16]);
+        assert_eq!(&output[count - 20..count - 4], &[7; 16]);
+        assert_eq!(word(count), MAX_RUN_ROWS as usize - 1);
+        assert_eq!(word(count + 4), 16);
+        assert_eq!(&output[count + 8..count + 24], &[2; 16]);
+        assert_eq!(&output[output.len() - 16..], &[3; 16]);
+        assert!(run.reset);
+        assert!(run.head.is_none() && run.open.is_none());
+    }
 
     #[test]
     fn fixed_payloads_respect_exact_lengths_and_do_not_consume_the_next_opcode() {

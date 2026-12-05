@@ -349,6 +349,13 @@ pub struct PlannedDraw {
     pub geometry_hit: bool,
 }
 
+struct RepeatDrawProof {
+    indexed: bool,
+    numbers: [f64; 4],
+    program_index: usize,
+    fragment_version: u64,
+}
+
 pub(crate) struct RenderState {
     shaders: Vec<RenderSlot<Shader>>,
     programs: Vec<RenderSlot<Program>>,
@@ -358,6 +365,7 @@ pub(crate) struct RenderState {
     constants: [[f32; 4]; 16],
     geometry_revision: u64,
     geometry: GeometryPlan,
+    repeat_draw: Option<RepeatDrawProof>,
     surface: [u32; 2],
     raster: RasterState,
     dither: bool,
@@ -388,8 +396,12 @@ pub(crate) struct RenderState {
     attribute_limit: usize,
 }
 impl RenderState {
+    pub(crate) fn invalidate_repeat_draw(&mut self) {
+        self.repeat_draw = None;
+    }
     pub(crate) fn invalidate_geometry(&mut self) {
-        self.geometry_revision = self.geometry_revision.wrapping_add(1);
+        self.geometry_revision = self.geometry_revision.saturating_add(1);
+        self.invalidate_repeat_draw();
         self.geometry.key = None;
     }
 }
@@ -405,6 +417,7 @@ impl Default for RenderState {
             constants: [[0.0, 0.0, 0.0, 1.0]; 16],
             geometry_revision: 0,
             geometry: GeometryPlan::default(),
+            repeat_draw: None,
             surface: [0, 0],
             raster: RasterState::default(),
             dither: true,
@@ -509,6 +522,7 @@ fn base_name(name: &str) -> &str {
 
 impl ContextCore {
     pub fn configure_surface(&mut self, width: u32, height: u32) {
+        self.render.invalidate_repeat_draw();
         self.render.surface = [width, height];
         self.render.raster.scissor = [
             0,
@@ -524,17 +538,21 @@ impl ContextCore {
         ];
     }
     pub fn configure_context_attributes(&mut self, alpha: bool, depth: bool, stencil: bool) {
+        self.render.invalidate_repeat_draw();
         self.render.context_alpha = alpha;
         self.render.context_depth = depth;
         self.render.context_stencil = stencil;
     }
     pub fn configure_texture_units(&mut self, limit: usize) {
+        self.render.invalidate_repeat_draw();
         self.render.texture_unit_limit = limit;
     }
     pub fn configure_texture_dimension(&mut self, limit: u32) {
+        self.render.invalidate_repeat_draw();
         self.render.texture_dimension_limit = limit;
     }
     pub fn configure_attribute_limit(&mut self, limit: usize) {
+        self.render.invalidate_repeat_draw();
         self.render.attribute_limit = limit.min(16);
         self.render.invalidate_geometry();
     }
@@ -661,6 +679,7 @@ impl ContextCore {
         }
     }
     pub fn prepare_compile(&mut self, handle: Option<ObjectHandle>) -> Reply {
+        self.render.invalidate_repeat_draw();
         if self.lost {
             return Reply::Null;
         }
@@ -690,6 +709,7 @@ impl ContextCore {
         request_id: u32,
         outcome: CompileOutcome,
     ) -> bool {
+        self.render.invalidate_repeat_draw();
         if self.lost {
             return false;
         }
@@ -714,6 +734,7 @@ impl ContextCore {
         true
     }
     pub fn prepare_link(&mut self, handle: Option<ObjectHandle>) -> Reply {
+        self.render.invalidate_repeat_draw();
         if self.lost {
             return Reply::Null;
         }
@@ -767,6 +788,7 @@ impl ContextCore {
         request_id: u32,
         outcome: LinkOutcome,
     ) -> bool {
+        self.render.invalidate_repeat_draw();
         if self.lost {
             return false;
         }
@@ -928,6 +950,7 @@ impl ContextCore {
         Some(name)
     }
     pub fn render_invoke(&mut self, operation: &str, args: &[Argument]) -> Reply {
+        self.render.invalidate_repeat_draw();
         // WEBGL_lose_context may generate INVALID_OPERATION even on a lost context.
         if operation == "recordContextLossError" {
             self.enqueue_error(INVALID_OPERATION);
@@ -1747,6 +1770,84 @@ impl ContextCore {
         (&executable.vertex, &executable.fragment)
     }
 
+    /// Empty stages still occupy 16 zero bytes in RDF8. The run feature
+    /// needs real vertex data and a non-saturated or inactive fragment block.
+    pub fn draw_run_uniforms(&self, snapshot: &DrawSnapshot<()>) -> (&[u8], &[u8], bool) {
+        let executable = self.draw_executable(snapshot);
+        let eligible = executable.layout.vertex_bytes != 0
+            && (executable.layout.fragment_bytes == 0
+                || executable.fragment_uniform_version != u64::MAX);
+        (&executable.vertex, &executable.fragment, eligible)
+    }
+
+    /// Arm only from a successfully published run template in this reply.
+    /// All state-changing command entrances (except setters for non-sampler
+    /// uniforms) invalidate this entry. A hit has no resource writes to perform.
+    pub fn arm_repeat_draw(
+        &mut self,
+        indexed: bool,
+        numbers: [f64; 4],
+        snapshot: &DrawSnapshot<()>,
+    ) {
+        self.render.invalidate_repeat_draw();
+        if self.draw_reply_depth == 0
+            || !snapshot.target.is_default
+            || snapshot.mode != TRIANGLES
+            || snapshot.count == 0
+            || self.render.geometry_revision == u64::MAX
+            || self.render.current != Some(snapshot.program)
+            || !Self::canonical_run_numbers(indexed, numbers)
+        {
+            return;
+        }
+        let Some(program_index) = snapshot
+            .program
+            .slot
+            .checked_sub(1)
+            .map(|slot| slot as usize)
+        else {
+            return;
+        };
+        self.render.repeat_draw = Some(RepeatDrawProof {
+            indexed,
+            numbers,
+            program_index,
+            fragment_version: snapshot.fragment_uniform_version,
+        });
+    }
+
+    pub fn canonical_run_numbers(indexed: bool, numbers: [f64; 4]) -> bool {
+        numbers[0] == f64::from(TRIANGLES)
+            && numbers[1..3]
+                .iter()
+                .all(|n| *n >= 0.0 && *n <= i32::MAX as f64 && n.fract() == 0.0)
+            && (!indexed
+                || numbers[3] >= 0.0
+                    && numbers[3] <= MAX_SAFE_VERSION as f64
+                    && numbers[3].fract() == 0.0)
+    }
+
+    pub fn repeated_draw_vertex(&self, indexed: bool, numbers: [f64; 4]) -> Option<&[u8]> {
+        let proof = self.render.repeat_draw.as_ref()?;
+        if proof.indexed != indexed || proof.numbers != numbers {
+            return None;
+        }
+        let executable = self
+            .render
+            .programs
+            .get(proof.program_index)?
+            .value
+            .as_ref()?
+            .executable
+            .as_ref()?;
+        if proof.fragment_version != executable.fragment_uniform_version
+            || proof.fragment_version == u64::MAX && executable.layout.fragment_bytes != 0
+        {
+            return None;
+        }
+        Some(&executable.vertex)
+    }
+
     /// Validate in the same order as the owned snapshot path. The transport may
     /// borrow the uniforms and reuse the supplied scratch until its next command.
     /// Reference hits identify groups already encoded by this drain.
@@ -1758,6 +1859,7 @@ impl ContextCore {
         previous_geometry: Option<(GeometryKey, DrawIndices)>,
         attributes: &mut Vec<AttributeDraw>,
     ) -> Option<PlannedDraw> {
+        self.render.invalidate_repeat_draw();
         if self.is_context_lost() {
             return None;
         }
@@ -1871,13 +1973,14 @@ impl ContextCore {
             self.record_error(INVALID_OPERATION);
             return None;
         }
-        let reused = previous.filter(|(signature, _)| {
-            self.matches_texture_signature(
-                signature,
-                program_handle,
-                program.link_generation,
-                executable,
-            )
+        let reused = previous.filter(|(signature, textures)| {
+            !textures.is_empty()
+                && self.matches_texture_signature(
+                    signature,
+                    program_handle,
+                    program.link_generation,
+                    executable,
+                )
         });
         let textures = if reused.is_some() {
             Vec::new()
@@ -1906,7 +2009,9 @@ impl ContextCore {
                 .geometry
                 .min_addressable_vertices
                 .is_some_and(|limit| vertex_count.max(1) <= limit);
-        let geometry_hit = proved && previous_geometry == Some((geometry_key, indices));
+        let geometry_hit = proved
+            && self.render.geometry_revision != u64::MAX
+            && previous_geometry == Some((geometry_key, indices));
         if proved {
             attributes.clear();
             if !geometry_hit {

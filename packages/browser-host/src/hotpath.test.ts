@@ -842,3 +842,33 @@ it('continues a live run by identity without resolving the target, but observes 
   expect(pass.draw.mock.calls).toEqual([[3, 1, 0], [3, 1, 0], [3, 2, 0, 0], [3, 1, 0]]);
   await host.dispose();
 });
+
+it('uploads a validated slab in chunks, including row zero exactly once and an ordinary tail', async () => {
+  let ready!: (status: string) => void;
+  const status = new Promise<string>(resolve => { ready = resolve; });
+  const { host, device, pass } = fixture(true, undefined, { mode: 'ready', cutoff: 2, bindingBytes: 32, pipeline: ready });
+  const op = { ...operation(), program: certified(0), attributes: [attribute()], vertexUniforms: new Uint8Array(16).fill(1) };
+  const slab = new Uint8Array(80).subarray(16);
+  for (let i = 0; i < 4; i++) slab.subarray(i * 16, (i + 1) * 16).fill(i + 2);
+  const storage = new Set();
+  device.createBuffer.mockImplementation(({ size, usage }) => {
+    const buffer = { size, destroy: vi.fn() };
+    if (usage & GPUBufferUsage.STORAGE) storage.add(buffer);
+    return buffer;
+  });
+  const upload: number[][] = [];
+  (device.queue.writeBuffer as ReturnType<typeof vi.fn>).mockImplementation(
+    (buffer, _offset, data: Uint8Array, start = 0, size = data.byteLength) => {
+      if (storage.has(buffer)) upload.push(Array.from(data.subarray(start, start + size)));
+    });
+  host.drawRun(op, slab, 16, 4);
+  expect(pass.draw.mock.calls).toEqual(Array.from({ length: 5 }, () => [3, 1, 0]));
+  expect(await status).toBe('ready');
+  pass.draw.mockClear();
+  host.drawRun(op, slab, 16, 4);
+  expect(pass.draw.mock.calls).toEqual([[3, 2, 0, 0], [3, 2, 0, 0], [3, 1, 0]]);
+  expect(upload).toEqual([[...new Array(16).fill(1), ...new Array(16).fill(2)],
+    [...new Array(16).fill(3), ...new Array(16).fill(4)]]);
+  expect(host.stats).toMatchObject({ draws: 10, physicalDraws: 8, fusedDraws: 4, fusedRuns: 2, ordinaryDraws: 6 });
+  await host.dispose();
+});

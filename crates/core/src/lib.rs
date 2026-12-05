@@ -134,6 +134,7 @@ pub struct ContextCore {
     array_binding: Option<BufferHandle>,
     errors: [u32; 5],
     error_count: usize,
+    error_revision: u64,
     lost: bool,
     lost_error_pending: bool,
     render: RenderState,
@@ -158,6 +159,7 @@ impl ContextCore {
             array_binding: None,
             errors: [NO_ERROR; 5],
             error_count: 0,
+            error_revision: 0,
             lost: false,
             lost_error_pending: false,
             render: RenderState::default(),
@@ -181,6 +183,7 @@ impl ContextCore {
     }
 
     fn enqueue_error(&mut self, error: u32) {
+        self.render.invalidate_repeat_draw();
         if !matches!(
             error,
             INVALID_ENUM
@@ -191,11 +194,17 @@ impl ContextCore {
         ) {
             return;
         }
+        self.error_revision = self.error_revision.saturating_add(1);
         if self.errors[..self.error_count].contains(&error) {
             return;
         }
         self.errors[self.error_count] = error;
         self.error_count += 1;
+    }
+
+    /// FIFO consumers use this to cut a run even on a duplicate GL error.
+    pub fn error_revision(&self) -> u64 {
+        self.error_revision
     }
 
     pub fn get_error(&mut self) -> u32 {
@@ -240,6 +249,7 @@ impl ContextCore {
     }
 
     pub fn create_buffer(&mut self) -> Option<BufferHandle> {
+        self.render.invalidate_repeat_draw();
         if self.lost {
             return None;
         }
@@ -313,6 +323,7 @@ impl ContextCore {
     }
 
     pub fn bind_buffer(&mut self, target: u32, handle: Option<BufferHandle>) {
+        self.render.invalidate_repeat_draw();
         if self.lost {
             return;
         }
@@ -368,6 +379,7 @@ impl ContextCore {
     }
 
     pub fn delete_buffer(&mut self, handle: Option<BufferHandle>) {
+        self.render.invalidate_repeat_draw();
         if self.lost {
             return;
         }
@@ -444,12 +456,14 @@ impl ContextCore {
     /// A batch can publish a draw and then remove a deleted buffer's last
     /// VAO reference before the host has read that draw's buffer descriptors.
     pub fn begin_draw_reply(&mut self) {
+        self.render.invalidate_repeat_draw();
         self.draw_reply_depth += 1;
     }
 
     /// Keep those bytes through nested drains. Scan only when a reply actually
     /// delayed reclamation. Lost/disposed contexts have already freed them.
     pub fn finish_draw_reply(&mut self) {
+        self.render.invalidate_repeat_draw();
         self.draw_reply_depth = self.draw_reply_depth.saturating_sub(1);
         if self.draw_reply_depth == 0 && std::mem::take(&mut self.reclaim_draw_buffers) {
             for slot in &mut self.slots {

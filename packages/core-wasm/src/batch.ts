@@ -38,6 +38,10 @@ export const rasterReference = 1;
 export const geometryReference = 2;
 export const textureReference = 4;
 export const compactFragmentUniforms = 1 << 3;
+export const drawReferenceMask = rasterReference | geometryReference | textureReference | compactFragmentUniforms;
+export const validatedDrawRuns = 1 << 4;
+const maxRunRows = 4096;
+const maxRunPayload = 8 * 1024 * 1024;
 
 export interface BatchDrawReferences {
   supported: number;
@@ -100,7 +104,9 @@ export class Reader {
     this.skip(this.u32());
   }
   bytes(): Uint8Array {
-    const length = this.u32();
+    return this.take(this.u32());
+  }
+  take(length: number): Uint8Array {
     this.check(length);
     const value = new Uint8Array(this.data.buffer, this.data.byteOffset + this.offset, length);
     this.offset += length;
@@ -112,6 +118,25 @@ export class Reader {
   private check(length: number): void {
     if (length > this.remaining) throw new Error('Truncated Rust drawing reply.');
   }
+}
+
+/** Validate the entire outer frame before decoding or issuing the template. */
+export function drawRunFrame(reader: Reader) {
+  if (reader.remaining > maxRunPayload) throw new Error('Oversize Rust draw run.');
+  const template = new Reader(reader.bytes());
+  const extraCount = reader.u32();
+  const stride = reader.u32();
+  if (!extraCount || extraCount >= maxRunRows || !stride || stride % 4 ||
+      extraCount > Math.floor(maxRunPayload / stride) || reader.remaining !== extraCount * stride)
+    throw new Error('Invalid Rust draw run row count or stride.');
+  const extraRows = reader.take(reader.remaining);
+  reader.finish();
+  return { template, extraCount, stride, extraRows };
+}
+
+export function resetDrawReferences(previous: BatchDrawReferences): void {
+  previous.raster = previous.geometry = previous.textures = previous.fragmentUniforms =
+    previous.fragmentToken = previous.executable = previous.defaultTarget = undefined;
 }
 
 type Acknowledge = (accepted: boolean) => void;
@@ -142,7 +167,9 @@ export function createCommandBatch(exports: WebAssembly.Exports,
   const stateFinish = exports.rf_batch_finish_state_reply;
   const hasState = typeof stateVersion === 'function' && stateVersion() === 1 &&
     typeof stateRun === 'function' && typeof stateFinish === 'function';
-  const supported = hasState || typeof compact === 'function' ? rasterReference | geometryReference | textureReference | compactFragmentUniforms : 0;
+  const optional = exports.rf_batch_optional_capabilities;
+  const runSupport = hasState && typeof optional === 'function' ? optional() & validatedDrawRuns : 0;
+  const supported = hasState || typeof compact === 'function' ? drawReferenceMask | runSupport : 0;
   const runBatch = hasState ? stateRun : typeof compact === 'function' ? compact : run;
   const finish = hasState ? stateFinish : undefined;
 

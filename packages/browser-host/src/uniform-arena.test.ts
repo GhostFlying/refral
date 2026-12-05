@@ -182,3 +182,18 @@ it('reuses the small record on a new page but never carries it across retirement
   expect(stage(active, bytes(42), null).offsets).toEqual([512]);
   expect(upload().map(w => w.data.length)).toEqual([516]);
 });
+
+it('binds two static storage ranges with no ordinary staging or dynamic offsets', () => {
+  const { arena, allocate, createBindGroup, stage, upload } = fixture();
+  const buffer = {} as GPUBuffer, runLayout = layout(), ordinaryLayout = layout();
+  stage(ordinaryLayout, bytes(1, 2, 3, 4), bytes(11, 12, 13, 14));
+  const vertex = { buffer, offset: 0, size: 48 }, fragment = { buffer, offset: 256, size: 96 };
+  expect(arena.stageRun(runLayout, vertex, fragment).offsets).toEqual([]);
+  expect(createBindGroup.mock.calls[1]?.[0].entries).toEqual([
+    { binding: 0, resource: vertex }, { binding: 1, resource: fragment },
+  ]);
+  expect(allocate).toHaveBeenCalledTimes(2);
+  const next = stage(ordinaryLayout, bytes(5, 6, 7, 8), bytes(15, 16, 17, 18), true);
+  expect(next.offsets).toEqual([256, 256]);
+  expect(upload()[1]!.data.slice(256)).toEqual(bytes(15, 16, 17, 18));
+});

@@ -1,11 +1,15 @@
-import type { LinkedProgram, VertexRunVariant } from '@refral/core-api';
+import type { LinkedProgram, TwoStageRunVariant, VertexRunVariant } from '@refral/core-api';
 
 const uniform = 'ANGLE_defaultUniformBlock';
 const block = 'ANGLE_DefaultUniformBlock';
 const row = 'refralRow';
 const rows = 'refralRows';
 const instance = 'refralInstance';
-const reserved = new Set([uniform, row, rows, instance]);
+const inner = 'refralRunEntry';
+const io = 'RefralRunIO';
+const resultName = 'refralResult';
+const rowField = 'refralRowIndex';
+const reserved = new Set([uniform, row, rows, instance, inner, io, resultName, rowField]);
 const identifier = /^[A-Za-z_][A-Za-z_0-9]*$/;
 const number = /^(?:0[xX][0-9a-fA-F]+[iu]?|(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?[fiu]?)$/;
 // Deliberately not the complete WGSL builtin set. In particular, no atomics,
@@ -19,7 +23,7 @@ const pure = new Set(('abs acos acosh all any asin asinh atan atanh atan2 ceil c
   'textureSampleLevel textureSample textureSampleCompareLevel').split(' '));
 
 function check(ok: unknown): asserts ok {
-  if (!ok) throw new Error('Uncertified vertex record');
+  if (!ok) throw new Error('Uncertified draw record');
 }
 
 interface Token { word: string; start: number; end: number }
@@ -43,7 +47,7 @@ type Attributes = Map<string, string>;
 interface Member { name: string; type: Type; attrs: Attributes }
 interface Fn {
   name: string; params: Member[]; result?: Omit<Member, 'name'>; attrs: Attributes;
-  body: number; close: number; argsEnd: Token;
+  start: number; body: number; close: number; argsEnd: Token;
 }
 interface Layout {
   align: number; size: number; type: Type;
@@ -54,7 +58,7 @@ const scalar = /^(f32|i32|u32|bool)$/;
 const vector = /^vec([234])$/;
 const matrix = /^mat([234])x([234])$/;
 const resource = /^texture_(?:2d|cube)$/;
-const entryBuiltins = new Set(['position', 'vertex_index', 'instance_index']);
+const vertexBuiltins = new Set(['position', 'vertex_index', 'instance_index']);
 const assignments = new Set(['=', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=']);
 const precedence = new Map(['||', '&&', '|', '^', '&', '== !=', '< > <= >=', '<< >>', '+ -', '* / %']
   .flatMap((group, i) => group.split(' ').map(word => [word, i + 1] as const)));
@@ -64,6 +68,15 @@ function rounded(size: number, alignment: number): number {
   check(Number.isSafeInteger(result));
   return result;
 }
+
+interface Local { type?: Type; mutable?: boolean }
+interface Reference { writable: boolean; bounded?: Type }
+const value: Reference = { writable: false };
+const plainRef: Reference = { writable: true };
+const typeText = (type: Type): string => type.element
+  ? `${type.name}<${typeText(type.element)}${type.count === undefined ? '' : ', ' + type.count}>` : type.name;
+const attrsText = (attrs: Attributes) => [...attrs].map(([name, value]) => `@${name}${value ? '(' + value + ')' : ''} `).join('');
+const memberText = (m: Member) => `${attrsText(m.attrs)}${m.name}: ${typeText(m.type)}`;
 
 class Module {
   readonly tokens: Token[];
@@ -77,17 +90,26 @@ class Module {
   private readonly layouts = new Map<string, Layout>();
   private readonly visiting = new Set<string>();
   private position = 0;
-  private scopes: Set<string>[] = [];
+  private scopes: Map<string, Local>[] = [];
   private calls = new Set<string>();
   private accessesDriverInstance = false;
   private diagnostic = false;
   private replacedBlock = false;
 
-  private readonly program: LinkedProgram;
+  private readonly source: string;
+  private readonly binding: 0 | 1;
 
-  constructor(program: LinkedProgram) {
+  private readonly program: LinkedProgram;
+  private readonly stage: 'vertex' | 'fragment';
+  private readonly both: boolean;
+
+  constructor(program: LinkedProgram, stage: 'vertex' | 'fragment' = 'vertex', both = false) {
     this.program = program;
-    this.tokens = tokenize(program.vertexWGSL);
+    this.stage = stage;
+    this.both = both;
+    this.source = stage === 'vertex' ? program.vertexWGSL : program.fragmentWGSL;
+    this.binding = stage === 'vertex' ? 0 : 1;
+    this.tokens = tokenize(this.source);
   }
   private peek(next = 0) { return this.tokens[this.position + next]?.word ?? ''; }
   private take() { const token = this.tokens[this.position++]; check(token); return token; }
@@ -109,14 +131,19 @@ class Module {
       const name = this.name();
       check(allowed.includes(name) && !result.has(name));
       let value = '';
-      if (name !== 'vertex' && name !== 'invariant') {
+      if (name !== 'vertex' && name !== 'fragment' && name !== 'invariant') {
         this.expect('(');
         if (name === 'builtin') {
-          value = this.name(); check(entryBuiltins.has(value));
+          value = this.name();
+          check(vertexBuiltins.has(value) || this.both && value === 'front_facing');
         } else if (name === 'interpolate') {
           value = this.name();
           check(['flat', 'linear', 'perspective'].includes(value));
-          if (this.eat(',')) check(['center', 'centroid', 'sample', 'first', 'either'].includes(this.name()));
+          if (this.eat(',')) {
+            const sampling = this.name();
+            check(['center', 'centroid', 'sample', 'first', 'either'].includes(sampling));
+            value += ', ' + sampling;
+          }
         } else value = String(this.integer());
         this.expect(')');
       }
@@ -127,6 +154,11 @@ class Module {
 
   private type(): Type {
     const name = this.name();
+    if (name === 'ptr' && this.stage === 'fragment') {
+      this.expect('<'); this.expect('function'); this.expect(',');
+      const element = this.type(); this.expect('>');
+      return { name, element };
+    }
     if (vector.test(name) || matrix.test(name) || resource.test(name) || name === 'array') {
       this.expect('<');
       const element = this.type();
@@ -147,7 +179,7 @@ class Module {
   private declaration(): void {
     const start = this.tokens[this.position]!.start;
     if (this.eat(';')) return;
-    const attrs = this.attrs(['group', 'binding', 'vertex']);
+    const attrs = this.attrs(['group', 'binding', this.stage]);
     if (this.eat('diagnostic')) {
       check(!attrs.size && !this.diagnostic);
       this.diagnostic = true;
@@ -185,7 +217,7 @@ class Module {
         check(attrs.size === 2 && attrs.has('group') && attrs.has('binding'));
         const key = attrs.get('group') + ':' + attrs.get('binding');
         check(!this.bindings.has(key)); this.bindings.add(key);
-        if (key === '0:0') {
+        if (key === '0:' + this.binding) {
           check(name === uniform && space === 'uniform' && type.name === block);
           this.replacedBlock = true;
         } else if (key === '2:0') check(name === 'ANGLEUniforms' && space === 'uniform' && type.name === 'ANGLEUniformBlock');
@@ -209,17 +241,17 @@ class Module {
       }
       const end = this.expect(';').end;
       if (name === uniform) {
-        check(this.replacedBlock && space === 'uniform' && attrs.get('group') === '0' && attrs.get('binding') === '0');
-        this.edits.push({ start, end, replacement: `@group(0) @binding(0) var<storage, read> ${rows} : array<${block}>;\nvar<private> ${row} : u32;` });
+        check(this.replacedBlock && space === 'uniform' && attrs.get('group') === '0' && attrs.get('binding') === String(this.binding));
+        this.edits.push({ start, end, replacement: `@group(0) @binding(${this.binding}) var<storage, read> ${rows} : array<${block}>;\nvar<private> ${row} : u32;` });
       }
       this.globals.set(name, { type, space });
     } else if (this.eat('fn')) {
-      check(!attrs.size || (attrs.size === 1 && attrs.has('vertex')));
+      check(!attrs.size || (attrs.size === 1 && attrs.has(this.stage)));
       const name = this.name(); this.unique(name);
       this.expect('(');
       const params: Member[] = [];
       while (this.peek() !== ')') {
-        const member = this.member(this.attrs(['location', 'builtin']));
+        const member = this.member(this.attrs(this.both ? ['location', 'builtin', 'interpolate'] : ['location', 'builtin']));
         check(!params.some(other => other.name === member.name));
         params.push(member);
         if (!this.eat(',')) break;
@@ -235,7 +267,7 @@ class Module {
         if (word === '{') depth++;
         if (word === '}') depth--;
       }
-      this.functions.set(name, { name, params, attrs, body, close: this.position, argsEnd, ...(result ? { result } : {}) });
+      this.functions.set(name, { name, params, attrs, start, body, close: this.position, argsEnd, ...(result ? { result } : {}) });
     } else check(false);
   }
 
@@ -245,18 +277,39 @@ class Module {
     if (type.element) this.known(type.element);
   }
 
-  // Returns whether the expression is a writable reference. Parentheses and
-  // member/index selection preserve that property, operations and calls do not.
-  private expression(minimum = 1, constant = false): boolean {
-    let writable = false;
+  private local(name: string): Local | undefined {
+    for (let i = this.scopes.length - 1; i >= 0; i--) {
+      const found = this.scopes[i]!.get(name);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  // Pointer values never enter expression evaluation. A helper parameter can
+  // only be dereferenced or forwarded to another proved function parameter.
+  // Address-of is restricted to a whole, explicitly typed function variable.
+  private pointerArgument(type: Type): void {
+    const address = this.eat('&');
+    const local = this.local(this.name());
+    check(local?.type && (address ? local.mutable && typeText(local.type) === typeText(type.element!)
+      : typeText(local.type) === typeText(type)));
+    check(this.peek() === ',' || this.peek() === ')');
+  }
+
+  private expression(minimum = 1, constant = false): Reference {
+    let ref = value;
     if (this.eat('!') || this.eat('~') || this.eat('-')) this.expression(11, constant);
-    else if (this.eat('(')) { writable = this.expression(1, constant); this.expect(')'); }
+    else if (this.stage === 'fragment' && this.eat('*')) {
+      const pointer = this.local(this.name())?.type;
+      check(!constant && pointer?.name === 'ptr' && this.peek() !== '.' && this.peek() !== '[');
+      ref = { writable: true, bounded: pointer.element! };
+    } else if (this.eat('(')) { ref = this.expression(1, constant); this.expect(')'); }
     else {
       const token = this.take();
       const word = token.word;
       if (!number.test(word) && word !== 'true' && word !== 'false') {
         check(identifier.test(word));
-        const local = this.scopes.some(scope => scope.has(word));
+        const local = this.local(word);
         const global = this.globals.get(word);
         const constructor = scalar.test(word) || vector.test(word) || matrix.test(word) || word === 'array' || this.structs.has(word);
         if (!local && (vector.test(word) || matrix.test(word) || word === 'array' || word === 'bitcast') && this.peek() === '<') {
@@ -265,38 +318,70 @@ class Module {
           this.expect('>'); check(this.peek() === '(');
         }
         if (this.eat('(')) {
-          check(!local && !global && (constructor || word === 'bitcast' ||
-            !constant && (pure.has(word) || this.functions.has(word))));
-          if (this.functions.has(word)) this.calls.add(word);
+          const fn = this.functions.get(word);
+          check(!local && !global && (constructor || word === 'bitcast' || !constant &&
+            (fn || pure.has(word) && !(this.stage === 'fragment' && word === 'textureSample'))));
+          if (fn) this.calls.add(word);
+          let argc = 0;
           while (!this.eat(')')) {
-            this.expression(1, constant);
+            const param = fn?.params[argc++]?.type;
+            if (param?.name === 'ptr') this.pointerArgument(param);
+            else this.expression(1, constant);
             if (!this.eat(',')) { this.expect(')'); break; }
           }
+          if (this.both && fn) check(argc === fn.params.length);
         } else {
-          check(!constant && (local || global));
-          writable = local || global?.space === 'private';
-          if (word === uniform) this.edits.push({ start: token.start, end: token.end, replacement: `${rows}[${row}]` });
+          check(!constant && (local || global) && local?.type?.name !== 'ptr');
+          if (local ? !this.both || local.mutable : global?.space === 'private') ref = plainRef;
+          if (word === uniform) {
+            if (this.both) ref = { writable: false, bounded: global!.type };
+            this.edits.push({ start: token.start, end: token.end, replacement: `${rows}[${row}]` });
+          }
         }
       }
     }
     while (true) {
       if (this.eat('.')) {
         const member = this.name();
-        check(this.fields.has(member) || /^[xyzw]{1,4}$|^[rgba]{1,4}$/.test(member));
+        if (ref.bounded) {
+          const type: Type = ref.bounded;
+          const vec = vector.exec(type.name);
+          let nested = this.structs.get(type.name)?.find(field => field.name === member)?.type;
+          if (vec && /^[xyzw]{1,4}$|^[rgba]{1,4}$/.test(member)) {
+            const letters = /^[xyzw]+$/.test(member) ? 'xyzw' : 'rgba';
+            check([...member].every(c => letters.indexOf(c) < Number(vec[1])));
+            // Multi-component swizzles are values, never writable references.
+            if (member.length === 1) nested = type.element!;
+            else {
+              ref = { writable: false, bounded: { name: 'vec' + member.length, element: type.element! } };
+              continue;
+            }
+          }
+          check(nested);
+          ref = { writable: ref.writable, bounded: nested };
+        } else check(this.fields.has(member) || /^[xyzw]{1,4}$|^[rgba]{1,4}$/.test(member));
         if (member === 'baseInstance' || member === 'acbBufferOffsets') this.accessesDriverInstance = true;
         continue;
       }
       if (this.eat('[')) {
-        this.expression(1, constant); this.expect(']'); continue;
+        if (ref.bounded) {
+          const type: Type = ref.bounded;
+          const vec = vector.exec(type.name), mat = matrix.exec(type.name);
+          const word = this.take().word;
+          check(/^(0|[1-9][0-9]*)[iu]?$/.test(word));
+          check(Number(word.replace(/[iu]$/, '')) < (type.count ?? Number((vec ?? mat)?.[1])));
+          ref = { writable: ref.writable, bounded: mat ? { name: 'vec' + mat[2], element: type.element! } : type.element! };
+        } else this.expression(1, constant);
+        this.expect(']'); continue;
       }
       const next = this.peek();
       const shift = (next === '<' || next === '>') && this.peek(1) === next &&
         this.tokens[this.position]!.end === this.tokens[this.position + 1]!.start;
       const level = precedence.get(shift ? next + next : next) ?? 0;
-      if (level < minimum) return writable;
+      if (level < minimum) return ref;
       this.position += shift ? 2 : 1;
       this.expression(level + 1, constant);
-      writable = false;
+      ref = value;
     }
   }
 
@@ -306,12 +391,13 @@ class Module {
       this.take();
       const name = this.name();
       check(!this.symbols.has(name) && !pure.has(name) && !this.scopes.some(scope => scope.has(name)));
-      if (this.eat(':')) this.known(this.type());
+      const type = this.eat(':') ? this.type() : undefined;
+      if (type) this.known(type);
       if (this.eat('=')) this.expression();
-      this.scopes.at(-1)!.add(name);
+      this.scopes.at(-1)!.set(name, { ...(type ? { type } : {}), mutable: word === 'var' });
       if (!simple) this.expect(';');
     } else if (simple) {
-      const writable = this.expression();
+      const { writable } = this.expression();
       if (assignments.has(this.peek())) { check(writable); this.take(); this.expression(); }
       else if (this.peek() === '++' || this.peek() === '--') { check(writable); this.take(); }
     } else if (word === '{') this.body();
@@ -322,7 +408,7 @@ class Module {
         if (this.peek() === 'if') this.statement(); else this.body();
       }
     } else if (this.eat('for')) {
-      this.scopes.push(new Set());
+      this.scopes.push(new Map());
       this.expect('(');
       if (!this.eat(';')) { this.statement(true); this.expect(';'); }
       if (!this.eat(';')) { this.expression(); this.expect(';'); }
@@ -343,7 +429,7 @@ class Module {
 
   private body(): void {
     this.expect('{');
-    this.scopes.push(new Set());
+    this.scopes.push(new Map());
     while (!this.eat('}')) this.statement();
     this.scopes.pop();
   }
@@ -392,7 +478,7 @@ class Module {
   private proveLayout(): number {
     const physical = this.layout({ name: block });
     const stride = rounded(physical.size, physical.align);
-    check(stride === this.program.vertexUniformBufferSize && stride > 0 && stride % 4 === 0 && stride <= 256 * 1024);
+    check(stride === (this.binding === 0 ? this.program.vertexUniformBufferSize : this.program.fragmentUniformBufferSize) && stride > 0 && stride % 4 === 0 && stride <= 256 * 1024);
     // Compare every named reflected leaf, and require coverage of every physical
     // value byte (as opposed to implicit or explicit padding).
     const covered = new Set<number>();
@@ -407,7 +493,8 @@ class Module {
       for (let i = at; i < at + size; i += 4) { check(!covered.has(i)); covered.add(i); }
     };
     for (const leaf of this.program.uniforms) {
-      if (leaf.vertexOffset === null) continue;
+      const reflectedOffset = this.binding === 0 ? leaf.vertexOffset : leaf.fragmentOffset;
+      if (reflectedOffset === null) continue;
       check(/^[A-Za-z_][A-Za-z_0-9]*(?:\[[0-9]+\])?(?:\.[A-Za-z_][A-Za-z_0-9]*(?:\[[0-9]+\])?)*$/.test(leaf.name));
       const path = leaf.name.split('.');
       let layout = physical, offset = 0;
@@ -423,7 +510,7 @@ class Module {
         offset += index * layout.stride!;
         layout = layout.element!;
       }
-      check(offset === leaf.vertexOffset);
+      check(offset === reflectedOffset);
       const count = leaf.size;
       check(Number.isSafeInteger(count) && count > 0 && count <= stride / 4);
       if (leaf.arrayStride) {
@@ -464,40 +551,33 @@ class Module {
     return stride;
   }
 
-  build(): VertexRunVariant {
-    while (this.peek()) this.declaration();
-    check(this.replacedBlock && this.program.vertexEntryPoint === 'wgslMain');
-    const entry = this.functions.get('wgslMain');
-    check(entry && entry.attrs.has('vertex') && entry.result && entry.params.length <= 1);
-    if (entry.params.length) {
-      const param = entry.params[0]!;
-      check(!param.attrs.size && param.type.name === 'ANGLE_Input_Annotated');
-      const members = this.structs.get(param.type.name);
-      check(members && members.every(member => member.attrs.has('location') && !member.attrs.has('builtin')));
-      const locations = new Set<number>();
-      for (const attr of this.program.attributes) {
-        const columns = attr.type === 35674 ? 2 : attr.type === 35675 ? 3 : attr.type === 35676 ? 4 : 1;
-        for (let i = 0; i < attr.size * columns; i++) locations.add(attr.location + i);
-      }
-      check(members.every(member => locations.delete(Number(member.attrs.get('location')))) && !locations.size);
-    } else check(!this.program.attributes.length);
-    const outputs = this.structs.get(entry.result.type.name);
-    check((entry.result.attrs.get('builtin') === 'position' && !outputs) ||
-      outputs && !entry.result.attrs.size && outputs.every(member =>
-        member.attrs.get('builtin') === 'position' || member.attrs.has('location') && !member.attrs.has('builtin')));
+  private proveBodies(entry: Fn): void {
     for (const members of this.structs.values()) for (const member of members) this.known(member.type);
     for (const global of this.globals.values()) this.known(global.type);
     const effects = new Map<string, { calls: Set<string>; instance: boolean }>();
     for (const fn of this.functions.values()) {
       const point = fn.name === 'refralPointMain';
       check(!fn.attrs.size || fn === entry || point);
-      check(!fn.result?.attrs.has('builtin') || fn.result.attrs.get('builtin') === 'position');
-      if (fn.result) this.known(fn.result.type);
-      const locals = new Set<string>();
+      if (fn.result) {
+        this.known(fn.result.type);
+        if (!this.both) check(!fn.result.attrs.has('builtin') || fn.result.attrs.get('builtin') === 'position');
+        else if (fn !== entry && !point) check(!fn.result.attrs.size);
+      }
+      const locals = new Map<string, Local>();
       for (const param of fn.params) {
         check(!this.symbols.has(param.name) && !pure.has(param.name));
-        check(!param.attrs.size || point && param.attrs.size === 1 && param.attrs.get('builtin') === 'vertex_index');
-        this.known(param.type); locals.add(param.name);
+        check(!param.attrs.size || this.both && fn === entry ||
+          point && param.attrs.size === 1 && (this.stage === 'vertex'
+            ? param.attrs.get('builtin') === 'vertex_index'
+            : param.attrs.get('location') === '8' && typeText(param.type) === 'vec2<f32>'));
+        if (param.type.name === 'ptr') {
+          check(this.stage === 'fragment' && fn !== entry && !fn.attrs.size && !param.attrs.size);
+          this.known(param.type.element!);
+          // This narrow shape covers ANGLE's inout lighting structs and scalar
+          // values. No resource, nested pointer, or runtime array can enter.
+          this.proveLocalValue(param.type.element!, new Set());
+        } else this.known(param.type);
+        locals.set(param.name, { type: param.type });
       }
       this.scopes = [locals];
       this.calls = new Set();
@@ -507,27 +587,170 @@ class Module {
       check(this.position === fn.close);
       effects.set(fn.name, { calls: this.calls, instance: this.accessesDriverInstance });
     }
-    const seen = new Set<string>();
+    const seen = new Set<string>(), active = new Set<string>();
     const reachable = (name: string): void => {
+      check(!active.has(name) && name !== 'refralPointMain');
       if (seen.has(name)) return;
-      check(name !== 'refralPointMain');
-      seen.add(name);
+      active.add(name);
       const effect = effects.get(name)!;
       check(!effect.instance);
       for (const call of effect.calls) reachable(call);
+      active.delete(name); seen.add(name);
     };
     reachable(entry.name);
+    if (this.both) for (const effect of effects.values()) check(!effect.calls.has(entry.name));
+  }
+
+  private proveLocalValue(type: Type, active: Set<string>): void {
+    if (scalar.test(type.name) || vector.test(type.name) || matrix.test(type.name)) return;
+    if (type.name === 'array') { this.proveLocalValue(type.element!, active); return; }
+    const members = this.structs.get(type.name);
+    check(members && !active.has(type.name));
+    active.add(type.name);
+    for (const member of members) {
+      check(!member.attrs.size);
+      this.proveLocalValue(member.type, active);
+    }
+    active.delete(type.name);
+  }
+
+  private entry(): Fn {
+    while (this.peek()) this.declaration();
+    const selected = this.stage === 'vertex' ? this.program.vertexEntryPoint : this.program.fragmentEntryPoint;
+    const entry = this.functions.get(selected);
+    check(this.replacedBlock && entry && entry.attrs.has(this.stage) && entry.result);
+    return entry;
+  }
+
+  private vertexInputs(inputs: Member[]): void {
+    const locations = new Set<number>();
+    for (const attr of this.program.attributes) {
+      const columns = attr.type === 35674 ? 2 : attr.type === 35675 ? 3 : attr.type === 35676 ? 4 : 1;
+      for (let i = 0; i < attr.size * columns; i++) {
+        check(!this.both || !locations.has(attr.location + i));
+        locations.add(attr.location + i);
+      }
+    }
+    check(inputs.every(member => member.attrs.has('location') && !member.attrs.has('builtin') &&
+      locations.delete(Number(member.attrs.get('location')))) && !locations.size);
+  }
+
+  private emit(entry: Fn, stride: number): VertexRunVariant {
+    let wgsl = this.source;
+    for (const { start, end, replacement } of this.edits.sort((a, b) => b.start - a.start))
+      wgsl = wgsl.slice(0, start) + replacement + wgsl.slice(end);
+    return Object.freeze({ wgsl, entryPoint: entry.name, stride });
+  }
+
+  build(): VertexRunVariant {
+    const entry = this.entry();
+    check(entry.name === 'wgslMain' && entry.params.length <= 1);
+    if (entry.params.length) {
+      const param = entry.params[0]!;
+      check(!param.attrs.size && param.type.name === 'ANGLE_Input_Annotated');
+      const members = this.structs.get(param.type.name);
+      check(members);
+      this.vertexInputs(members);
+    } else check(!this.program.attributes.length);
+    const outputs = this.structs.get(entry.result!.type.name);
+    check((entry.result!.attrs.get('builtin') === 'position' && !outputs) ||
+      outputs && !entry.result!.attrs.size && outputs.every(member =>
+        member.attrs.get('builtin') === 'position' || member.attrs.has('location') && !member.attrs.has('builtin')));
+    this.proveBodies(entry);
     const stride = this.proveLayout();
     const open = this.tokens[entry.body]!.end;
     // Accept either generated signature, including a trailing comma if present.
     const comma = entry.params.length && this.tokens[this.tokens.indexOf(entry.argsEnd) - 1]!.word !== ',' ? ', ' : '';
     this.edits.push({ start: entry.argsEnd.start, end: entry.argsEnd.start,
       replacement: `${comma}@builtin(instance_index) ${instance} : u32` },
-    { start: open, end: open, replacement: `\n  ${row} = ${instance};` });
-    let wgsl = this.program.vertexWGSL;
-    for (const { start, end, replacement } of this.edits.sort((a, b) => b.start - a.start))
-      wgsl = wgsl.slice(0, start) + replacement + wgsl.slice(end);
-    return Object.freeze({ wgsl, entryPoint: entry.name, stride });
+    { start: open, end: open, replacement: `
+  ${row} = ${instance};` });
+    return this.emit(entry, stride);
+  }
+
+  private flatten(member: Member): Member[] {
+    const fields = this.structs.get(member.type.name);
+    if (!fields) return [member];
+    check(!member.attrs.size);
+    return fields;
+  }
+
+  proveStage() {
+    const entry = this.entry();
+    const output = { name: resultName, ...entry.result! };
+    const inputs = entry.params.flatMap(param => this.flatten(param));
+    const outputs = this.flatten(output);
+    const checkIO = (members: Member[], direction: 'input' | 'output') => {
+      const locations = new Map<number, Member>();
+      const builtins = new Set<string>();
+      let components = 0;
+      for (const member of members) {
+        const builtin = member.attrs.get('builtin');
+        const location = member.attrs.get('location');
+        const shape = typeText(member.type);
+        if (builtin) {
+          check(!builtins.has(builtin) && location === undefined);
+          check([...member.attrs.keys()].every(key => key === 'builtin' ||
+            key === 'invariant' && builtin === 'position' && direction === 'output'));
+          check(builtin === 'position' && shape === 'vec4<f32>' &&
+              (this.stage === 'vertex' ? direction === 'output' : direction === 'input') ||
+            builtin === 'front_facing' && shape === 'bool' && this.stage === 'fragment' && direction === 'input');
+          builtins.add(builtin);
+        } else {
+          const width = /^(?:vec([234])<(?:f32|i32|u32)>|f32|i32|u32)$/.exec(shape);
+          check(width && location !== undefined && !locations.has(Number(location)) &&
+            [...member.attrs.keys()].every(key => key === 'location' || key === 'interpolate' &&
+              (this.stage === 'vertex' ? direction === 'output' : direction === 'input')));
+          locations.set(Number(location), member);
+          components += Number(width[1] ?? 1);
+        }
+      }
+      return { locations, builtins, components };
+    };
+    const input = checkIO(inputs, 'input'), out = checkIO(outputs, 'output');
+    if (this.stage === 'vertex') {
+      this.vertexInputs(inputs);
+      check(out.builtins.has('position'));
+    } else {
+      check(outputs.length === 1 && out.locations.has(0) && typeText(outputs[0]!.type) === 'vec4<f32>');
+    }
+    this.proveBodies(entry);
+    return { entry, stride: this.proveLayout(), outputs, input, out };
+  }
+
+  wrap(proof: ReturnType<Module['proveStage']>, location: number): VertexRunVariant {
+    const { entry, stride, outputs } = proof;
+    const signature = entry.params.map(param => `${param.name}: ${typeText(param.type)}`).join(', ');
+    const returnType = typeText(entry.result!.type);
+    const args = entry.params.map(param => param.name).join(', ');
+    const rowIO = `@location(${location}) @interpolate(flat) ${rowField}: u32`;
+    this.edits.push({ start: entry.start, end: this.tokens[entry.body]!.start,
+      replacement: `fn ${inner}(${signature}) -> ${returnType} ` });
+    const params = entry.params.map(memberText);
+    let wrapper: string;
+    if (this.stage === 'vertex') {
+      params.push(`@builtin(instance_index) ${instance}: u32`);
+      const fields = outputs.map(memberText).concat(rowIO).join(', ');
+      const values = outputs.map(member => member.name === resultName ? resultName : `${resultName}.${member.name}`);
+      wrapper = `
+struct ${io} { ${fields} }
+@vertex fn ${entry.name}(${params.join(', ')}) -> ${io} {
+  ${row} = ${instance};
+  let ${resultName} = ${inner}(${args});
+  return ${io}(${values.concat(instance).join(', ')});
+}
+`;
+    } else {
+      params.push(rowIO);
+      wrapper = `
+@fragment fn ${entry.name}(${params.join(', ')}) -> ${attrsText(entry.result!.attrs)}${returnType} {
+  ${row} = ${rowField};
+  return ${inner}(${args});
+}
+`;
+    }
+    this.edits.push({ start: this.source.length, end: this.source.length, replacement: wrapper });
+    return this.emit(entry, stride);
   }
 }
 
@@ -543,5 +766,45 @@ export function buildVertexRunVariant(linked: LinkedProgram): VertexRunVariant |
     catch { /* An unknown generated shape remains on the ordinary shader. */ }
   }
   cache.set(linked, result);
+  return result;
+}
+
+
+const twoStageCache = new WeakMap<LinkedProgram, TwoStageRunVariant | null>();
+
+/** Certify both selected interfaces independently of the V-only executable. */
+export function buildTwoStageRunVariant(linked: LinkedProgram): TwoStageRunVariant | null {
+  const cached = twoStageCache.get(linked);
+  if (cached !== undefined) return cached;
+  let result: TwoStageRunVariant | null = null;
+  if (linked.success && linked.vertexUniformBufferSize && linked.fragmentUniformBufferSize) {
+    try {
+      const vertex = new Module(linked, 'vertex', true);
+      const fragment = new Module(linked, 'fragment', true);
+      const v = vertex.proveStage(), f = fragment.proveStage();
+      const interpolation = (m: Member) => {
+        const mode = m.attrs.get('interpolate') ?? 'perspective';
+        return mode.includes(',') ? mode : mode + (mode === 'flat' ? ', first' : ', center');
+      };
+      const used = new Set(v.out.locations.keys());
+      for (const [location, input] of f.input.locations) {
+        const output = v.out.locations.get(location);
+        check(output && typeText(output.type) === typeText(input.type) && interpolation(output) === interpolation(input));
+        used.add(location);
+      }
+      let location = 0;
+      while (used.has(location)) location++;
+      const fragmentReserved = Number(f.input.builtins.has('front_facing'));
+      result = Object.freeze({
+        vertex: vertex.wrap(v, location), fragment: fragment.wrap(f, location), location,
+        locationLimit: Math.max(location, ...used) + 1,
+        variables: 1 + Math.max(v.out.locations.size, f.input.locations.size + fragmentReserved),
+        // Historical implementations may count each fragment builtin as a full
+        // slot. Use the stricter bound when a legacy limit is exposed.
+        components: 1 + Math.max(v.out.components, f.input.components + fragmentReserved * 4),
+      });
+    } catch { /* Keep the installed program and the independent V-only verdict. */ }
+  }
+  twoStageCache.set(linked, result);
   return result;
 }

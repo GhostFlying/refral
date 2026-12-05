@@ -62,16 +62,29 @@ export interface ProgramSampler {
   textureBinding: number;
 }
 
-export interface VertexRunVariant {
+export interface RunStageVariant {
   readonly wgsl: string;
   readonly entryPoint: string;
-  /** Certifies the identical physical vertex UBO as a dense storage array element. */
+  /** Certifies the identical physical stage UBO as a dense storage array element. */
   readonly stride: number;
+}
+
+export type VertexRunVariant = RunStageVariant;
+
+export interface TwoStageRunVariant {
+  readonly vertex: RunStageVariant;
+  readonly fragment: RunStageVariant;
+  /** Required location bound, stage counts (including reserved builtins), and legacy component count. */
+  readonly location: number;
+  readonly locationLimit: number;
+  readonly variables: number;
+  readonly components: number;
 }
 
 export interface LinkedProgram {
   /** Private optional executable, built lazily without changing the linked shader or its diagnostics. */
   readonly buildVertexRunVariant?: (linked: LinkedProgram) => VertexRunVariant | null;
+  readonly buildTwoStageRunVariant?: (linked: LinkedProgram) => TwoStageRunVariant | null;
   success: boolean;
   log: string;
   vertexWGSL: string;

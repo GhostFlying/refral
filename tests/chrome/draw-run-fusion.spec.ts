@@ -503,3 +503,232 @@ test('instances preserve equal-depth and stencil ordering across finish and rast
     expect(result.gpuErrors, result.route).toEqual([]);
   }
 });
+
+test('two-stage indexed rows preserve clipping, fragment branches and depth on both cores', async ({ page }) => {
+  await page.goto('/packages/compiler/test/browser.html');
+  const results = await page.evaluate(async () => {
+    const hostURL = '/packages/browser-host/src/draw-runs.ts', runtimeURL = '/packages/webgl/src/index.ts';
+    const { drawRunTesting } = await import(hostURL) as typeof import('../../packages/browser-host/src/draw-runs.js');
+    const { createWebGLOnWebGPU, getTestingHooks } = await import(runtimeURL) as typeof import('../../packages/webgl/src/index.js');
+    const results = [];
+    for (const route of ['native', 'ordinary-js', 'ordinary-rust', 'ready-js', 'ready-rust', 'auto-js', 'auto-rust',
+      'fallback-js', 'fallback-rust', 'slots-js', 'slots-rust']) {
+      const canvas = document.createElement('canvas');
+      canvas.width = 24; canvas.height = 4;
+      const native = route === 'native', auto = route.startsWith('auto');
+      const ordinary = route.startsWith('ordinary'), fallback = route.startsWith('fallback'), slots = route.startsWith('slots');
+      const verdicts: string[] = [];
+      if (!native) drawRunTesting.set(canvas, {
+        ...(auto ? {} : { mode: ordinary ? 'ordinary' : 'ready' }),
+        twoStage: true, cutoff: 2, bindingBytes: 96, pageBytes: 768,
+        ...(slots ? { fragmentStorageSlots: 0 } : {}),
+        pipeline: (status, mode) => verdicts.push(`${mode}:${status}`),
+      });
+      const attrs = { antialias: false, depth: true, preserveDrawingBuffer: true };
+      const gl = native ? canvas.getContext('webgl', attrs) as WebGLRenderingContext : await createWebGLOnWebGPU(canvas,
+        { version: 1, core: route.endsWith('rust') ? 'rust' : 'js', ...attrs });
+      const hooks = native ? null : getTestingHooks(gl);
+      const program = gl.createProgram()!;
+      for (const [stage, source] of [
+        [gl.VERTEX_SHADER, `attribute vec2 p;
+          uniform vec4 transform; varying vec2 uv;
+          void main(){ uv=p; gl_Position=vec4(p.x*transform.x+transform.y,p.y,transform.z,1.); }`],
+        [gl.FRAGMENT_SHADER, `precision mediump float; varying vec2 uv;
+          uniform vec3 diffuse; uniform vec3 emissive; uniform bool alternate;
+          struct Lighting { vec3 color; };
+          void shade(inout Lighting light, vec3 c) { light.color += c; }
+          void main() {
+            Lighting light; light.color = emissive;
+            if (alternate && uv.x < 2.) { shade(light, diffuse.bgr); }
+            else { shade(light, diffuse); }
+            gl_FragColor=vec4(light.color,1.);
+          }`],
+      ] as const) {
+        const shader = gl.createShader(stage)!;
+        gl.shaderSource(shader, source); gl.compileShader(shader); gl.attachShader(program, shader);
+        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader)!);
+      }
+      gl.linkProgram(program); gl.useProgram(program);
+      const linkLog = gl.getProgramInfoLog(program);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(linkLog ?? 'link failed');
+      const uniform = (name: string) => gl.getUniformLocation(program, name);
+      const transform = uniform('transform'), diffuse = uniform('diffuse'), emissive = uniform('emissive'), alternate = uniform('alternate');
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([4,4,-1,-1,1,-1,1,1,-1,1]), gl.STATIC_DRAW);
+      const location = gl.getAttribLocation(program, 'p');
+      gl.vertexAttribPointer(location, 2, gl.FLOAT, false, 0, 0); gl.enableVertexAttribArray(location);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array([0,0,0,1,2,3,1,3,4]), gl.STATIC_DRAW);
+      gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+      const clear = () => gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      const row = (i: number, d: number, far = false) => {
+        const shift = -1 + (i + .5) / 6;
+        gl.uniform4f(transform, 1/12, shift, far ? .5 : 0, 0);
+        gl.uniform3f(diffuse, far ? 0 : d, far ? 1 : 0, 0);
+        gl.uniform1i(alternate, i & 1);
+        gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 6);
+      };
+      const warm = () => {
+        clear();
+        for (let i = 0; i < (auto ? 1030 : 70); i++) row(i % 12, ((i % 7) + 1) / 8);
+        gl.flush();
+      };
+      if (!native && !ordinary) {
+        warm(); warm();
+        for (let i = 0; i < 100 && !verdicts.length; i++) await new Promise(resolve => setTimeout(resolve, 10));
+        for (let i = 0; i < 4; i++) {
+          warm();
+          await hooks!.device.queue.onSubmittedWorkDone();
+        }
+      }
+      let pairGroups = 0;
+      const originalGroup = hooks?.device.createBindGroup;
+      if (fallback) hooks!.device.createBindGroup = function(descriptor) {
+        const entries = [...descriptor.entries];
+        if (entries.length === 2 && entries.every(entry => 'buffer' in entry.resource && 'offset' in entry.resource) &&
+            ++pairGroups === 2) throw Error('forced second chunk failure');
+        return originalGroup!.call(this, descriptor);
+      };
+      const before = hooks ? { ...hooks.stats } : null;
+      clear();
+      for (let i = -1; i <= 12; i++) {
+        if (i === 2 || i === 8) gl.uniform3f(emissive, 0, i === 2 ? 1 : 0, 0);
+        const d = (i + 2) / 16;
+        row(i, d);
+        row(i, 0, true); // A later farther instance must not cover the first.
+      }
+      gl.enable(gl.SCISSOR_TEST); gl.scissor(0, 0, 2, 4);
+      gl.uniform3f(emissive, 0, 0, 1);
+      row(0, 1); row(1, 1); // First tile only, equal depth and a nonuniform state barrier.
+      gl.disable(gl.SCISSOR_TEST);
+      const pixels = new Uint8Array(24 * 4 * 4);
+      gl.readPixels(0, 0, 24, 4, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      const error = gl.getError();
+      const after = hooks ? { ...hooks.stats } : null;
+      const gpuErrors = hooks ? [...hooks.errors] : [];
+      if (fallback) hooks!.device.createBindGroup = originalGroup!;
+      await hooks?.dispose();
+      results.push({ route, pixels: [...pixels], error, linkLog, gpuErrors, verdicts, pairGroups,
+        fused: before && after ? after.fusedDraws - before.fusedDraws : 0,
+        storage: before && after ? after.runStorageBytes - before.runStorageBytes : 0,
+        logical: before && after ? after.draws - before.draws : 30,
+        physical: before && after ? after.physicalDraws - before.physicalDraws : 30,
+      });
+    }
+    return results;
+  });
+  for (const r of results) {
+    expect(r, r.route).toMatchObject({ error: 0, linkLog: '', gpuErrors: [], logical: 30 });
+    expect(r.pixels, r.route).toEqual(results[0]!.pixels);
+    if (r.route.startsWith('ready') || r.route.startsWith('auto')) {
+      expect(r.verdicts, r.route).toContain('both:ready');
+      expect(r.fused, r.route).toBeGreaterThan(20);
+      expect(r.physical, r.route).toBeLessThan(20);
+      expect(r.storage, r.route).toBe(r.fused * 64);
+    } else if (r.route.startsWith('fallback')) {
+      expect(r.pairGroups, r.route).toBe(2);
+      expect(r.fused, r.route).toBe(2);
+    } else {
+      expect(r.fused, r.route).toBe(0);
+      if (r.route.startsWith('slots')) expect(r.verdicts, r.route).toContain('both:limits');
+    }
+  }
+  const rgba = (x: number) => results[0]!.pixels.slice(x * 4, x * 4 + 4);
+  expect(rgba(0)).toEqual([255, 0, 255, 255]);
+  expect(rgba(2)).toEqual([0, 0, 48, 255]);
+  expect(rgba(4)).toEqual([64, 255, 0, 255]);
+  expect(rgba(16)).toEqual([159, 0, 0, 255]);
+});
+
+test('the pinned Three.js Lambert workload fuses on both cores with the same pixels and work', async ({ page }) => {
+  await page.goto('/packages/compiler/test/browser.html');
+  const results = await page.evaluate(async () => {
+    const hostURL = '/packages/browser-host/src/draw-runs.ts', runtimeURL = '/packages/webgl/src/index.ts';
+    const sceneURL = '/benchmarks/three-large.ts', threeURL = '/node_modules/three/build/three.module.js';
+    const { drawRunTesting } = await import(hostURL) as typeof import('../../packages/browser-host/src/draw-runs.js');
+    const { createWebGLOnWebGPU, getTestingHooks } = await import(runtimeURL) as typeof import('../../packages/webgl/src/index.js');
+    const { interactiveCubes } = await import(sceneURL) as typeof import('../../benchmarks/three-large');
+    const { WebGL1Renderer } = await import(threeURL) as typeof import('three');
+    const results = [];
+    const width = 1280, height = 720;
+    const attrs = { alpha: false, depth: true, antialias: false, preserveDrawingBuffer: true };
+    const captures = new Map<string, Uint8Array[]>();
+    for (const route of ['native', 'ordinary-js', 'ordinary-rust', 'auto-js', 'auto-rust'] as const) {
+      const canvas = document.createElement('canvas');
+      canvas.width = width; canvas.height = height;
+      const verdicts: string[] = [];
+      drawRunTesting.set(canvas, {
+        ...(route.startsWith('ordinary') ? { mode: 'ordinary' } : {}),
+        twoStage: true, pipeline: (status, mode) => verdicts.push(`${mode}:${status}`),
+      });
+      const backend = route.endsWith('rust') ? 'rust' : 'js';
+      const gl = route === 'native' ? canvas.getContext('webgl', attrs) as WebGLRenderingContext
+        : await createWebGLOnWebGPU(canvas, { version: 1, core: backend, ...attrs });
+      const hooks = route === 'native' ? null : getTestingHooks(gl);
+      const renderer = new WebGL1Renderer({ canvas, context: gl, ...attrs });
+      renderer.setSize(width, height, false);
+      const scene = interactiveCubes(renderer, width / height);
+      const frame = (seconds: number) => { scene.render(seconds); gl.flush(); };
+      for (let i = 0; i < 8; i++) {
+        frame(i / 60);
+        if (hooks) await hooks.device.queue.onSubmittedWorkDone();
+        else gl.finish();
+        if (route.startsWith('auto')) await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      const poses = [];
+      const pixels: Uint8Array[] = [];
+      captures.set(route, pixels);
+      for (const [i, seconds] of [0.5, 2.5, 6.5].entries()) {
+        // The previous readback submits a small copy-only window. Re-establish
+        // a busy scene window before asserting automatic admission at this pose.
+        if (i) frame(seconds - 1 / 60);
+        const before = hooks ? { ...hooks.stats } : null;
+        frame(seconds);
+        const after = hooks ? { ...hooks.stats } : null;
+        const data = new Uint8Array(width * height * 4);
+        gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, data);
+        if (!route.startsWith('auto')) pixels.push(data);
+        const native = captures.get('native')![i]!;
+        const ordinary = captures.get(backend === 'rust' ? 'ordinary-rust' : 'ordinary-js')?.[i];
+        let differentNative = 0, differentOrdinary = 0, maxOrdinary = 0, nonFlat = false;
+        for (let at = 0; at < data.length; at += 4) {
+          nonFlat ||= data[at] !== data[0] || data[at + 1] !== data[1] || data[at + 2] !== data[2];
+          if (Math.max(Math.abs(data[at]! - native[at]!), Math.abs(data[at + 1]! - native[at + 1]!),
+            Math.abs(data[at + 2]! - native[at + 2]!)) > 2) differentNative++;
+          if (ordinary) {
+            const diff = Math.max(Math.abs(data[at]! - ordinary[at]!), Math.abs(data[at + 1]! - ordinary[at + 1]!),
+              Math.abs(data[at + 2]! - ordinary[at + 2]!), Math.abs(data[at + 3]! - ordinary[at + 3]!));
+            if (diff) differentOrdinary++;
+            maxOrdinary = Math.max(maxOrdinary, diff);
+          }
+        }
+        poses.push({ seconds, nonFlat, differentNative, differentOrdinary, maxOrdinary, logical: renderer.info.render.calls,
+          physical: before && after ? after.physicalDraws - before.physicalDraws : renderer.info.render.calls,
+          fused: before && after ? after.fusedDraws - before.fusedDraws : 0,
+          bytes: before && after ? after.uploadedBytes - before.uploadedBytes : 0 });
+      }
+      const gpuErrors = hooks ? [...hooks.errors] : [];
+      const error = gl.getError();
+      scene.dispose(); renderer.dispose();
+      await hooks?.dispose();
+      results.push({ route, verdicts, gpuErrors, error, poses });
+    }
+    return results;
+  });
+  await test.info().attach('lambert-pose-comparison', { body: JSON.stringify(results, null, 2), contentType: 'application/json' });
+  for (const r of results) {
+    expect(r, r.route).toMatchObject({ gpuErrors: [], error: 0 });
+    for (const [i, pose] of r.poses.entries()) {
+      const native = results[0]!.poses[i]!;
+      expect(pose.logical, r.route).toBe(native.logical);
+      expect(pose.nonFlat, r.route).toBe(true);
+      expect(pose.differentNative / (1280 * 720), r.route).toBeLessThan(.002);
+      if (!r.route.startsWith('auto')) continue;
+      expect(r.verdicts).toContain('both:ready');
+      expect(pose.fused / pose.logical).toBeGreaterThan(.95);
+      expect(pose.physical).toBeLessThan(20);
+      expect(pose.bytes).toBeLessThan(570_000);
+      expect(pose, r.route).toMatchObject({ differentOrdinary: 0, maxOrdinary: 0 });
+    }
+  }
+});

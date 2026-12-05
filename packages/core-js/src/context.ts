@@ -331,8 +331,8 @@ export class SemanticContext {
     const previous = this.textureVersion(texture, framebuffer.colorTarget, framebuffer.colorLevel);
     image.version++;
     const version = this.textureVersion(texture, framebuffer.colorTarget, framebuffer.colorLevel);
+    // Ordered render writes update the canonical storage's reference in place.
     this.resources.apply({ kind: "write-texture", version, previous });
-    image.storage = this.resources.texture(version);
     texture.sampledImages = undefined;
   }
 

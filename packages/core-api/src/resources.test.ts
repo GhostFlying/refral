@@ -141,12 +141,73 @@ describe('texture image subresources', () => {
 
   it.each([
     { imageTarget: GL.TEXTURE_CUBE_MAP }, { imageTarget: 0xbad }, { level: -1 },
-    { level: 0.5 }, { level: NaN }, { level: 0x8000_0000 },
+    { level: 0.5 }, { level: NaN }, { level: Number.MAX_SAFE_INTEGER + 1 },
   ])('rejects malformed image identity $0 before host mutation', (invalid) => {
     const { resources, version, host } = setup();
     expect(() => resources.apply({ kind: 'define-texture', version: { ...version, ...invalid },
       width: 1, height: 1, data: new Uint8Array(4) })).toThrow(/subresource/);
     expect(host.replaceStorage).toHaveBeenCalledTimes(1);
     expect(resources.texture(version).data).toEqual(new Uint8Array([1, 2, 3, 4]));
+  });
+});
+
+describe('numeric texture registry', () => {
+  it('preserves independent sparse safe-integer levels and retained generations through retirement', () => {
+    const { resources, version, texture, host, data } = setup();
+    const far = { ...version, level: Number.MAX_SAFE_INTEGER, imageTarget: CUBE_FACES[5],
+      storageGeneration: Number.MAX_SAFE_INTEGER, contentVersion: Number.MAX_SAFE_INTEGER - 1 };
+    const wrap = { ...version, level: 2 ** 32, imageTarget: CUBE_FACES[5] };
+    const reused = { ...far, texture: { ...texture, generation: 0xffff_ffff } };
+    for (const next of [far, wrap, reused]) resources.apply({ kind: 'define-texture', version: next, width: 1, height: 1, data });
+    const original = resources.texture(far);
+    const wrappedLevel = resources.texture(wrap);
+    const otherGeneration = resources.texture(reused);
+    expect(new Set([original, wrappedLevel, otherGeneration]).size).toBe(3);
+    const rendered = { ...far, contentVersion: Number.MAX_SAFE_INTEGER };
+    resources.apply({ kind: 'write-texture', previous: { ...far, texture: { ...texture } }, version: rendered });
+    expect(resources.texture(rendered)).toBe(original);
+    expect(() => resources.apply({ kind: 'retire-texture', version: far })).toThrow(/stale/);
+    expect(host.retireStorage).not.toHaveBeenCalled();
+    resources.apply({ kind: 'retire-texture', version: rendered });
+    expect(resources.texture(wrap)).toBe(wrappedLevel);
+    expect(resources.texture(reused)).toBe(otherGeneration);
+    expect(() => resources.texture(rendered)).toThrow(/stale/);
+    for (const next of [wrap, version, reused]) resources.apply({ kind: 'retire-texture', version: next });
+    expect(resources['textures'].size).toBe(0);
+    expect(host.retireStorage).toHaveBeenCalledTimes(4);
+  });
+
+  it('rejects foreign, wrong-kind and stale versions without changing canonical references or calling the host', () => {
+    const { resources, host, version, texture, data } = setup();
+    const original = resources.texture(version);
+    const next = { ...version, contentVersion: 2, imageTarget: GL.TEXTURE_2D, level: 0 };
+    for (const bad of [
+      { ...version, texture: { ...texture, contextId: 2 } },
+      { ...version, texture: { ...texture, kind: 'renderbuffer' } as unknown as TextureHandle },
+      { ...version, texture: { ...texture, slot: 2 } },
+      { ...version, texture: { ...texture, generation: 2 } },
+      { ...version, contentVersion: 0 },
+      { ...version, storageGeneration: 0 },
+      { ...version, level: 2 ** 32 },
+    ]) {
+      expect(() => resources.texture(bad)).toThrow();
+      expect(() => resources.apply({ kind: 'write-texture', previous: bad, version: next })).toThrow();
+      expect(() => resources.apply({ kind: 'write-texture', previous: version, version: bad })).toThrow();
+      expect(() => resources.apply({ kind: 'update-texture', previous: bad, version: next,
+        x: 0, y: 0, width: 1, height: 1, data })).toThrow();
+      // Absent images retain idempotent retirement, but malformed or wrong-version live images reject.
+      try { resources.apply({ kind: 'retire-texture', version: bad }); } catch {}
+      expect(resources.texture(version)).toBe(original);
+      expect(original.reference).toBe(version);
+    }
+    expect(host.replaceStorage).toHaveBeenCalledOnce();
+    expect(host.retireStorage).not.toHaveBeenCalled();
+    resources.apply({ kind: 'write-texture', previous: version, version: next });
+    expect(resources.texture(next)).toBe(original);
+    const staleNext = { ...next, contentVersion: 3 };
+    expect(() => resources.apply({ kind: 'write-texture', previous: version, version: staleNext })).toThrow(/stale/);
+    expect(() => resources.apply({ kind: 'retire-texture', version })).toThrow(/stale/);
+    expect(resources.texture(next).reference).toBe(next);
+    expect(host.retireStorage).not.toHaveBeenCalled();
   });
 });

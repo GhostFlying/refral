@@ -9,6 +9,9 @@ import type {
 import { createRuntimeContextFactory } from '@refral/webgl';
 import type { FacadeRuntimeHost } from '@refral/webgl';
 import { inspectNodeImage } from './images.ts';
+import { inspectNodeCanvas, registerNodeCanvasCapture } from './canvas.ts';
+import { inspectNodeImageData } from './image-data.ts';
+import type { PlatformImageSource } from '@refral/webgl';
 
 export const NODE_DAWN_ROUTE = 'node-rust-dawn';
 export type RunPolicy = 'auto' | 'ordinary' | 'pending' | 'rejected' | 'ready';
@@ -28,6 +31,15 @@ const normalizedOperations = [
   'getRenderbufferParameter', 'copyTexImage2D', 'copyTexSubImage2D',
   'clear', 'clearColor', 'clearDepth', 'clearStencil', 'scissor', 'isEnabled',
   'stencilMask', 'stencilMaskSeparate', 'stencilFunc', 'stencilFuncSeparate', 'stencilOp', 'stencilOpSeparate',
+  'bindAttribLocation', 'createProgram', 'createShader', 'attachShader', 'detachShader', 'deleteShader',
+  'deleteProgram', 'isShader', 'isProgram', 'getShaderSource', 'getShaderParameter', 'getProgramParameter',
+  'getAttachedShaders', 'getAttribLocation', 'getUniformLocation', 'getUniform', 'validateProgram', 'useProgram',
+  'createTexture', 'deleteTexture', 'isTexture', 'getTexParameter', 'texParameterf', 'hint',
+  'sampleCoverage', 'polygonOffset', 'polygonOffsetClampEXT', 'compressedTexImage2D', 'compressedTexSubImage2D', 'vertexAttribPointer',
+  'getVertexAttrib', 'getVertexAttribOffset', 'enableVertexAttribArray', 'disableVertexAttribArray', 'uniform2f', 'uniform3f',
+  'uniform4f', 'uniform2i', 'uniform3i', 'uniform4i', 'uniform1fv', 'uniform2fv',
+  'uniform1iv', 'uniform2iv', 'uniform3iv', 'uniform4iv', 'uniformMatrix2fv', 'finish',
+  'flush',
 ] as const;
 type NormalizedOperation = typeof normalizedOperations[number];
 const normalized = new Set<string>(normalizedOperations);
@@ -51,14 +63,16 @@ export interface NativeContext extends Partial<Record<NormalizedOperation, (...a
   drawArrays(mode: number, first: number, count: number): void;
   drawElements(mode: number, count: number, type: number, offset: number): void;
   resize(width: number, height: number): void;
-  read(x: number, y: number, width: number, height: number): Uint8Array<ArrayBuffer>;
+  read(x: number, y: number, width: number, height: number, defaultFramebuffer?: boolean): Uint8Array<ArrayBuffer>;
   stats(): Readonly<Record<string, number>>;
   diagnostics(): string[];
+  releaseLostHost?(): void;
   dispose(): void;
 }
 
 export interface NativeBinding {
-  prepare(): { abi: number; adapter: string; maxBufferSize: number; maxTextureDimension2D: number; float32Filterable: boolean };
+  deviceLoss?(generation: number): string | undefined;
+  prepare(): { abi: number; deviceGeneration: number; adapter: string; maxBufferSize: number; maxTextureDimension2D: number; float32Filterable: boolean; depthClipControl: boolean };
   create(options: {
     width: number; height: number; alpha: boolean; depth: boolean; stencil: boolean; contextId: number;
     attributeLimit: number; maxBufferSize: number; policy: RunPolicy; audit: boolean;
@@ -74,7 +88,8 @@ export interface NodeContextOptions {
   /** Normally submit queued GPU work at the end of the current JS turn. */
   autoFlush?: boolean;
   /** Internal preparation seam for the raw Node module and its image realm. */
-  inspectImage?: typeof inspectNodeImage;
+  inspectImage?: PlatformImageSource;
+  registerCanvasCapture?: typeof registerNodeCanvasCapture;
 }
 
 function artifact(relative: string) {
@@ -107,7 +122,7 @@ type Inspect = [BufferHandle, number, number, number, number, Uint8Array];
 /** Internal dependency-injection entry used by portable tests and the package factory. */
 export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, options: NodeContextOptions = {}) {
   const limits = binding.prepare();
-  if (limits.abi !== 4) throw new Error('The Node Dawn addon requires native ABI 4. Rebuild with pnpm native:build.');
+  if (limits.abi !== 5) throw new Error('The Node Dawn addon requires native ABI 5. Rebuild with pnpm native:build.');
   const maxBufferSize = Math.min(limits.maxBufferSize, Number.MAX_SAFE_INTEGER);
   const { maxTextureDimension2D } = limits;
   const capabilities = new Map<number, unknown>([
@@ -126,29 +141,54 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
   const policy = options.runPolicy ?? 'auto';
   if (!['auto', 'ordinary', 'pending', 'rejected', 'ready'].includes(policy))
     throw new RangeError('Invalid native draw-run policy.');
+  let poll: ReturnType<typeof setInterval> | undefined;
+  let replaceDevice = false;
+  function observeLoss(generation: number) {
+    return binding.deviceLoss && new Promise<{ message: string }>(resolve => {
+      poll = setInterval(() => {
+        const message = binding.deviceLoss!(generation);
+        if (message === undefined) return;
+        clearInterval(poll);
+        replaceDevice = true;
+        resolve({ message });
+      }, 50);
+      poll.unref();
+    });
+  }
+  let lost = observeLoss(limits.deviceGeneration);
   return createRuntimeContextFactory({
     route: NODE_DAWN_ROUTE,
     shaderExtensionMask: compiler.shaderExtensionMask ?? 0,
-    dispose() { /* The prepared device belongs to the Node environment. */ },
+    dispose() { clearInterval(poll); },
     create(canvas, attributes) {
+      if (replaceDevice) {
+        const next = binding.prepare();
+        if (next.abi !== limits.abi || next.maxBufferSize < maxBufferSize ||
+            next.maxTextureDimension2D < maxTextureDimension2D ||
+            next.float32Filterable !== limits.float32Filterable || next.depthClipControl !== limits.depthClipControl)
+          throw new Error('The replacement Dawn device does not support this profile.');
+        replaceDevice = false;
+        lost = observeLoss(next.deviceGeneration);
+      }
       const dimension = (n: number) => {
-        if (!Number.isInteger(n) || n < 0 || n > maxTextureDimension2D)
-          throw new RangeError('Invalid native drawing buffer dimension.');
-        return n;
+        return Math.max(1, Math.min(n, maxTextureDimension2D));
       };
       const contextId = allocateContextId();
       const alpha = attributes.alpha ?? true, depth = attributes.depth ?? true;
-      let width = dimension(canvas.width), height = dimension(canvas.height);
+      let rawWidth = canvas.width, rawHeight = canvas.height;
+      let width = dimension(rawWidth), height = dimension(rawHeight);
       const native = binding.create({ width, height, alpha, depth, stencil: attributes.stencil ?? false, contextId,
         attributeLimit: COMPILER_LIMITS.vertexAttributes, maxBufferSize, policy, audit: options.audit ?? false });
       const registry = createCompilerRegistry(compiler);
       let disposed = false, scheduled = false;
       function syncSurface() {
-        if (canvas.width === width && canvas.height === height) return;
-        const w = dimension(canvas.width), h = dimension(canvas.height);
-        native.resize(w, h);
-        width = w;
-        height = h;
+        const w = canvas.width, h = canvas.height;
+        if (w === rawWidth && h === rawHeight) return;
+        rawWidth = w;
+        rawHeight = h;
+        width = dimension(w);
+        height = dimension(h);
+        native.resize(width, height);
       }
       function schedule() {
         if (options.autoFlush === false || scheduled || disposed) return;
@@ -251,14 +291,28 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
         invoke(op, args) {
           if (op === 'compileShader' || op === 'linkProgram') { linkOrCompile(op, args); return; }
           if (op === 'commandBatchStatsForTesting') return null;
+          if (op === 'getTranslatedShaderSource') {
+            if (disposed) return '';
+            const id = native.invoke('getTranslatedShaderArtifact', args);
+            return typeof id === 'number' ? registry.translatedShaderSource(id) : '';
+          }
           if (op === 'texImage2D' || op === 'texSubImage2D') {
             const pixel = args[8] as PixelUpload | null;
-            const flags = !pixel ? 0 : ({ Uint8Array: 0, Uint16Array: 1, Float32Array: 2 } as Record<string, number>)[pixel.viewType] ?? 3;
+            const flags = !pixel ? 0 : ({ Uint8Array: 0, Uint8ClampedArray: 0, Uint16Array: 1, Float32Array: 2 } as Record<string, number>)[pixel.viewType] ?? 3;
             native[op](...(args.slice(0, 8) as TextureNumbers),
               pixel ? safeBytes(pixel.bytes) : null, flags | (pixel?.source === 'dom' ? 4 : pixel?.source === 'dom-converted' ? 8 : 0));
             return;
           }
-          if (disposed && op === 'deleteVertexArrayOES') return;
+          if (disposed) {
+            // A pre-loss extension object may outlive its generation.
+            if (op === 'isVertexArrayOES') return false;
+            if (op === 'createVertexArrayOES') return null;
+            if (op === 'bindVertexArrayOES' || op === 'deleteVertexArrayOES' || op === 'polygonOffsetClampEXT') return;
+          }
+          if (op === 'drawingBufferStorage') {
+            if (core.isContextLost()) return;
+            throw new DOMException('drawingBufferStorage is outside the native WebGL1 profile', 'NotSupportedError');
+          }
           if (op === 'uniform1i' || (op === 'uniform3fv' && (args[1] as Float32Array).length === 3) ||
               op === 'uniform4fv' || op === 'uniformMatrix3fv' || op === 'uniformMatrix4fv') {
             const h = args[0] as LogicalHandle | null;
@@ -286,21 +340,44 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
         },
         dispose() { disposed = true; },
       };
+      const unregister = (options.registerCanvasCapture ?? registerNodeCanvasCapture)(canvas, {
+        snapshot() {
+          syncSurface();
+          const pixels = flipRows(native.read(0, 0, width, height, true), width, height);
+          if (alpha && attributes.premultipliedAlpha) {
+            for (let i = 0; i < pixels.length; i += 4) {
+              const a = pixels[i + 3]!;
+              if (a === 255) continue;
+              for (let c = 0; c < 3; c++)
+                pixels[i + c] = a ? Math.min(255, Math.round(pixels[i + c]! * 255 / a)) : 0;
+            }
+          }
+          return pixels;
+        },
+        isLost: () => core.isContextLost(),
+        resize() { if (!core.isContextLost()) syncSurface(); },
+      });
       const host: FacadeRuntimeHost = {
         surface: { get width() { return dimension(canvas.width); }, get height() { return dimension(canvas.height); } },
-        features: new Set(limits.float32Filterable ? ['float32-filterable'] as const : []),
-        inspectImage: options.inspectImage ?? inspectNodeImage,
+        features: new Set<GPUFeatureName>([
+          ...(limits.float32Filterable ? ['float32-filterable'] as const : []),
+          ...(limits.depthClipControl ? ['depth-clip-control'] as const : []),
+        ]),
+        inspectImage: options.inspectImage ?? (value => inspectNodeImageData(value) ?? inspectNodeCanvas(value) ?? inspectNodeImage(value)),
+        lost,
+        recoverDevice: true,
+        releaseLost() { native.releaseLostHost?.(); },
         get stats() { return native.stats(); },
         get errors() { return native.diagnostics(); },
         environment: { route: NODE_DAWN_ROUTE, adapter: limits.adapter, abi: limits.abi, runPolicy: policy,
-          float32Filterable: limits.float32Filterable },
+          float32Filterable: limits.float32Filterable, depthClipControl: limits.depthClipControl },
         async capture(t) {
           return { width: t.width, height: t.height, data: flipRows(native.read(0, 0, t.width, t.height), t.width, t.height) };
         },
         captureCanvas(t, r = { x: 0, y: 0, width: t.width, height: t.height }) {
           return { width: r.width, height: r.height, data: native.read(r.x, r.y, r.width, r.height) };
         },
-        async dispose() { native.dispose(); },
+        async dispose() { unregister(); native.dispose(); },
       };
       return { core, host, releaseResources: () => registry.dispose() };
     },
@@ -322,6 +399,7 @@ export { flipRows };
 export type NodeContextFactory = ReturnType<typeof prepareNodeRuntime>;
 
 export { NodeCanvas } from './canvas.ts';
+export { NodeImageData, makeNodeImageDataClass } from './image-data.ts';
 export { decodeNodeImage, makeNodeImageClass } from './images.ts';
 export { adaptAngleTextureUploads } from './angle-textures.ts';
 export { getRuntimeTestingHooks as getNodeTestingHooks } from '@refral/webgl';

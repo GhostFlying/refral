@@ -45,7 +45,7 @@ enum {
   RF_PIXEL_U8, RF_PIXEL_U16, RF_PIXEL_F32, RF_PIXEL_OTHER,
   RF_PIXEL_DOM = 4, RF_PIXEL_DOM_CONVERTED = 8
 };
-enum { RF_BREAK, RF_FLUSH, RF_FINISH, RF_DISCARD };
+enum { RF_BREAK, RF_FLUSH, RF_FINISH, RF_DISCARD, RF_RESIZE };
 enum {
   RF_SCISSOR = 1,
   RF_DEPTH_TEST = 2,
@@ -95,7 +95,7 @@ typedef struct {
   float depth_range[2], blend_color[4];
   uint32_t blend_src_rgb, blend_dst_rgb, blend_src_alpha, blend_dst_alpha;
   uint32_t blend_equation_rgb, blend_equation_alpha;
-  float polygon_offset_factor, polygon_offset_units;
+  float polygon_offset_factor, polygon_offset_units, polygon_offset_clamp;
   RfStencilFace stencil_front, stencil_back;
 } RfRaster;
 typedef struct {
@@ -200,7 +200,7 @@ typedef struct {
   uint32_t context_id, width, height, alpha, depth, attribute_limit;
   uint32_t texture_dimension, float32_filterable;
   uint64_t buffer_limit;
-  uint32_t stencil;
+  uint32_t stencil, depth_clip_control;
 } RfContextOptions;
 
 uint32_t rf_native_abi_version(void);
@@ -234,6 +234,9 @@ RfStatus rf_native_tex_sub_image_2d(RfContext*, uint32_t target, int32_t level,
 RfStatus rf_native_draw_arrays(RfContext*, uint32_t, int32_t, int32_t);
 RfStatus rf_native_draw_elements(RfContext*, uint32_t, int32_t, uint32_t,
                                  double);
+RfStatus rf_native_read_default(RfContext*, uint32_t x, uint32_t y,
+                                uint32_t width, uint32_t height,
+                                uint8_t*, size_t);
 RfStatus rf_native_read(RfContext*, uint32_t, uint32_t, uint32_t, uint32_t,
                         uint8_t*, size_t);
 RfStatus rf_native_resize(RfContext*, uint32_t, uint32_t);

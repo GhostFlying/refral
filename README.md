@@ -139,3 +139,18 @@ pnpm conformance:report
 The source command acquires the complete pinned suite and validates Git blobs. The runner uses the original version 1.0.4 inventory, including slow tests, with one iframe. It selects native, JS and Rust sequentially and saves checkpoints under `artifacts/conformance/baseline`. The selected-core entry uses the CLI's document-start bootstrap. Its marker reports an explicit initialization error when the local integration page is opened without that installation.
 
 Use `--backend js` to select a backend, `--include 'conformance/uniforms/'` to select a directory, and `--start` and `--count` to select an official index range. Reports retain the complete inventory denominator. Exploratory selected-core files can stop 100 ms after an uncaught `NotSupportedError`. Results retain observed counters and mark the original file unfinished. Use `--wait-unsupported` to retain the official idle watchdog for those cases. Native always uses the original watchdog. Repeating a command resumes compatible saved results. A changed runtime/browser fingerprint requires a new `--output` directory or `--fresh`. Interruption closes the owned Chrome and Vite processes. [Adapter decision](docs/adr/010-official-conformance-adapter.md)
+
+## Node native WebGL1
+
+The Node route runs the shared Rust WebGL1 core on Dawn instead of a browser.
+On the pinned macOS arm64 build, run `pnpm native:build`, prepare
+`prepareNodeContextFactory()` from `@refral/node`, and acquire WebGL1
+synchronously from a `NodeCanvas`. Importing the package on a machine without
+the addon does not load Dawn or require a native binary.
+
+`pnpm native:cts` runs the pinned Khronos WebGL1 inventory in Node.
+`--include` selects original file IDs by regular expression and
+`--allow-nonpass` produces a receipt without failing the process for
+known gaps. It does not change any file's disposition. See
+[Task 179](docs/tasks/179-native-webgl1-parity-cts.md) for the environment,
+assertion counts, platform gaps, and verification commands.

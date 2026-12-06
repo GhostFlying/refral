@@ -20,6 +20,9 @@ pub struct RfContext {
     depth: bool,
     stencil: bool,
     float32_filterable: bool,
+    depth_clip_control: bool,
+    width: u32,
+    height: u32,
 }
 
 impl From<ObjectHandle> for RfHandle {
@@ -175,13 +178,14 @@ impl From<RasterState> for RfRaster {
             blend_equation_alpha: r.blend_equation_alpha,
             polygon_offset_factor: r.polygon_offset_factor,
             polygon_offset_units: r.polygon_offset_units,
+            polygon_offset_clamp: r.polygon_offset_clamp,
             stencil_front: r.stencil_front.into(),
             stencil_back: r.stencil_back.into(),
         }
     }
 }
 
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 #[no_mangle]
 pub extern "C" fn rf_native_abi_version() -> u32 {
     VERSION
@@ -203,7 +207,7 @@ pub unsafe extern "C" fn rf_native_layout(out: *mut u32, len: usize) -> usize {
         RfStencilFace { func, reference, compare_mask, write_mask, fail, depth_fail, pass },
         RfRaster { viewport, scissor, flags, color_mask, depth_func, cull_face, front_face, depth_range, blend_color,
             blend_src_rgb, blend_dst_rgb, blend_src_alpha, blend_dst_alpha, blend_equation_rgb,
-            blend_equation_alpha, polygon_offset_factor, polygon_offset_units, stencil_front, stencil_back },
+            blend_equation_alpha, polygon_offset_factor, polygon_offset_units, polygon_offset_clamp, stencil_front, stencil_back },
         RfTarget { width, height, is_default, has_depth, opaque, has_stencil, color, color_renderbuffer, depth_stencil },
         RfTextureVersion { texture, storage_generation, content_version, image_target, level },
         RfRenderbufferAttachment { renderbuffer, storage_generation, format },
@@ -218,7 +222,7 @@ pub unsafe extern "C" fn rf_native_layout(out: *mut u32, len: usize) -> usize {
         RfVariable { name, ty, size, location, vertex_offset, fragment_offset, array_stride, matrix_stride },
         RfLayout { attributes, uniforms, attribute_count, uniform_count, vertex_bytes, fragment_bytes, samplers, sampler_count },
         RfExecutorV1 { abi_version, struct_bytes, host, accept_draw, accept_repeat, accept_clear, barrier, read, publish_resource },
-        RfContextOptions { context_id, width, height, alpha, depth, attribute_limit, texture_dimension, float32_filterable, buffer_limit, stencil },
+        RfContextOptions { context_id, width, height, alpha, depth, attribute_limit, texture_dimension, float32_filterable, buffer_limit, stencil, depth_clip_control },
     };
     if !out.is_null() && len >= fields.len() {
         unsafe { out.copy_from_nonoverlapping(fields.as_ptr(), fields.len()) };
@@ -268,6 +272,9 @@ pub unsafe extern "C" fn rf_native_create(
         depth,
         stencil,
         float32_filterable: options.float32_filterable != 0,
+        depth_clip_control: options.depth_clip_control != 0,
+        width: options.width,
+        height: options.height,
     }))
 }
 
@@ -308,6 +315,9 @@ impl RfContext {
         self.close_repeat();
         if reason != BREAK {
             self.invalidate_adjacency();
+        }
+        if self.core.is_context_lost() {
+            return OK;
         }
         let result = unsafe { self.exec.barrier.unwrap()(self.exec.host, reason) };
         self.status(result)
@@ -792,8 +802,10 @@ pub unsafe extern "C" fn rf_native_resize(context: *mut RfContext, w: u32, h: u3
     let Some(ctx) = (unsafe { context.as_mut() }) else {
         return INVALID_ABI;
     };
-    let status = ctx.barrier(FLUSH);
+    let status = ctx.barrier(RESIZE);
     if status == OK {
+        ctx.width = w;
+        ctx.height = h;
         ctx.core.render_invoke(
             "setSurfaceSize",
             &[Argument::Number(w.into()), Argument::Number(h.into())],
@@ -811,6 +823,29 @@ pub unsafe extern "C" fn rf_native_read(
     out: *mut u8,
     len: usize,
 ) -> u32 {
+    unsafe { read_pixels(context, [x, y, width, height], out, len, false) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rf_native_read_default(
+    context: *mut RfContext,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    out: *mut u8,
+    len: usize,
+) -> u32 {
+    unsafe { read_pixels(context, [x, y, width, height], out, len, true) }
+}
+
+unsafe fn read_pixels(
+    context: *mut RfContext,
+    [x, y, width, height]: [u32; 4],
+    out: *mut u8,
+    len: usize,
+    default: bool,
+) -> u32 {
     let Some(ctx) = (unsafe { context.as_mut() }) else {
         return INVALID_ABI;
     };
@@ -824,8 +859,21 @@ pub unsafe extern "C" fn rf_native_read(
     else {
         return INVALID_ABI;
     };
-    let Reply::Target(target) = ctx.core.render_invoke("captureTarget", &[]) else {
-        return INVALID_ABI;
+    let target = if default {
+        RfTarget {
+            width: ctx.width,
+            height: ctx.height,
+            is_default: 1,
+            has_depth: ctx.depth.into(),
+            opaque: (!ctx.alpha).into(),
+            has_stencil: ctx.stencil.into(),
+            ..RfTarget::default()
+        }
+    } else {
+        let Reply::Target(target) = ctx.core.render_invoke("captureTarget", &[]) else {
+            return INVALID_ABI;
+        };
+        ctx.target(target)
     };
     if x.checked_add(width)
         .is_none_or(|right| right > target.width)
@@ -842,7 +890,7 @@ pub unsafe extern "C" fn rf_native_read(
         return status;
     }
     let plan = RfReadPlan {
-        target: ctx.target(target),
+        target,
         x,
         y,
         width,
@@ -1006,8 +1054,10 @@ pub unsafe extern "C" fn rf_native_invoke(
         return out.reply(Reply::Boolean(ctx.core.is_context_lost()));
     }
     if op == "markLost" {
+        let was_lost = ctx.core.is_context_lost();
         ctx.barrier(DISCARD);
-        return out.reply(Reply::Boolean(ctx.core.mark_lost()));
+        ctx.core.mark_lost();
+        return out.reply(Reply::Boolean(!was_lost));
     }
     if ctx.core.is_context_lost() && matches!(op, "flush" | "finish") {
         return OK;
@@ -1120,9 +1170,9 @@ pub unsafe extern "C" fn rf_native_invoke(
         | "supportsShaderExtensions" => Reply::Boolean(true),
         "supportsFloatLinearTextures" => Reply::Boolean(ctx.float32_filterable),
         "enableFloatLinearTextures" if !ctx.float32_filterable => return UNSUPPORTED,
-        "supportsPolygonOffsetClamp" | "supportsDepthClamp" | "supportsDebugShaders" => {
-            Reply::Boolean(false)
-        }
+        "supportsPolygonOffsetClamp" | "supportsDebugShaders" => Reply::Boolean(true),
+        "supportsDepthClamp" => Reply::Boolean(ctx.depth_clip_control),
+        "enableDepthClamp" if !ctx.depth_clip_control => return UNSUPPORTED,
         op if operation_supported(op) => {
             // The normalized scalar and object calls in the scene need no
             // transport allocation. Variable-width data stays on the cold path.
@@ -1157,6 +1207,7 @@ fn operation_supported(op: &str) -> bool {
         "createShader"
             | "shaderSource"
             | "getShaderSource"
+            | "getTranslatedShaderArtifact"
             | "getShaderParameter"
             | "getShaderInfoLog"
             | "getShaderPrecisionFormat"
@@ -1208,6 +1259,8 @@ fn operation_supported(op: &str) -> bool {
             | "texParameterf"
             | "getTexParameter"
             | "generateMipmap"
+            | "compressedTexImage2D"
+            | "compressedTexSubImage2D"
             | "copyTexImage2D"
             | "copyTexSubImage2D"
             | "prepareDomTextureUpload"
@@ -1250,6 +1303,9 @@ fn operation_supported(op: &str) -> bool {
             | "cullFace"
             | "frontFace"
             | "polygonOffset"
+            | "polygonOffsetClampEXT"
+            | "enablePolygonOffsetClamp"
+            | "enableDepthClamp"
             | "lineWidth"
             | "sampleCoverage"
             | "hint"

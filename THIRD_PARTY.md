@@ -50,3 +50,11 @@ checkout retains the respective notices under
 macOS. The PNG path uses the existing pinned pngjs package. None of the native
 components are needed by the package import or the Linux required checks.
 See [Task 176](docs/tasks/176-native-textures-aquarium.md) for decoder verification.
+
+## Node CTS platform fixtures
+
+The Node CTS command uses pinned jsdom for HTML parsing, script/include
+ordering and DOM realms, and `@napi-rs/canvas` for an actual Skia Canvas2D
+raster surface. They are test dependencies, not substitutes for Dawn WebGL.
+The locked versions and transitive packages are in `pnpm-lock.yaml`.
+Khronos sources remain unchanged under the existing WebGL CTS license.

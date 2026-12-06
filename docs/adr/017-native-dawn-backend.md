@@ -1,6 +1,6 @@
 # ADR 017 · Node native Rust/Dawn execution
 
-Status: proposed for [Task 175](../tasks/175-native-dawn-foundation.md).
+Status: accepted and implemented incrementally in Tasks 175–179.
 
 ## Decision
 
@@ -123,3 +123,26 @@ on the exact element version and range. Covering prefixes and batch
 buffers stay in a bounded executor cache and retire through the covering
 fence. Only compiler-certified vertex-only triangle runs enter the
 default fusion path.
+
+## WebGL1 extensions, canvas snapshots and recovery
+
+[Task 179](../tasks/179-native-webgl1-parity-cts.md) advances the private
+ABI to 5. An ordered raster record includes the signed depth bias clamp.
+Dawn requests depth-clip-control and float32-filterable only on adapters
+that support them and reports what the device enabled. The Rust core retains
+per-generation GL extension enablement. Shader translation queries resolve a
+logical artifact through the existing compiler registry.
+
+A default-target read does not modify framebuffer bindings. Node canvas
+sources snapshot synchronously and normalize the canvas alpha representation
+before applying the caller's unpack flags. Changing canvas dimensions
+retires the previous default target through its covering fence. The GL
+viewport and resource bindings remain in the core.
+
+Loss releases the execution host while leaving the lost Rust generation
+queryable. Simulated loss preserves the device and restores only with the
+ratified extension sequence. A canceled native Dawn loss can recover by
+constructing a new device and a fresh semantic generation. Device generations
+remain individually observable by contexts from different Node factories.
+The public context wrapper survives restoration. Browser device-loss policy
+is unchanged.

@@ -27,6 +27,7 @@ enum Event {
         fragment: Vec<u8>,
         fragment_adjacent: bool,
         target: RfTarget,
+        raster: Box<RfRaster>,
     },
     Resource {
         kind: u32,
@@ -102,6 +103,7 @@ unsafe extern "C" fn draw(p: *mut c_void, d: *const RfDrawPlan) -> u32 {
         fragment: unsafe { d.fragment.bytes().unwrap().to_vec() },
         fragment_adjacent: d.fragment_adjacent != 0,
         target: d.target,
+        raster: Box::new(d.raster),
     });
     OK
 }
@@ -170,6 +172,9 @@ struct Harness {
 }
 impl Harness {
     fn new(id: u32) -> Self {
+        Self::with_capabilities(id, false, false)
+    }
+    fn with_capabilities(id: u32, float32: bool, depth_clip: bool) -> Self {
         let mut rec = Box::<Recording>::default();
         let vtable = RfExecutorV1 {
             abi_version: VERSION,
@@ -192,9 +197,10 @@ impl Harness {
                     depth: 1,
                     attribute_limit: 16,
                     texture_dimension: 1024,
-                    float32_filterable: 0,
+                    float32_filterable: float32.into(),
                     buffer_limit: 1024,
                     stencil: 0,
+                    depth_clip_control: depth_clip.into(),
                 },
                 &vtable,
             )
@@ -1495,7 +1501,7 @@ fn rejected_finish_fence_and_readback_loss_are_observable_once() {
 
 #[test]
 fn version_layout_negotiation_is_portable() {
-    assert_eq!(rf_native_abi_version(), 4);
+    assert_eq!(rf_native_abi_version(), 5);
     let count = unsafe { rf_native_layout(std::ptr::null_mut(), 0) };
     let mut layout = vec![0; count];
     assert_eq!(
@@ -1777,4 +1783,133 @@ fn native_extension_and_query_dispatch_uses_core_state() {
         "recorded link".len()
     );
     assert_eq!(h.error(), 0);
+}
+
+#[test]
+fn depth_clamp_and_signed_bias_are_ordered_snapshots_with_device_gates() {
+    let h = Harness::with_capabilities(1, true, true);
+    let n = RfValue::number;
+    for name in [
+        "supportsCoreExtensions",
+        "supportsDepthClamp",
+        "supportsPolygonOffsetClamp",
+        "supportsDebugShaders",
+        "supportsFloatLinearTextures",
+        "supportsVertexArrayObjects",
+    ] {
+        assert_eq!(h.op(name, &[]).number, 1.0, "{name}");
+    }
+    h.op("enable", &[n(0x864f)]);
+    assert_eq!(h.error(), INVALID_ENUM);
+    h.op("getParameter", &[n(0x8e1b)]);
+    assert_eq!(h.error(), INVALID_ENUM);
+    h.op("enableDepthClamp", &[]);
+    h.op("enablePolygonOffsetClamp", &[]);
+    h.op("enableFloatTextures", &[]);
+    h.op("enableFloatLinearTextures", &[]);
+    h.op("enable", &[n(0x864f)]);
+    h.op(
+        "polygonOffsetClampEXT",
+        &[n(2), n(-1), RfValue::number(-0.25)],
+    );
+    h.op(
+        "depthRange",
+        &[RfValue::number(0.25), RfValue::number(0.75)],
+    );
+    h.op("sampleCoverage", &[n(4), RfValue::boolean(true)]);
+    assert_eq!(h.op("getParameter", &[n(0x80aa)]).number, 1.0);
+    assert_eq!(h.op("getParameter", &[n(0x80ab)]).number, 1.0);
+    h.op("stencilFuncSeparate", &[n(0x0405), n(0x0202), n(6), n(31)]);
+    h.op("stencilMaskSeparate", &[n(0x0405), n(15)]);
+    h.op(
+        "stencilOpSeparate",
+        &[n(0x0405), n(0x1e01), n(0x1e03), n(0x1e00)],
+    );
+    assert_eq!(h.op("getParameter", &[n(0x8ca5)]).number, 15.0);
+    h.op(
+        "blendColor",
+        &[RfValue::number(0.75), RfValue::number(0.25), n(-1), n(2)],
+    );
+    h.op("blendEquationSeparate", &[n(0x800a), n(0x8006)]);
+    h.op("blendFuncSeparate", &[n(0x8001), n(1), n(0), n(0x0303)]);
+    h.scalar_program(42);
+    assert_eq!(h.array(0, 3), OK);
+    h.op("disable", &[n(0x864f)]);
+    h.op("polygonOffset", &[n(0), n(0)]);
+    assert_eq!(h.array(0, 3), OK);
+    assert_eq!(h.error(), 0);
+    let draws: Vec<_> = h
+        .rec
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Draw { raster, .. } => Some(raster),
+            _ => None,
+        })
+        .collect();
+    let [first, second] = draws.as_slice() else {
+        panic!("expected two draws");
+    };
+    assert_ne!(first.flags & 128, 0);
+    assert_eq!(first.polygon_offset_clamp, -0.25);
+    assert_eq!(first.depth_range, [0.25, 0.75]);
+    assert_eq!(first.blend_color, [0.75, 0.25, 0.0, 1.0]);
+    assert_eq!(first.blend_equation_rgb, 0x800a);
+    assert_eq!(first.blend_dst_alpha, 0x0303);
+    assert_eq!(first.stencil_back.compare_mask, 31);
+    assert_eq!(first.stencil_front.reference, 0);
+    assert_eq!(second.flags & 128, 0);
+    assert_eq!(second.polygon_offset_clamp, 0.0);
+
+    let other = Harness::new(2);
+    assert_eq!(other.op("supportsDepthClamp", &[]).number, 0.0);
+    assert_eq!(other.render("enableDepthClamp", &[]).0, UNSUPPORTED);
+    assert_eq!(other.op("getParameter", &[n(0x864f)]).tag, NULL);
+    assert_eq!(other.error(), INVALID_ENUM);
+}
+
+#[test]
+fn compressed_upload_validation_foreign_handles_and_loss_do_not_publish() {
+    let h = Harness::new(1);
+    let other = Harness::new(2);
+    let n = RfValue::number;
+    let texture = other.op("createTexture", &[]);
+    h.op("bindTexture", &[n(0), texture]);
+    assert_eq!(h.error(), INVALID_OPERATION);
+    h.op("bindTexture", &[n(0), RfValue::default()]);
+    assert_eq!(h.error(), INVALID_ENUM);
+    h.op("bindTexture", &[n(TEXTURE_2D), texture]);
+    assert_eq!(h.error(), INVALID_OPERATION);
+    assert_eq!(h.op("isTexture", &[texture]).number, 0.0);
+    let owned = h.op("createTexture", &[]);
+    h.op("bindTexture", &[n(TEXTURE_2D), owned]);
+    h.op(
+        "compressedTexImage2D",
+        &[n(TEXTURE_2D), n(0), n(0x83f0), n(4), n(4), n(0), n(8)],
+    );
+    assert_eq!(h.error(), INVALID_ENUM);
+    h.op(
+        "compressedTexSubImage2D",
+        &[n(TEXTURE_2D), n(0), n(0), n(0), n(4), n(4), n(0x83f0), n(8)],
+    );
+    assert_eq!(h.error(), INVALID_ENUM);
+    let shader = h.op("createShader", &[n(VERTEX_SHADER)]);
+    assert_eq!(h.op("getTranslatedShaderArtifact", &[shader]).tag, NULL);
+    assert_eq!(other.op("getTranslatedShaderArtifact", &[shader]).tag, NULL);
+    assert_eq!(other.error(), INVALID_OPERATION);
+    assert_eq!(h.op("markLost", &[]).number, 1.0);
+    assert_eq!(h.error(), CONTEXT_LOST_WEBGL);
+    assert_eq!(h.error(), 0);
+    assert_eq!(h.op("createShader", &[n(VERTEX_SHADER)]).tag, NULL);
+    assert_eq!(h.op("isTexture", &[owned]).number, 0.0);
+    assert!(!h
+        .rec
+        .events
+        .iter()
+        .any(|event| matches!(event, Event::Resource { .. })));
+    assert_eq!(other.op("isContextLost", &[]).number, 0.0);
+    let restored = Harness::new(3);
+    assert_eq!(restored.op("isTexture", &[owned]).number, 0.0);
+    assert_eq!(restored.op("getParameter", &[n(0x8e1b)]).tag, NULL);
+    assert_eq!(restored.error(), INVALID_ENUM);
 }

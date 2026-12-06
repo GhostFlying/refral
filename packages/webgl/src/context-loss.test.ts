@@ -16,7 +16,7 @@ function setup() {
   let lost = false;
   const errors = new Set<number>();
   const restore = vi.fn(async () => { lost = false; return true; });
-  const controller = createContextLoss(canvas, {
+  const controller = createContextLoss(canvas, WebGLContextEvent, TypeError, {
     lose() { if (lost) return false; lost = true; errors.clear(); errors.add(GL.CONTEXT_LOST_WEBGL); return true; },
     restore,
     invalidOperation() { errors.add(GL.INVALID_OPERATION); },

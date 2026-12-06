@@ -16,6 +16,7 @@ import { createResourceFacade, isResourceBinding } from './resources.js';
 import { readPixels } from './readback.js';
 import { registerCanvasSource } from './dom-upload.js';
 import type { PlatformImageSource } from './dom-upload.js';
+export type { PlatformImageSource } from './dom-upload.js';
 import { createContextLoss } from './context-loss.js';
 
 export interface ContextOptions extends WebGLContextAttributes {
@@ -58,6 +59,9 @@ export interface FacadeRuntimeHost extends Pick<BrowserHost, 'capture' | 'captur
   readonly errors: string[];
   readonly device?: GPUDevice;
   readonly lost?: Promise<{ readonly message: string }>;
+  /** Release execution state while leaving the lost semantic generation queryable. */
+  releaseLost?(): void;
+  readonly recoverDevice?: boolean;
   captureDomCanvas?: BrowserHost['captureDomCanvas'];
   readonly inspectImage?: PlatformImageSource;
 }
@@ -265,19 +269,31 @@ function wrapContext(canvas: RuntimeCanvas, attributes: WebGLContextAttributes,
   let current = create();
   const interfaces = current.interfaces;
   let disposed: Promise<void> | undefined;
-  const lost = createContextLoss(canvas, {
+  const realm = binding?.realm ?? (browserCanvas && 'ownerDocument' in browserCanvas ?
+    browserCanvas.ownerDocument.defaultView : null) ?? globalThis;
+  const Events = realm.WebGLContextEvent ?? class extends realm.Event {
+    readonly statusMessage: string;
+    constructor(type: string, init?: WebGLContextEventInit) {
+      super(type, init);
+      this.statusMessage = init?.statusMessage ?? '';
+    }
+  };
+  const lost = createContextLoss(canvas, Events, realm.TypeError, {
+    recoverDevice: current.host.recoverDevice,
     invalidOperation: () => current.core.invoke('recordContextLossError', []),
     lose() {
-      if (!current.core.markLost()) return false;
-      void current.releaseGPU();
+      if (!current.core.markLost() && !current.core.isContextLost()) return false;
+      if (current.host.releaseLost) current.host.releaseLost();
+      else void current.releaseGPU();
       return true;
     },
     async restore() {
       const previous = current;
       try {
-        await previous.releaseGPU();
+        if (!previous.host.releaseLost) await previous.releaseGPU();
         if (!lost.canRestore()) return false;
         current = create();
+        observeDeviceLoss(current.host.lost, new WeakRef(lost));
         dispatch.methods = current.methods;
         dispatch.submission = current.programFacade.submission;
         current.resourceFacade.domUploads.colorSpace = previous.resourceFacade.domUploads.colorSpace;
@@ -323,7 +339,7 @@ function wrapContext(canvas: RuntimeCanvas, attributes: WebGLContextAttributes,
     }
     if (property === 'getContextAttributes') return core.isContextLost() ? null : { ...attributes };
     if (property === 'getSupportedExtensions') return core.isContextLost() ? null :
-      [...(current.supportsSrgb ? ['EXT_sRGB'] : []), ...(current.supportsFloat ? ['OES_texture_float'] : []), ...(current.supportsArrays ? ['OES_vertex_array_object'] : []), ...current.coreExtensionNames, ...(browserCanvas ? ['WEBGL_lose_context'] : [])];
+      [...(current.supportsSrgb ? ['EXT_sRGB'] : []), ...(current.supportsFloat ? ['OES_texture_float'] : []), ...(current.supportsArrays ? ['OES_vertex_array_object'] : []), ...current.coreExtensionNames, 'WEBGL_lose_context'];
     if (property === 'getExtension') {
       requireArguments(property, args, 1);
       const name = `${args[0]}`.toLowerCase();
@@ -331,7 +347,7 @@ function wrapContext(canvas: RuntimeCanvas, attributes: WebGLContextAttributes,
       if (name === 'ext_srgb') return current.enableSrgbTextures();
       if (name === 'oes_texture_float') return current.enableFloatTextures();
       if (name === 'oes_vertex_array_object') return current.enableVertexArrays();
-      return name === 'webgl_lose_context' ? (browserCanvas ? lost.extension : null) : current.enableCoreExtension(name);
+      return name === 'webgl_lose_context' ? lost.extension : current.enableCoreExtension(name);
     }
     return core.invoke(property, args);
   };

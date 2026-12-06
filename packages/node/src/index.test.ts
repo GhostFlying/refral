@@ -2,13 +2,13 @@ import { describe, expect, it } from 'vitest';
 import { GL } from '@refral/core-api';
 import type { Compiler, LogicalHandle } from '@refral/core-api';
 import { getRuntimeTestingHooks } from '@refral/webgl';
-import { NodeCanvas, makeNodeImageClass, prepareNodeContextFactory, prepareNodeRuntime } from './index.js';
+import { NodeCanvas, NodeImageData, makeNodeImageClass, prepareNodeContextFactory, prepareNodeRuntime } from './index.js';
 import type { NativeBinding, NativeContext } from './index.js';
 
 function recordingBinding() {
   const contexts: { contextId: number; calls: unknown[][]; disposed: boolean }[] = [];
   const binding: NativeBinding = {
-    prepare: () => ({ abi: 4, adapter: 'recording-only', maxBufferSize: 4096, maxTextureDimension2D: 128, float32Filterable: false }),
+    prepare: () => ({ abi: 5, deviceGeneration: 1, adapter: 'recording-only', maxBufferSize: 4096, maxTextureDimension2D: 128, float32Filterable: false, depthClipControl: false }),
     create(opts) {
       const record = { contextId: opts.contextId, calls: [] as unknown[][], disposed: false };
       contexts.push(record);
@@ -47,8 +47,8 @@ function recordingBinding() {
         drawArrays(m, f, n) { record.calls.push(['draw', m, f, n]); },
         drawElements(m, n, t, o) { record.calls.push(['indexed', m, n, t, o]); },
         resize(w, h) { record.calls.push(['resize', w, h]); },
-        read(x, y, w, h) {
-          record.calls.push(['read', x, y, w, h]);
+        read(x, y, w, h, defaultFramebuffer) {
+          record.calls.push(['read', x, y, w, h, ...(defaultFramebuffer ? [true] : [])]);
           return new Uint8Array([200, 100, 50, 255]);
         },
         diagnostics: () => [],
@@ -75,7 +75,7 @@ describe('portable Node facade runtime', () => {
     const { binding } = recordingBinding();
     const old = binding.prepare();
     binding.prepare = () => ({ ...old, abi: 0 });
-    expect(() => prepareNodeRuntime(binding, compiler)).toThrow(/ABI 4/);
+    expect(() => prepareNodeRuntime(binding, compiler)).toThrow(/ABI 5/);
   });
 
   it('reuses facade identity, conversion, binding scope, and generation disposal', async () => {
@@ -181,4 +181,31 @@ describe('portable Node facade runtime', () => {
       expect(contexts[0]!.calls.slice(-2)).toEqual([['captureTarget'], ['read', 0, 0, 1, 1]]);
     } finally { await factory.dispose(); }
   });
+  it('snapshots branded ImageData on the DOM path and the default target of another canvas', async () => {
+    const { binding, contexts } = recordingBinding();
+    const factory = prepareNodeRuntime(binding, compiler, { autoFlush: false });
+    try {
+      const source = new NodeCanvas(factory, 1, 1);
+      const sourceGL = source.getContext('webgl', { premultipliedAlpha: false })!;
+      sourceGL.bindFramebuffer(GL.FRAMEBUFFER, sourceGL.createFramebuffer());
+      const destination = new NodeCanvas(factory, 1, 1).getContext('webgl')!;
+      const data = new NodeImageData(Uint8ClampedArray.of(10, 20, 30, 40), 1, 1);
+      destination.texImage2D(GL.TEXTURE_2D, 0, GL.RGBA, GL.RGBA, GL.UNSIGNED_BYTE, data as ImageData);
+      data.data.fill(255);
+      expect(contexts[1]!.calls.at(-1)).toEqual(['image', GL.TEXTURE_2D, 0, GL.RGBA,
+        1, 1, 0, GL.RGBA, GL.UNSIGNED_BYTE, Uint8Array.of(10, 20, 30, 40), 4]);
+      destination.texImage2D(GL.TEXTURE_2D, 0, GL.RGBA, GL.RGBA, GL.UNSIGNED_BYTE, source as unknown as HTMLCanvasElement);
+      expect(contexts[0]!.calls.at(-1)).toEqual(['read', 0, 0, 1, 1, true]);
+      expect(contexts[1]!.calls.at(-1)).toEqual(['image', GL.TEXTURE_2D, 0, GL.RGBA,
+        1, 1, 0, GL.RGBA, GL.UNSIGNED_BYTE, Uint8Array.of(200, 100, 50, 255), 4]);
+      destination.texSubImage2D(GL.TEXTURE_2D, 0, 0, 0, 1, 1, GL.RGBA,
+        GL.UNSIGNED_BYTE, Uint8ClampedArray.of(1, 2, 3, 4));
+      expect(contexts[1]!.calls.at(-1)).toEqual(['subimage', GL.TEXTURE_2D, 0, 0, 0,
+        1, 1, GL.RGBA, GL.UNSIGNED_BYTE, Uint8Array.of(1, 2, 3, 4), 0]);
+      const bindingBefore = sourceGL.getParameter(GL.FRAMEBUFFER_BINDING);
+      expect(bindingBefore).not.toBeNull();
+      expect(contexts[0]!.calls.filter(call => call[0] === 'bindFramebuffer')).toHaveLength(1);
+    } finally { await factory.dispose(); }
+  });
+
 });

@@ -79,3 +79,13 @@ The complete 971-file inventory ran in each of Chrome native, JS, and Rust on `e
 | Refral Rust | 965 | 4 | 1 | 1 |
 
 The full run reproduced the previous status of every original file. The ten newly enabled extension cases add 358 assertions per core. Eleven former assertion-count gaps close, including the shader enablement and hint checks. Forty-two identified capability-dependent passes remain. There are 52 files with passing counter differences, including the extra floating-point mip cases run by Refral. The full run contains 2,913 case screenshots, with the already known sustained-draw timeout captured while running on both cores. The 211 headless Chrome tests, 74 compiler cases, 55 actual Wasm tests, deterministic checks and built deployment passed. Raw records, per-file counter reconciliation and screenshots are under `artifacts/conformance/campaign/webgpu-extension-full`.
+
+## Node Rust/Dawn
+
+[Task 179](../tasks/179-native-webgl1-parity-cts.md#extension-audit) verifies
+the same fourteen advertised names on Apple M6 Metal using the pinned
+Dawn component build. Node requires the enabled Dawn depth-clip-control
+and float32-filterable features for those optional paths. Compiler bits
+gate the same three ESSL extensions as in Chrome. The Node CTS ledger
+separates the original extension assertions, legal extension-absent
+branches, and browser platform gaps.

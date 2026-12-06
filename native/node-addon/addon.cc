@@ -6,6 +6,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -249,12 +250,15 @@ struct Environment {
   explicit Environment(Isolate* i) : isolate(i) {}
   Isolate* isolate;
   Global<FunctionTemplate> type;
-  std::unique_ptr<Device> device;
+  std::shared_ptr<Device> device;
+  uint32_t device_generation = 0;
+  std::unordered_map<uint32_t, std::weak_ptr<Device>> devices;
   std::unordered_set<Context*> contexts;
   static void Cleanup(void*);
 };
 struct Context {
   Environment& env;
+  std::shared_ptr<Device> device;
   std::unique_ptr<Host> host;
   std::unique_ptr<RfContext, decltype(&rf_native_drop)> rust{nullptr,
                                                              rf_native_drop};
@@ -262,7 +266,7 @@ struct Context {
   bool disposed = false;
 
   Context(Environment& e, const RfContextOptions& o, RunPolicy p, bool audit)
-      : env(e), host(std::make_unique<Host>(*e.device, p, audit)) {
+      : env(e), device(e.device), host(std::make_unique<Host>(*device, p, audit)) {
     auto executor = host->Executor();
     rust.reset(rf_native_create(&o, &executor));
     if (!rust)
@@ -341,8 +345,10 @@ void Check(uint32_t status, Context& c, std::string_view operation) {
       throw std::runtime_error(std::string(operation) +
                                " is outside the native WebGL1 profile");
     case RF_DEVICE_FAILED:
+      if (c.device->Lost()) return;
       throw std::runtime_error(std::string(operation) +
-                               ": Dawn execution failed: " + c.host->error());
+                               ": Dawn execution failed: " +
+                               (c.host ? c.host->error() : std::string{}));
     default:
       throw std::runtime_error(std::string(operation) +
                                ": native ABI rejected the operation");
@@ -428,47 +434,96 @@ void InvokeNormalized(const Call& args) {
   X(scissor)                        \
   X(isEnabled)
 
-#define RF_EXTENDED_OPERATIONS(X)         \
-  X(createFramebuffer, 0)                 \
-  X(bindFramebuffer, 2)                   \
-  X(framebufferTexture2D, 5)              \
-  X(framebufferRenderbuffer, 4)           \
-  X(checkFramebufferStatus, 1)            \
-  X(deleteFramebuffer, 1)                 \
-  X(isFramebuffer, 1)                     \
-  X(getFramebufferAttachmentParameter, 3) \
-  X(createRenderbuffer, 0)                \
-  X(bindRenderbuffer, 2)                  \
-  X(renderbufferStorage, 4)               \
-  X(deleteRenderbuffer, 1)                \
-  X(isRenderbuffer, 1)                    \
-  X(getRenderbufferParameter, 2)          \
-  X(clearDepth, 1)                        \
-  X(clearStencil, 1)                      \
-  X(stencilFunc, 3)                       \
-  X(stencilFuncSeparate, 4)               \
-  X(stencilMask, 1)                       \
-  X(stencilMaskSeparate, 2)               \
-  X(stencilOp, 3)                         \
-  X(stencilOpSeparate, 4)                 \
-  X(copyTexImage2D, 8)                    \
-  X(copyTexSubImage2D, 8)                 \
-  X(createVertexArrayOES, 0)              \
-  X(bindVertexArrayOES, 1)                \
-  X(deleteVertexArrayOES, 1)              \
-  X(isVertexArrayOES, 1)                  \
-  X(getProgramInfoLog, 1)                 \
-  X(getShaderInfoLog, 1)                  \
-  X(getShaderPrecisionFormat, 2)          \
-  X(lineWidth, 1)                         \
-  X(vertexAttrib1f, 2)                    \
-  X(vertexAttrib2f, 3)                    \
-  X(vertexAttrib3f, 4)                    \
-  X(vertexAttrib4f, 5)                    \
-  X(vertexAttrib1fv, 2)                   \
-  X(vertexAttrib2fv, 2)                   \
-  X(vertexAttrib3fv, 2)                   \
-  X(vertexAttrib4fv, 2)
+#define RF_EXTENDED_OPERATIONS(X)           \
+  X(createFramebuffer, 0)                   \
+  X(bindFramebuffer, 2)                     \
+  X(framebufferTexture2D, 5)                \
+  X(framebufferRenderbuffer, 4)             \
+  X(checkFramebufferStatus, 1)              \
+  X(deleteFramebuffer, 1)                   \
+  X(isFramebuffer, 1)                       \
+  X(getFramebufferAttachmentParameter, 3)   \
+  X(createRenderbuffer, 0)                  \
+  X(bindRenderbuffer, 2)                    \
+  X(renderbufferStorage, 4)                 \
+  X(deleteRenderbuffer, 1)                  \
+  X(isRenderbuffer, 1)                      \
+  X(getRenderbufferParameter, 2)            \
+  X(clearDepth, 1)                          \
+  X(clearStencil, 1)                        \
+  X(stencilFunc, 3)                         \
+  X(stencilFuncSeparate, 4)                 \
+  X(stencilMask, 1)                         \
+  X(stencilMaskSeparate, 2)                 \
+  X(stencilOp, 3)                           \
+  X(stencilOpSeparate, 4)                   \
+  X(copyTexImage2D, 8)                      \
+  X(copyTexSubImage2D, 8)                   \
+  X(createVertexArrayOES, 0)                \
+  X(bindVertexArrayOES, 1)                  \
+  X(deleteVertexArrayOES, 1)                \
+  X(isVertexArrayOES, 1)                    \
+  X(getProgramInfoLog, 1)                   \
+  X(getShaderInfoLog, 1)                    \
+  X(getShaderPrecisionFormat, 2)            \
+  X(lineWidth, 1)                           \
+  X(vertexAttrib1f, 2)                      \
+  X(vertexAttrib2f, 3)                      \
+  X(vertexAttrib3f, 4)                      \
+  X(vertexAttrib4f, 5)                      \
+  X(vertexAttrib1fv, 2)                     \
+  X(vertexAttrib2fv, 2)                     \
+  X(vertexAttrib3fv, 2)                     \
+  X(vertexAttrib4fv, 2)                     \
+  X(bindAttribLocation, 3)                  \
+  X(createProgram, 0)                       \
+  X(createShader, 1)                        \
+  X(attachShader, 2)                        \
+  X(detachShader, 2)                        \
+  X(deleteShader, 1)                        \
+  X(deleteProgram, 1)                       \
+  X(isShader, 1)                            \
+  X(isProgram, 1)                           \
+  X(getShaderSource, 1)                     \
+  X(getShaderParameter, 2)                  \
+  X(getProgramParameter, 2)                 \
+  X(getAttachedShaders, 1)                  \
+  X(getAttribLocation, 2)                   \
+  X(getUniformLocation, 2)                  \
+  X(getUniform, 2)                          \
+  X(validateProgram, 1)                     \
+  X(useProgram, 1)                          \
+  X(createTexture, 0)                       \
+  X(deleteTexture, 1)                       \
+  X(isTexture, 1)                           \
+  X(getTexParameter, 2)                     \
+  X(texParameterf, 3)                       \
+  X(hint, 2)                                \
+  X(sampleCoverage, 2)                      \
+  X(polygonOffset, 2)                       \
+  X(polygonOffsetClampEXT, 3)               \
+  X(compressedTexImage2D, 7)                \
+  X(compressedTexSubImage2D, 8)             \
+  X(vertexAttribPointer, 6)                 \
+  X(getVertexAttrib, 2)                     \
+  X(getVertexAttribOffset, 2)               \
+  X(enableVertexAttribArray, 1)             \
+  X(disableVertexAttribArray, 1)            \
+  X(uniform2f, 3)                           \
+  X(uniform3f, 4)                           \
+  X(uniform4f, 5)                           \
+  X(uniform2i, 3)                           \
+  X(uniform3i, 4)                           \
+  X(uniform4i, 5)                           \
+  X(uniform1fv, 2)                          \
+  X(uniform2fv, 2)                          \
+  X(uniform1iv, 2)                          \
+  X(uniform2iv, 2)                          \
+  X(uniform3iv, 2)                          \
+  X(uniform4iv, 2)                          \
+  X(uniformMatrix2fv, 3)                    \
+  X(finish, 0)                              \
+  X(flush, 0)
 
 #define RF_OPERATION_NAME(name) constexpr char kOp_##name[] = #name;
 RF_NORMALIZED_OPERATIONS(RF_OPERATION_NAME)
@@ -591,14 +646,15 @@ void Read(const Call& args) {
   Guard(args, [&](Isolate* i) {
     auto& c = Receiver(args);
     const size_t w = Uint(args[2]), h = Uint(args[3]);
-    if (w > c.env.device->limits().maxTextureDimension2D ||
-        h > c.env.device->limits().maxTextureDimension2D)
+    if (w > c.device->limits().maxTextureDimension2D ||
+        h > c.device->limits().maxTextureDimension2D)
       throw std::invalid_argument("invalid native readback size");
     const size_t len = w * h * 4;
     auto ab = ArrayBuffer::New(i, len);
     auto backing = ab->GetBackingStore();
-    Check(rf_native_read(Live(c), Uint(args[0]), Uint(args[1]), w, h,
-                         static_cast<uint8_t*>(backing->Data()), len),
+    auto read = args[4]->IsTrue() ? rf_native_read_default : rf_native_read;
+    Check(read(Live(c), Uint(args[0]), Uint(args[1]), w, h,
+               static_cast<uint8_t*>(backing->Data()), len),
           c, "readPixels");
     args.GetReturnValue().Set(Uint8Array::New(ab, 0, len));
   });
@@ -700,19 +756,20 @@ void Release(const Call& args) {
   Guard(args, [&](Isolate*) {
     auto& c = Receiver(args);
     Live(c);
-    c.host->Release(Uint(args[0]));
+    if (c.host) c.host->Release(Uint(args[0]));
   });
 }
 void StatsForTesting(const Call& args) {
   Guard(args, [&](Isolate* i) {
     auto& c = Receiver(args);
     Live(c);
-    const auto& stats = c.host->stats();
+    const Stats empty{};
+    const auto& stats = c.host ? c.host->stats() : empty;
     auto obj = Object::New(i);
 #define RF_STAT(name) Set(i, obj, #name, Number::New(i, stats.name));
     RF_COUNTERS(RF_STAT)
 #undef RF_STAT
-    const auto memory = c.env.device->Memory();
+    const auto memory = c.device->Memory();
     Set(i, obj, "live_dawn_buffers", Number::New(i, memory.buffers));
     Set(i, obj, "live_dawn_buffer_bytes", Number::New(i, memory.buffer_bytes));
     Set(i, obj, "live_dawn_textures", Number::New(i, memory.textures));
@@ -725,8 +782,8 @@ void Diagnostics(const Call& args) {
   Guard(args, [&](Isolate* i) {
     auto& c = Receiver(args);
     Live(c);
-    auto errors = c.env.device->Errors();
-    if (!c.host->error().empty()) errors.push_back(c.host->error());
+    auto errors = c.device->Errors();
+    if (c.host && !c.host->error().empty()) errors.push_back(c.host->error());
     auto values = Array::New(i, errors.size());
     for (uint32_t j = 0; j < errors.size(); ++j)
       if (!values
@@ -746,12 +803,49 @@ void Dispose(const Call& args) {
     c.disposed = true;
   });
 }
+void ReleaseLostHost(const Call& args) {
+  Guard(args, [&](Isolate*) {
+    auto& c = Receiver(args);
+    // The Rust generation remains queryable. Its lost-state paths no longer
+    // call the executor. This private operation also marks it if necessary.
+    Check(rf_native_invoke(Live(c), Bytes("markLost"), nullptr, 0, nullptr,
+                           nullptr),
+          c, "markLost");
+    c.host.reset();
+  });
+}
+void ForceDeviceLossForTesting(const Call& args) {
+  Guard(args, [&](Isolate*) {
+    auto& env = *static_cast<Environment*>(args.Data().As<External>()->Value());
+    if (!env.device) throw std::invalid_argument("prepare the Dawn device first");
+    env.device->procs().deviceForceLoss(env.device->device(),
+                                      WGPUDeviceLostReason_Unknown,
+                                      Text("Refral loss probe"));
+  });
+}
+void DeviceLoss(const Call& args) {
+  Guard(args, [&](Isolate* i) {
+    auto& env = *static_cast<Environment*>(args.Data().As<External>()->Value());
+    auto it = env.devices.find(Uint(args[0]));
+    if (it == env.devices.end()) return;
+    auto device = it->second.lock();
+    if (!device) return;
+    device->Poll();
+    if (!device->Lost()) return;
+    auto errors = device->Errors();
+    const auto message = errors.empty() ? std::string("Dawn device lost")
+                                        : std::move(errors.back());
+    args.GetReturnValue().Set(Strings(i, message.data(), message.size()));
+  });
+}
 void Prepare(const Call& args) {
   Guard(args, [&](Isolate* i) {
     auto& env = *static_cast<Environment*>(args.Data().As<External>()->Value());
-    if (!env.device) {
+    if (!env.device || env.device->Lost()) {
       CheckAbi();
-      env.device = std::make_unique<Device>();
+      env.device = std::make_shared<Device>();
+      std::erase_if(env.devices, [](const auto& entry) { return entry.second.expired(); });
+      env.devices[++env.device_generation] = env.device;
     }
     auto o = Object::New(i);
     Set(i, o, "adapter",
@@ -761,8 +855,12 @@ void Prepare(const Call& args) {
     Set(i, o, "maxTextureDimension2D",
         Integer::NewFromUnsigned(i,
                                  env.device->limits().maxTextureDimension2D));
+    Set(i, o, "deviceGeneration", Integer::NewFromUnsigned(i, env.device_generation));
     Set(i, o, "abi", Integer::NewFromUnsigned(i, rf_native_abi_version()));
-    Set(i, o, "float32Filterable", Boolean::New(i, env.device->float32_filterable()));
+    Set(i, o, "float32Filterable",
+        Boolean::New(i, env.device->float32_filterable()));
+    Set(i, o, "depthClipControl",
+        Boolean::New(i, env.device->depth_clip_control()));
     args.GetReturnValue().Set(o);
   });
 }
@@ -782,7 +880,8 @@ void Create(const Call& args) {
         .texture_dimension = env.device->limits().maxTextureDimension2D,
         .float32_filterable = env.device->float32_filterable(),
         .buffer_limit = uint64_t(Num(Get(i, o, "maxBufferSize"))),
-        .stencil = Get(i, o, "stencil")->IsTrue()};
+        .stencil = Get(i, o, "stencil")->IsTrue(),
+        .depth_clip_control = env.device->depth_clip_control()};
     if (config.width > env.device->limits().maxTextureDimension2D ||
         config.height > env.device->limits().maxTextureDimension2D ||
         config.buffer_limit > env.device->limits().maxBufferSize)
@@ -884,11 +983,16 @@ NODE_MODULE_INIT() {
   method("stats", StatsForTesting);
   method("diagnostics", Diagnostics);
   method("dispose", Dispose);
+  extended_method("releaseLostHost", ReleaseLostHost);
   env->type.Reset(isolate, type);
   Set(isolate, exports, "prepare",
       Function::New(context, Prepare, data).ToLocalChecked());
   Set(isolate, exports, "create",
       Function::New(context, Create, data).ToLocalChecked());
+  Set(isolate, exports, "forceDeviceLossForTesting",
+      Function::New(context, ForceDeviceLossForTesting, data).ToLocalChecked());
+  Set(isolate, exports, "deviceLoss",
+      Function::New(context, DeviceLoss, data).ToLocalChecked());
   Set(isolate, exports, "decodeJpeg",
       Function::New(context, DecodeJpegForNode).ToLocalChecked());
   Set(isolate, exports, "convertImageProfile",

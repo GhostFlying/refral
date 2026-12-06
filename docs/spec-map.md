@@ -314,3 +314,18 @@ Task 111 sets the factor, units and signed clamp together and clears the clamp w
 Task 113 makes float textures with linear filters complete when the float-linear extension is enabled and all other requirements hold. The device must provide float32-filterable. Before enablement the existing float filter restrictions remain in force. [Float linear filtering](https://registry.khronos.org/webgl/extensions/OES_texture_float_linear/) · [WebGPU device feature](https://www.w3.org/TR/webgpu/#float32-filterable)
 
 Task 114 treats DEPTH_CLAMP_EXT as a validated capability only after enabling the extension. Clipping along the Z planes is disabled through the WebGPU primitive state while side-plane clipping remains active. Both core snapshots carry the per-draw state, and the facade gates exposure on the required WebGPU device feature. [WebGL depth clamp](https://registry.khronos.org/webgl/extensions/EXT_depth_clamp/) · [WebGPU primitive state](https://www.w3.org/TR/webgpu/#primitive-state)
+
+## Node native WebGL1 parity
+
+Task 179 reuses the pinned Buffer, program, raster, texture and readback
+validation above in the native Rust adapter. Compressed upload overloads
+reach the same binding and format validation as Browser Rust. Depth clamp
+state and signed polygon bias clamp are ordered with the consuming draw,
+and device capability is separate from extension enablement. A Node canvas
+snapshot observes its default framebuffer without changing the source's
+current binding. The snapshot supplies straight RGBA8 using the source
+context's premultiplication setting and the upload applies the destination
+unpack flags once. Node does not perform compositor-driven default-buffer
+discard. Real Dawn loss can recreate a device after a canceled loss event,
+whereas a simulated loss still requires the extension's asynchronous
+restore. [Task 179](tasks/179-native-webgl1-parity-cts.md)

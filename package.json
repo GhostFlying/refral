@@ -52,14 +52,17 @@
     "check": "pnpm typecheck && pnpm test:unit && pnpm test:tools && pnpm rust:check && pnpm rust:test && node tools/check-support.mjs",
     "bench:dom": "playwright test -c benchmarks/dom-upload.config.ts",
     "native:build": "bash native/build.sh",
+    "native:cts": "python3 tools/native-gpu-lock.py --expose-gc packages/node/cts-run.mjs",
     "native:verify": "python3 tools/native-gpu-lock.py packages/node/verify.mjs"
   },
   "devDependencies": {
+    "@napi-rs/canvas": "0.1.80",
     "@playwright/test": "1.65.0",
     "@types/node": "26.6.6",
     "@types/pngjs": "6.0.5",
     "@types/three": "0.162.0",
     "@webgpu/types": "0.1.74",
+    "jsdom": "27.2.0",
     "pngjs": "7.0.0",
     "three": "0.162.0",
     "typescript": "7.0.2",

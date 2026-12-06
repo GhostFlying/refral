@@ -28,6 +28,7 @@ export type PlatformImageSource = (value: unknown) => {
   width: number;
   height: number;
   valid: boolean;
+  contextLost?: boolean;
   /** Supply straight RGBA8, in sRGB if color conversion is requested. */
   rgba(convertToSrgb: boolean): Uint8Array;
 } | undefined;
@@ -172,7 +173,7 @@ export function createDomTextureUploads(core: DrawingCore, captureCanvas: Canvas
     upload(parameters: Omit<DomTextureUploadRequest, 'width' | 'height' | 'sourceValid'>, value: unknown): void {
       const image = platformImage?.(value);
       const source: SourcePixels = image ? {
-        width: image.width, height: image.height, valid: image.valid,
+        width: image.width, height: image.height, valid: image.valid, contextLost: image.contextLost,
         pixels() {
           const plan = unpackPlan();
           const convert = plan.colorSpaceConversion !== GL.NONE;

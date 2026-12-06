@@ -86,6 +86,7 @@ void CheckAbi() {
       RF_OFFSET(RfRaster, blend_equation_alpha),
       RF_OFFSET(RfRaster, polygon_offset_factor),
       RF_OFFSET(RfRaster, polygon_offset_units),
+      RF_OFFSET(RfRaster, polygon_offset_clamp),
       RF_OFFSET(RfRaster, stencil_front),
       RF_OFFSET(RfRaster, stencil_back),
       RF_LAYOUT(RfTarget),
@@ -211,9 +212,10 @@ void CheckAbi() {
       RF_OFFSET(RfContextOptions, float32_filterable),
       RF_OFFSET(RfContextOptions, buffer_limit),
       RF_OFFSET(RfContextOptions, stencil),
+      RF_OFFSET(RfContextOptions, depth_clip_control),
   };
   std::array<uint32_t, std::size(expected)> actual{};
-  if (rf_native_abi_version() != 4 ||
+  if (rf_native_abi_version() != 5 ||
       rf_native_layout(actual.data(), actual.size()) != actual.size() ||
       !std::equal(actual.begin(), actual.end(), std::begin(expected)))
     throw std::runtime_error(

@@ -118,7 +118,7 @@ export function makeNodeImageClass(baseURL: URL, loadBytes: AssetLoader, jpeg?: 
               pixels.bytes.byteLength !== pixels.width * pixels.height * 4 ||
               (pixels.srgb && pixels.srgb.byteLength !== pixels.bytes.byteLength)) throw new TypeError('Invalid decoded image extent.');
           if (generation !== state.generation) return;
-          state.clean = url.origin === base.origin;
+          state.clean = url.protocol === 'data:' || url.origin === base.origin;
           state.currentSrc = url.href;
           state.src = url.href;
           state.pixels = { width: pixels.width, height: pixels.height,
@@ -149,4 +149,11 @@ export function inspectNodeImage(value: unknown) {
   const pixels = state.pixels;
   return { width: pixels?.width ?? 0, height: pixels?.height ?? 0, valid: state.complete && !!pixels,
     rgba(convert: boolean) { return (convert ? pixels?.srgb : undefined) ?? pixels?.bytes ?? new Uint8Array(); } };
+}
+
+/** Bind a DOM image wrapper to the same decoded pixels and origin state. */
+export function associateNodeImage(wrapper: object, image: object) {
+  const state = gallery.get(image);
+  if (!state) throw new TypeError('Expected a Node Image.');
+  gallery.set(wrapper, state);
 }

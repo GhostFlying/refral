@@ -42,6 +42,7 @@ pub const BREAK: u32 = 0;
 pub const FLUSH: u32 = 1;
 pub const FINISH: u32 = 2;
 pub const DISCARD: u32 = 3;
+pub const RESIZE: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -101,6 +102,7 @@ pub struct RfAttribute {
     pub constant: [f32; 4],
 }
 #[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RfStencilFace {
     pub func: u32,
     pub reference: i32,
@@ -111,6 +113,7 @@ pub struct RfStencilFace {
     pub pass: u32,
 }
 #[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RfRaster {
     pub viewport: [i32; 4],
     pub scissor: [i32; 4],
@@ -129,6 +132,7 @@ pub struct RfRaster {
     pub blend_equation_alpha: u32,
     pub polygon_offset_factor: f32,
     pub polygon_offset_units: f32,
+    pub polygon_offset_clamp: f32,
     pub stencil_front: RfStencilFace,
     pub stencil_back: RfStencilFace,
 }
@@ -287,6 +291,7 @@ pub struct RfContextOptions {
     pub float32_filterable: u32,
     pub buffer_limit: u64,
     pub stencil: u32,
+    pub depth_clip_control: u32,
 }
 
 #[cfg(target_pointer_width = "64")]

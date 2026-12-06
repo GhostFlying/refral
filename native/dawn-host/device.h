@@ -82,6 +82,7 @@ class Device {
   const WGPULimits& limits() const { return limits_; }
   const std::string& name() const { return name_; }
   bool float32_filterable() const { return float32_filterable_; }
+  bool depth_clip_control() const { return depth_clip_control_; }
 
  private:
   const DawnProcTable& procs_ = NativeProcs();
@@ -97,6 +98,7 @@ class Device {
   WGPULimits limits_ = WGPU_LIMITS_INIT;
   std::string name_;
   bool float32_filterable_ = false;
+  bool depth_clip_control_ = false;
 };
 }  // namespace refral
 #endif

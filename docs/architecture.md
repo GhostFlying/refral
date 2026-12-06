@@ -37,14 +37,18 @@ Use a single owner thread. Batch default and offscreen framebuffer work until th
 
 ## Node native execution
 
-The Node runtime reuses the public facade, compiler and Rust semantic core.
+The Node runtime is the explicit `node-rust-dawn` route. It reuses the
+public facade, compiler and Rust semantic core. `prepareNodeContextFactory`
+loads the addon and compiler before synchronous `NodeCanvas.getContext`.
+A canvas snapshot reads the default target even if an FBO is bound. Node has
+no browser surface compositor, playback, or canvas worker transfer.
 Its private C ABI sends exact image and renderbuffer versions to a Dawn host
 without using Wasm. The host owns passes, sampled aggregates and GPU completion.
 Offscreen draws and later sampling can share an encoder. The Node readback
 adapter waits on a covering GPU copy and hands tightly packed bottom-left rows
 to the same facade packing logic used in the browser. See
 [ADR 017](adr/017-native-dawn-backend.md) and the
-[Node framebuffer verification](tasks/177-native-rtt-cubemap.md).
+[Node WebGL1 and CTS task](tasks/179-native-webgl1-parity-cts.md).
 
 ## Synchronous readback
 

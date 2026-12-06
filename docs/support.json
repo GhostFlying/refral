@@ -21,6 +21,14 @@
       "evidence": "artifacts/environment/chrome-probe.json",
       "compilerEvidence": "artifacts/compiler/chrome-corpus.json",
       "scope": "Observed local Chrome configuration; each entry limits its verified behavior to the listed fixtures."
+    },
+    "node24-macos-arm64-dawn": {
+      "node": "24.14.0",
+      "osArchitecture": "macOS 27.2.1 arm64",
+      "adapter": "Apple M6 / Metal",
+      "dawnRevision": "922930e3193753e58591f14a96ab116e5d630964",
+      "scope": "Pinned Chromium component build, native ABI 5, shared ANGLE compiler, one Mini GPU slot.",
+      "evidence": "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
     }
   },
   "thirdPartyRevisions": {
@@ -158,6 +166,25 @@
             "The transferred OffscreenCanvas discard probe is verified on Chrome 158 Metal. Ambiguous texture expiry preserves the attachments. The accepted HTML post-composite drawImage difference is listed under acceptedDifferences.",
             "Assigning an equal HTML canvas dimension preserves the GL attachments. A synchronous Canvas2D copy before any subsequent GL access or mutation observer callback can still see a transparent public bitmap. See docs/tasks/100-render-after-resize.md."
           ]
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Asynchronous factory preparation followed by synchronous same-canvas WebGL1 acquisition, context attributes and realm identity. CTS verification covers the listed originals only.",
+          "tests": [
+            "sdk/tests/conformance/context/context-type-test.html",
+            "sdk/tests/conformance/context/context-attributes-alpha-depth-stencil-antialias.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "No browser compositor, transferred OffscreenCanvas or WebGL2. Effective antialias is false."
+          ]
         }
       }
     },
@@ -229,6 +256,27 @@
           "unsupportedBehavior": "Invalid declared inputs produce GL errors. Valid operations beyond the declared Rust profile report library diagnostics.",
           "limits": [
             "See buffer-lifecycle-contract for the independently verified common Buffer scope."
+          ]
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Shared Rust GL validation, synchronous error draining, and ordinary state and parameter queries.",
+          "tests": [
+            "sdk/tests/conformance/state/gl-enum-tests.html",
+            "sdk/tests/conformance/buffers/buffer-bind-test.html",
+            "packages/node/parity-probe.mjs"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json",
+            "artifacts/node-dawn/task-179/parity.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Unsupported valid drawingBufferStorage reports NotSupportedError."
           ]
         }
       }
@@ -312,6 +360,25 @@
             }
           ],
           "unsupportedBehavior": "Invalid supported inputs set GL errors. Valid operations beyond the declared Rust profile report NotSupportedError."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Shared ANGLE ESSL 1.00 to WGSL compiler and synchronous status, source and diagnostic queries.",
+          "tests": [
+            "sdk/tests/conformance/programs/gl-getshadersource.html",
+            "sdk/tests/conformance/glsl/misc/shader-without-precision.frag.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Compiler limits and shared ESSL differences apply."
+          ]
         }
       },
       "specRefs": [
@@ -396,6 +463,27 @@
             }
           ],
           "unsupportedBehavior": "Invalid supported inputs set GL errors. Valid operations beyond the declared Rust profile report NotSupportedError."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Synchronous compile/link, reflected attributes and uniforms, attach/detach, binding and program lifecycle.",
+          "tests": [
+            "sdk/tests/conformance/programs/program-handling.html",
+            "sdk/tests/conformance/programs/gl-get-active-attribute.html",
+            "packages/node/parity-probe.mjs"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json",
+            "artifacts/node-dawn/task-179/parity.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "GPU pipeline installation belongs to Dawn; the scope is WebGL1 ESSL 1.00."
+          ]
         }
       },
       "specRefs": [
@@ -476,6 +564,25 @@
           "limits": [
             "See buffer-lifecycle-contract for the independently verified common Buffer scope."
           ]
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Core-owned stores and versioned geometry inputs, synchronous copy and deferred GPU lifetime.",
+          "tests": [
+            "sdk/tests/conformance/buffers/buffer-data-and-buffer-sub-data.html",
+            "sdk/tests/conformance/buffers/vertex-buffer-updated-after-draw.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Buffer size is bounded by the enabled Dawn device."
+          ]
         }
       },
       "specRefs": [
@@ -555,6 +662,28 @@
             }
           ],
           "unsupportedBehavior": "Invalid declared inputs produce GL errors. Valid operations beyond the declared Rust profile report library diagnostics."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "GL scalar/normalized attributes, matrix locations, generic attribute queries and enables.",
+          "tests": [
+            "sdk/tests/conformance/attribs/gl-matrix-attributes.html",
+            "sdk/tests/conformance/attribs/gl-vertex-attrib.html",
+            "sdk/tests/conformance/attribs/gl-vertexattribpointer.html",
+            "packages/node/parity-probe.mjs"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json",
+            "artifacts/node-dawn/task-179/parity.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Compiler vertex-attribute limit and WebGPU vertex-format lowering apply."
+          ]
         }
       },
       "specRefs": [
@@ -587,10 +716,23 @@
             "tests/chrome/dual-core-drawing.spec.ts"
           ],
           "evidence": [
-            { "path": "artifacts/conformance/campaign/point-primitives/js/results.json", "passed": true, "scope": "All six point-specific originals" },
-            { "path": "artifacts/conformance/campaign/point-primitives/dual-core/result.json", "passed": true },
-            { "path": "artifacts/conformance/campaign/nonpoint-topology/9943fbe/js/results.json", "passed": true },
-            { "path": "artifacts/conformance/campaign/nonpoint-topology/9943fbe/dual-core/result.json", "passed": true },
+            {
+              "path": "artifacts/conformance/campaign/point-primitives/js/results.json",
+              "passed": true,
+              "scope": "All six point-specific originals"
+            },
+            {
+              "path": "artifacts/conformance/campaign/point-primitives/dual-core/result.json",
+              "passed": true
+            },
+            {
+              "path": "artifacts/conformance/campaign/nonpoint-topology/9943fbe/js/results.json",
+              "passed": true
+            },
+            {
+              "path": "artifacts/conformance/campaign/nonpoint-topology/9943fbe/dual-core/result.json",
+              "passed": true
+            },
             {
               "path": "artifacts/differential/uniform-snapshot/result.json",
               "passed": true,
@@ -639,10 +781,23 @@
             "packages/core-wasm/tests/render.integration.ts"
           ],
           "evidence": [
-            { "path": "artifacts/conformance/campaign/point-primitives/rust/results.json", "passed": true, "scope": "All six point-specific originals" },
-            { "path": "artifacts/conformance/campaign/point-primitives/dual-core/result.json", "passed": true },
-            { "path": "artifacts/conformance/campaign/nonpoint-topology/9943fbe/rust/results.json", "passed": true },
-            { "path": "artifacts/conformance/campaign/nonpoint-topology/9943fbe/dual-core/result.json", "passed": true },
+            {
+              "path": "artifacts/conformance/campaign/point-primitives/rust/results.json",
+              "passed": true,
+              "scope": "All six point-specific originals"
+            },
+            {
+              "path": "artifacts/conformance/campaign/point-primitives/dual-core/result.json",
+              "passed": true
+            },
+            {
+              "path": "artifacts/conformance/campaign/nonpoint-topology/9943fbe/rust/results.json",
+              "passed": true
+            },
+            {
+              "path": "artifacts/conformance/campaign/nonpoint-topology/9943fbe/dual-core/result.json",
+              "passed": true
+            },
             {
               "path": "artifacts/dual-core-drawing/",
               "passed": true
@@ -653,6 +808,27 @@
             }
           ],
           "unsupportedBehavior": "Invalid declared inputs produce GL errors. Valid operations beyond the declared Rust profile report library diagnostics."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "All seven WebGL1 primitive modes share Rust planning with the browser. Dawn expands points, loops and fans into bounded streams.",
+          "tests": [
+            "sdk/tests/conformance/attribs/gl-vertex-attrib-render.html",
+            "packages/node/verify.mjs"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json",
+            "docs/tasks/178-native-three-scenes.md",
+            "artifacts/node-dawn/task-178/all-eight/pixels.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Single-sample rasterization; frozen Shapes point/line coverage differs slightly from Chrome native."
+          ]
         }
       },
       "specRefs": [
@@ -744,6 +920,26 @@
             }
           ],
           "unsupportedBehavior": "Invalid declared inputs produce GL errors. Valid operations beyond the declared Rust profile report library diagnostics."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Scalar, vector, bool and sampler uniforms, null locations and synchronous queries.",
+          "tests": [
+            "sdk/tests/conformance/uniforms/null-uniform-location.html",
+            "sdk/tests/conformance/uniforms/gl-uniform-bool.html",
+            "sdk/tests/conformance/uniforms/gl-get-uniform-non-current-program.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Uses shared compiler packing and per-stage limits."
+          ]
         }
       },
       "specRefs": [
@@ -811,6 +1007,25 @@
             }
           ],
           "unsupportedBehavior": "The selected Rust context reports NotSupportedError for unsupported operations."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Matrix setters and reflected uniform arrays preserve per-draw values.",
+          "tests": [
+            "sdk/tests/conformance/uniforms/gl-uniformmatrix4fv.html",
+            "sdk/tests/conformance/uniforms/gl-uniform-arrays.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "WebGL1 rejects transpose=true."
+          ]
         }
       }
     },
@@ -907,6 +1122,25 @@
             "This entry covers the five level-zero UNSIGNED_BYTE formats. See texture-packed-typed-upload for packed types, and texture-dom-sources and cubemap-level-zero for source and target coverage. See texture-mip-levels for explicit levels. Additional formats remain pending."
           ],
           "unsupportedBehavior": "Invalid supported calls produce GL errors and preserve prior state. Valid operations beyond the selected profile report NotSupportedError."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "2D typed arrays, null definitions and subimages use owned Rust conversion and Dawn images.",
+          "tests": [
+            "sdk/tests/conformance/textures/misc/texture-formats-test.html",
+            "sdk/tests/conformance/textures/misc/tex-image-and-sub-image-2d-with-array-buffer-view.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Only WebGL1 profile formats and enabled extension formats. Packed/float edge failures are listed in the Node gap ledger."
+          ]
         }
       }
     },
@@ -1001,6 +1235,24 @@
             "See texture-dom-sources for packed DOM inputs. See texture-mip-levels for explicit levels."
           ],
           "unsupportedBehavior": "The cores produce GL errors for invalid format/type and source-view combinations before state changes."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Packed 565, 4444 and 5551 component conversion and row alignment.",
+          "tests": [
+            "sdk/tests/conformance/textures/image_data/tex-2d-rgba-rgba-unsigned_short_4_4_4_4.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Requires Uint16Array for the typed overload; DOM overloads have separate conversion."
+          ]
         }
       }
     },
@@ -1237,6 +1489,28 @@
             "HDR Canvas, float16 ImageData and other source encodings retain compatibility tasks. See texture-video-source and texture-imagebitmap-source for additional source coverage."
           ],
           "unsupportedBehavior": "Invalid supported inputs produce WebIDL exceptions, SecurityError or core GL errors before destination mutation. Additional ImageData encodings and unavailable native image extraction report explicit capability errors. Other unaccepted source combinations are scoped by these limits."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Branded Node ImageData, PNG/JPEG Image and NodeCanvas default-target snapshots. CTS also presents rasterized Canvas2D sources via Skia. CTS verification covers the listed originals only.",
+          "tests": [
+            "sdk/tests/conformance/textures/image_data/tex-2d-rgba-rgba-unsigned_byte.html",
+            "sdk/tests/conformance/textures/image/tex-2d-rgba-rgba-unsigned_byte.html",
+            "sdk/tests/conformance/textures/canvas/tex-2d-rgba-rgba-unsigned_byte.html",
+            "packages/node/parity-probe.mjs"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json",
+            "artifacts/node-dawn/task-179/parity.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "No browser SVG, HTMLVideoElement, VideoFrame, ImageBitmap, srcset selection or cross-origin iframe/canvas semantics."
+          ]
         }
       }
     },
@@ -1280,6 +1554,24 @@
           "unsupportedBehavior": "The corresponding WebGL validation rejects invalid calls. The extended operands require enabling the extension on this context.",
           "environments": [
             "chrome158-macos-arm64"
+          ]
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "EXT_blend_minmax enables GL MIN/MAX with Dawn min/max blend execution.",
+          "tests": [
+            "sdk/tests/conformance/extensions/ext-blend-minmax.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "RGBA8 and sRGB color targets; no additional float-render-target blend extension."
           ]
         }
       }
@@ -1325,6 +1617,24 @@
           "environments": [
             "chrome158-macos-arm64"
           ]
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "OES_element_index_uint enables uint32 element types with core span and restart-safe assembly validation.",
+          "tests": [
+            "sdk/tests/conformance/extensions/oes-element-index-uint.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Extension must be enabled per generation."
+          ]
         }
       }
     },
@@ -1368,6 +1678,24 @@
           "unsupportedBehavior": "The corresponding WebGL validation rejects invalid calls. The extended operands require enabling the extension on this context.",
           "environments": [
             "chrome158-macos-arm64"
+          ]
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "OES_fbo_render_mipmap carries the exact attached level through queries, writes and sampling.",
+          "tests": [
+            "sdk/tests/conformance/extensions/oes-fbo-render-mipmap.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Only supported 2D and cube color attachment formats."
           ]
         }
       }
@@ -1413,6 +1741,24 @@
             }
           ],
           "unsupportedBehavior": "Compilation requiring the extension fails before enabling it. Artifacts without the required compiler or core authoring protocol omit the extension."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "OES_standard_derivatives enables compile-time WGSL derivative lowering and the corresponding hint.",
+          "tests": [
+            "sdk/tests/conformance/extensions/oes-standard-derivatives.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Requires the shared compiler extension bit."
+          ]
         }
       }
     },
@@ -1457,6 +1803,24 @@
             }
           ],
           "unsupportedBehavior": "Compilation requiring the extension fails before enabling it. Artifacts without the required compiler or core authoring protocol omit the extension."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "EXT_frag_depth enables ESSL depth writes lowered to WGSL frag_depth.",
+          "tests": [
+            "sdk/tests/conformance/extensions/ext-frag-depth.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Requires the shared compiler extension bit."
+          ]
         }
       }
     },
@@ -1501,6 +1865,24 @@
             }
           ],
           "unsupportedBehavior": "Compilation requiring the extension fails before enabling it. Artifacts without the required compiler or core authoring protocol omit the extension."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "EXT_shader_texture_lod enables supported explicit LOD and gradient paths.",
+          "tests": [
+            "sdk/tests/conformance/extensions/ext-shader-texture-lod.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Requires the shared compiler extension bit."
+          ]
         }
       }
     },
@@ -1547,6 +1929,24 @@
             }
           ],
           "unsupportedBehavior": "A Wasm module without the required query or draw protocol omits the extension."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "EXT_polygon_offset_clamp snapshots signed clamp, slope and units into Dawn pipelines.",
+          "tests": [
+            "sdk/tests/conformance/extensions/ext-polygon-offset-clamp.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Applies to polygon depth bias and is reset by ordinary polygonOffset."
+          ]
         }
       }
     },
@@ -1593,6 +1993,24 @@
             }
           ],
           "unsupportedBehavior": "A Wasm module without the required query or draw protocol omits the extension."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "WEBGL_debug_shaders returns the current successfully translated WGSL via the shader artifact registry.",
+          "tests": [
+            "sdk/tests/conformance/extensions/webgl-debug-shaders.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "No translated source for uncompiled or failed shaders."
+          ]
         }
       }
     },
@@ -1639,6 +2057,24 @@
             }
           ],
           "unsupportedBehavior": "Missing float32-filterable or an older core module omits the extension."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "OES_texture_float_linear enables linear and mip-filtered RGBA32F sampling on an eligible Dawn device.",
+          "tests": [
+            "sdk/tests/conformance/extensions/oes-texture-float-linear.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Requires enabled Dawn float32-filterable and OES_texture_float for FLOAT upload."
+          ]
         }
       }
     },
@@ -1685,6 +2121,24 @@
             }
           ],
           "unsupportedBehavior": "Missing depth-clip-control or an older core module omits the extension."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "EXT_depth_clamp controls Dawn primitive unclippedDepth at draw time.",
+          "tests": [
+            "sdk/tests/conformance/extensions/ext-depth-clamp.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Requires enabled Dawn depth-clip-control."
+          ]
         }
       }
     },
@@ -1731,6 +2185,24 @@
             "Canvas uploads with conversion disabled use WebCodecs to identify sRGB or Display P3 source encoding. Float16 ImageData remains outside the accepted texture input profile."
           ],
           "unsupportedBehavior": "An unavailable native Display P3 extractor or an unsupported canvas source encoding reports NotSupportedError."
+        },
+        "node-rust-dawn": {
+          "status": "implemented-unverified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Node sRGB PNG/JPEG work can retain encoded bytes or apply source conversion; unpackColorSpace also applies the shared sRGB-to-P3 conversion.",
+          "tests": [
+            "packages/node/parity-probe.mjs"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/parity.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "No browser VideoFrame/ImageBitmap color management. Node ImageData currently uses sRGB unorm8."
+          ]
         }
       }
     },
@@ -1740,7 +2212,9 @@
       "cores": {
         "js": {
           "status": "cts-verified",
-          "environments": ["chrome-macos-arm64"],
+          "environments": [
+            "chrome-macos-arm64"
+          ],
           "coverage": "Current-frame definitions and subimages, unsigned-byte and packed outputs, rotation and non-square pixels, alpha, flip, unpack conversion, intrinsic dimensions, CORS and ordered snapshots.",
           "tests": [
             "tests/chrome/video-upload.spec.ts",
@@ -1752,9 +2226,22 @@
             "sdk/tests/conformance/textures/misc/video-rotation.html"
           ],
           "evidence": [
-            { "path": "artifacts/video-upload/public/result.json", "passed": true },
-            { "path": "artifacts/conformance/campaign/video-frame/official/js/results.json", "passed": true, "originalFiles": 1, "assertions": 3 },
-            { "path": "artifacts/video-upload/official/js/results.json", "passed": true, "originalFiles": 13, "assertions": 557 }
+            {
+              "path": "artifacts/video-upload/public/result.json",
+              "passed": true
+            },
+            {
+              "path": "artifacts/conformance/campaign/video-frame/official/js/results.json",
+              "passed": true,
+              "originalFiles": 1,
+              "assertions": 3
+            },
+            {
+              "path": "artifacts/video-upload/official/js/results.json",
+              "passed": true,
+              "originalFiles": 13,
+              "assertions": 557
+            }
           ],
           "limits": [
             "Synchronous native WebGL extraction and RGBA readback are required. Decoder availability depends on Chrome and installed media support.",
@@ -1764,7 +2251,9 @@
         },
         "rust": {
           "status": "cts-verified",
-          "environments": ["chrome-macos-arm64"],
+          "environments": [
+            "chrome-macos-arm64"
+          ],
           "coverage": "Current-frame definitions and subimages, unsigned-byte and packed outputs, rotation and non-square pixels, alpha, flip, unpack conversion, intrinsic dimensions, CORS and ordered snapshots.",
           "tests": [
             "tests/chrome/video-upload.spec.ts",
@@ -1776,15 +2265,41 @@
             "sdk/tests/conformance/textures/misc/video-rotation.html"
           ],
           "evidence": [
-            { "path": "artifacts/video-upload/public/result.json", "passed": true },
-            { "path": "artifacts/conformance/campaign/video-frame/official/rust/results.json", "passed": true, "originalFiles": 1, "assertions": 3 },
-            { "path": "artifacts/video-upload/official/rust/results.json", "passed": true, "originalFiles": 13, "assertions": 557 }
+            {
+              "path": "artifacts/video-upload/public/result.json",
+              "passed": true
+            },
+            {
+              "path": "artifacts/conformance/campaign/video-frame/official/rust/results.json",
+              "passed": true,
+              "originalFiles": 1,
+              "assertions": 3
+            },
+            {
+              "path": "artifacts/video-upload/official/rust/results.json",
+              "passed": true,
+              "originalFiles": 13,
+              "assertions": 557
+            }
           ],
           "limits": [
             "Synchronous native WebGL extraction and RGBA readback are required. Decoder availability depends on Chrome and installed media support.",
             "Earlier video evidence covers default sRGB. The texture-unpack-color-space entry records the sRGB and Display P3 branches."
           ],
           "unsupportedBehavior": "Unavailable frames produce INVALID_VALUE. Origin violations throw SecurityError. Unavailable native extraction reports NotSupportedError."
+        },
+        "node-rust-dawn": {
+          "status": "unimplemented",
+          "environments": [],
+          "coverage": "HTMLVideoElement and VideoFrame inputs are unavailable in the Node runtime.",
+          "tests": [],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md"
+          ],
+          "unsupportedBehavior": "Not provided by the Node route.",
+          "limits": [
+            "No browser playback or WebCodecs VideoFrame source."
+          ]
         }
       }
     },
@@ -1794,7 +2309,9 @@
       "cores": {
         "js": {
           "status": "cts-verified",
-          "environments": ["chrome158-macos-arm64"],
+          "environments": [
+            "chrome158-macos-arm64"
+          ],
           "coverage": "Texture2D and CubeMap uploads for five unsigned-byte formats and three packed formats. ImageBitmap creation orientation and alpha, taint and CORS, intrinsic dimensions, crop/resize, transfer and close, and ordered updates are verified.",
           "tests": [
             "tests/chrome/dom-canvas-image.spec.ts::DOM ImageBitmap bitmap-options-and-lifetime",
@@ -1802,9 +2319,20 @@
             "conformance/textures/image_bitmap_from_*"
           ],
           "evidence": [
-            { "path": "artifacts/imagebitmap-upload/public/bitmap-options-and-lifetime/result.json", "passed": true },
-            { "path": "artifacts/imagebitmap-upload/public/bitmap-security-and-colorspace/result.json", "passed": true },
-            { "path": "artifacts/imagebitmap-upload/official/js/results.json", "passed": true, "originalFiles": 48, "assertions": 14448 }
+            {
+              "path": "artifacts/imagebitmap-upload/public/bitmap-options-and-lifetime/result.json",
+              "passed": true
+            },
+            {
+              "path": "artifacts/imagebitmap-upload/public/bitmap-security-and-colorspace/result.json",
+              "passed": true
+            },
+            {
+              "path": "artifacts/imagebitmap-upload/official/js/results.json",
+              "passed": true,
+              "originalFiles": 48,
+              "assertions": 14448
+            }
           ],
           "limits": [
             "Capture uses synchronous native WebGL upload and RGBA readback. The texture-unpack-color-space entry records explicit destination encoding."
@@ -1813,7 +2341,9 @@
         },
         "rust": {
           "status": "cts-verified",
-          "environments": ["chrome158-macos-arm64"],
+          "environments": [
+            "chrome158-macos-arm64"
+          ],
           "coverage": "Texture2D and CubeMap uploads for five unsigned-byte formats and three packed formats. ImageBitmap creation orientation and alpha, taint and CORS, intrinsic dimensions, crop/resize, transfer and close, and ordered updates are verified.",
           "tests": [
             "tests/chrome/dom-canvas-image.spec.ts::DOM ImageBitmap bitmap-options-and-lifetime",
@@ -1821,14 +2351,38 @@
             "conformance/textures/image_bitmap_from_*"
           ],
           "evidence": [
-            { "path": "artifacts/imagebitmap-upload/public/bitmap-options-and-lifetime/result.json", "passed": true },
-            { "path": "artifacts/imagebitmap-upload/public/bitmap-security-and-colorspace/result.json", "passed": true },
-            { "path": "artifacts/imagebitmap-upload/official/rust/results.json", "passed": true, "originalFiles": 48, "assertions": 14448 }
+            {
+              "path": "artifacts/imagebitmap-upload/public/bitmap-options-and-lifetime/result.json",
+              "passed": true
+            },
+            {
+              "path": "artifacts/imagebitmap-upload/public/bitmap-security-and-colorspace/result.json",
+              "passed": true
+            },
+            {
+              "path": "artifacts/imagebitmap-upload/official/rust/results.json",
+              "passed": true,
+              "originalFiles": 48,
+              "assertions": 14448
+            }
           ],
           "limits": [
             "Capture uses synchronous native WebGL upload and RGBA readback. The texture-unpack-color-space entry records explicit destination encoding."
           ],
           "unsupportedBehavior": "Closed or transferred-away bitmaps produce INVALID_VALUE. Origin violations throw SecurityError. Unavailable native extraction reports NotSupportedError."
+        },
+        "node-rust-dawn": {
+          "status": "unimplemented",
+          "environments": [],
+          "coverage": "Browser ImageBitmap source and transfer APIs are unavailable in the Node runtime.",
+          "tests": [],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md"
+          ],
+          "unsupportedBehavior": "Not provided by the Node route.",
+          "limits": [
+            "Use a Node ImageData, decoded PNG/JPEG Image, or NodeCanvas snapshot."
+          ]
         }
       }
     },
@@ -1895,6 +2449,27 @@
             "This entry covers the five level-zero UNSIGNED_BYTE formats. See texture-packed-typed-upload for packed types, and texture-dom-sources and cubemap-level-zero for source and target coverage. See texture-mip-levels for explicit levels. Additional formats remain pending."
           ],
           "unsupportedBehavior": "Invalid supported calls produce GL errors and preserve prior state. Valid operations beyond the selected profile report NotSupportedError."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Dawn texture versions retain preceding contents across uploads, subupdates, queued sampling and retirement.",
+          "tests": [
+            "sdk/tests/conformance/textures/misc/texture-sub-image-cube-maps.html",
+            "packages/node/textures-correctness.mjs"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json",
+            "docs/tasks/176-native-textures-aquarium.md",
+            "artifacts/node-dawn/task-176/"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Only formats and types accepted by the shared WebGL1 profile."
+          ]
         }
       }
     },
@@ -1961,6 +2536,24 @@
             "Level-zero byte and packed typed uploads are tracked in texture2d-typed-upload and texture-packed-typed-upload. The DOM entry records accepted source overloads. See texture-mip-levels for explicit levels. Additional formats have separate compatibility tasks."
           ],
           "unsupportedBehavior": "Invalid supported calls produce GL errors and preserve prior state. Valid operations beyond the selected profile report NotSupportedError."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Complete 2D and cube sampling with wrapping and filtering, mip aggregates, and incomplete-black fallback.",
+          "tests": [
+            "sdk/tests/conformance/textures/misc/texture-size-cube-maps.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Float-linear and sRGB paths are separately gated; no compressed formats."
+          ]
         }
       }
     },
@@ -2017,6 +2610,24 @@
             "Typed and DOM uploads are recorded by texture2d-typed-upload, texture-packed-typed-upload and texture-dom-sources. CubeMap coverage is recorded by cubemap-level-zero. See texture-mip-levels for explicit levels. See texture-mipmap-generation for generated levels."
           ],
           "unsupportedBehavior": "Invalid supported calls produce GL errors and preserve prior state. Valid operations beyond the selected profile report NotSupportedError."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Core consumes typed and branded image pixels synchronously and applies supported unpack flags once.",
+          "tests": [
+            "sdk/tests/conformance/textures/image_data/tex-2d-rgba-rgba-unsigned_byte.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "ImageData is sRGB unorm8. Browser media and taint behavior are outside this route."
+          ]
         }
       }
     },
@@ -2074,6 +2685,27 @@
             }
           ],
           "unsupportedBehavior": "Invalid declared inputs produce GL errors. Valid operations beyond the declared Rust profile report library diagnostics."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Context-local viewport, scissor and color/depth/stencil clear state, including ordered masked and scissored clears.",
+          "tests": [
+            "sdk/tests/conformance/canvas/render-after-resize-test.html",
+            "sdk/tests/conformance/canvas/viewport-unchanged-upon-resize.html",
+            "packages/node/parity-probe.mjs"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json",
+            "artifacts/node-dawn/task-179/parity.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Headless canvases have no browser composite-induced clear."
+          ]
         }
       }
     },
@@ -2123,6 +2755,25 @@
             }
           ],
           "unsupportedBehavior": "The selected Rust context reports NotSupportedError for unsupported operations."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Depth test, mask, range, clears and ordered depth attachment state.",
+          "tests": [
+            "sdk/tests/conformance/canvas/render-after-resize-test.html",
+            "sdk/tests/conformance/extensions/ext-depth-clamp.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Single-sample Dawn depth storage."
+          ]
         }
       }
     },
@@ -2166,6 +2817,25 @@
           "unsupportedBehavior": "Invalid hint target or mode generates INVALID_ENUM. Nonpositive and NaN line widths generate INVALID_VALUE and preserve the previous state.",
           "limits": [
             "Fragment derivative hint requires the optional OES_standard_derivatives extension. Line primitive drawing is a separate capability."
+          ]
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Core tracks line width and mipmap/derivative hints and validates illegal values.",
+          "tests": [
+            "sdk/tests/conformance/limits/gl-line-width.html",
+            "sdk/tests/conformance/misc/hint.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "One-pixel aliased lines; hint values do not change the fixed GPU algorithm."
           ]
         }
       }
@@ -2223,6 +2893,27 @@
             }
           ],
           "unsupportedBehavior": "The selected Rust context reports NotSupportedError for unsupported operations."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Separate factors and equations, blend constants and ordered Dawn blending.",
+          "tests": [
+            "sdk/tests/conformance/extensions/ext-blend-minmax.html",
+            "sdk/tests/conformance/rendering/blending.html",
+            "packages/node/parity-probe.mjs"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json",
+            "artifacts/node-dawn/task-179/parity.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Single-sample normalized render targets."
+          ]
         }
       }
     },
@@ -2291,6 +2982,25 @@
             "This entry covers RGBA texture color with optional DEPTH_COMPONENT16. Depth-only targets return FRAMEBUFFER_UNSUPPORTED. See framebuffer-rgb-texture and framebuffer-color-renderbuffer for additional color targets."
           ],
           "unsupportedBehavior": "Invalid supported calls produce GL errors. Missing, undefined and dimension-mismatched attachments have distinct completeness statuses. Unsupported legal target combinations return FRAMEBUFFER_UNSUPPORTED."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Color texture attachments, completeness and feedback checks, ordered offscreen rendering.",
+          "tests": [
+            "sdk/tests/conformance/renderbuffers/feedback-loop.html",
+            "sdk/tests/conformance/rendering/rendering-sampling-feedback-loop.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "No multisample or MRT extension."
+          ]
         }
       }
     },
@@ -2341,6 +3051,27 @@
             "This entry covers RGBA CubeMap faces with optional DEPTH_COMPONENT16."
           ],
           "unsupportedBehavior": "An incomplete base cube returns FRAMEBUFFER_INCOMPLETE_ATTACHMENT. A texture target mismatch or a rendering feedback loop produces INVALID_OPERATION."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Individually attached and versioned cube faces for rendering and later sampling.",
+          "tests": [
+            "sdk/tests/conformance/textures/misc/texture-sub-image-cube-maps.html",
+            "packages/node/rtt-correctness.mjs"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json",
+            "docs/tasks/177-native-rtt-cubemap.md",
+            "artifacts/node-dawn/task-177/delivery/face-pixels.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Cube faces obey shared completeness and feedback validation."
+          ]
         }
       }
     },
@@ -2389,6 +3120,24 @@
             "A color renderbuffer can be paired with a DEPTH_COMPONENT16 attachment. See framebuffer-stencil-attachments for stencil and packed depth-stencil targets."
           ],
           "unsupportedBehavior": "Empty storage or a non-color format in COLOR_ATTACHMENT0 returns FRAMEBUFFER_INCOMPLETE_ATTACHMENT. Stencil storage retains a profile diagnostic."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Dawn allocates supported color renderbuffer storage with per-generation identity.",
+          "tests": [
+            "sdk/tests/conformance/renderbuffers/renderbuffer-initialization.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Only core normalized and enabled sRGB color formats."
+          ]
         }
       }
     },
@@ -2441,6 +3190,24 @@
             "The original copy format file includes RGB and RGBA texture attachment sources."
           ],
           "unsupportedBehavior": "Incompatible source channels or an exact-image feedback loop produces INVALID_OPERATION. An incomplete framebuffer produces INVALID_FRAMEBUFFER_OPERATION."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Framebuffer-to-texture image and subimage copies use the selected ordered target and preserve clipping.",
+          "tests": [
+            "sdk/tests/conformance/textures/misc/texture-copying-feedback-loops.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Only supported noncompressed destinations."
+          ]
         }
       }
     },
@@ -2487,6 +3254,24 @@
             "The declared color texture attachments cover RGB or RGBA. Enable OES_fbo_render_mipmap for a nonzero level."
           ],
           "unsupportedBehavior": "RGB sources can supply RGB or LUMINANCE copies and reject copies requiring alpha with INVALID_OPERATION."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Opaque logical RGB attachments backed by color storage, with RGB alpha normalization.",
+          "tests": [
+            "sdk/tests/conformance/context/context-no-alpha-fbo-with-alpha.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "RGB uses RGBA physical backing."
+          ]
         }
       }
     },
@@ -2531,6 +3316,24 @@
             "See stencil-raster for the default buffer and stencil draw/clear state."
           ],
           "unsupportedBehavior": "An invalid or undefined attachment image makes the attachment incomplete. Conflicting depth and stencil attachment points give FRAMEBUFFER_UNSUPPORTED."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Stencil and packed depth-stencil renderbuffer storage and attachment completeness.",
+          "tests": [
+            "sdk/tests/conformance/context/context-attributes-alpha-depth-stencil-antialias.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Single-sample storage; packed attachment formats use Dawn depth-stencil."
+          ]
         }
       }
     },
@@ -2583,6 +3386,25 @@
             "The actual default drawing buffer is capped by maxTextureDimension2D. An oversized requested canvas supports draws and readback through the bounded buffer; its WebGPU swapchain cannot present."
           ],
           "unsupportedBehavior": "A draw with enabled stencil and a stencil attachment rejects mismatched effective front/back masks or references with INVALID_OPERATION."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Front and back stencil functions/ops/masks and ordered stencil clears use shared validation and Dawn depth-stencil state.",
+          "tests": [
+            "sdk/tests/conformance/canvas/render-after-resize-test.html",
+            "sdk/tests/conformance/rendering/rendering-stencil-large-viewport.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Draws require compatible front/back references and masks under WebGL1."
+          ]
         }
       }
     },
@@ -2649,6 +3471,25 @@
             "This entry covers RGBA texture color with optional DEPTH_COMPONENT16. Depth-only targets return FRAMEBUFFER_UNSUPPORTED. See framebuffer-rgb-texture and framebuffer-color-renderbuffer for additional color targets."
           ],
           "unsupportedBehavior": "Invalid supported calls produce GL errors. Missing, undefined and dimension-mismatched attachments have distinct completeness statuses. Unsupported legal target combinations return FRAMEBUFFER_UNSUPPORTED."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Default depth and stencil follow drawing-buffer size changes without mutating viewport or bindings.",
+          "tests": [
+            "sdk/tests/conformance/canvas/rapid-resizing.html",
+            "sdk/tests/conformance/canvas/render-after-resize-test.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Drawing-buffer size is clamped to the enabled Dawn dimension with a one-pixel minimum."
+          ]
         }
       }
     },
@@ -2741,6 +3582,27 @@
           "limits": [
             "Additional formats require subsequent acceptance. Simulated restoration is tracked in resize-and-context-loss."
           ]
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Logical ownership, foreign-handle rejection and fence-based retirement of concrete resources.",
+          "tests": [
+            "sdk/tests/conformance/buffers/element-array-buffer-delete-recreate.html",
+            "sdk/tests/conformance/programs/program-handling.html",
+            "packages/node/parity-probe.mjs"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json",
+            "artifacts/node-dawn/task-179/parity.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Caches may retain bounded objects until eviction or context disposal."
+          ]
         }
       }
     },
@@ -2797,6 +3659,21 @@
           "limits": [
             "flush signals submission rather than GPU completion",
             "Before flush or automatic submission, same-stack native drawImage and toDataURL can observe an older or empty bitmap. Original CTS differences are listed in docs/tasks/120-geometry-cache-and-batched-publication.md#verification"
+          ]
+        },
+        "node-rust-dawn": {
+          "status": "implemented-unverified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "The Node runtime flushes accepted commands at a microtask checkpoint unless configured for manual flushing.",
+          "tests": [],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "No implicit browser composition. Submission is distinct from completion."
           ]
         }
       }
@@ -2868,6 +3745,27 @@
             "Recovery after physical GPU device loss remains unverified.",
             "A same-stack Canvas2D copy after an equal-size HTML canvas assignment can observe a transparent bitmap before subsequent GL access or mutation delivery. See task 100."
           ]
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Synchronous drawing buffer resize and refreshed context generations on recoverable loss. CTS verification covers the listed originals only.",
+          "tests": [
+            "sdk/tests/conformance/canvas/rapid-resizing.html",
+            "sdk/tests/conformance/context/context-lost-restored.html",
+            "packages/node/parity-probe.mjs"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json",
+            "artifacts/node-dawn/task-179/parity.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Canceled simulated loss is restored by the extension; real loss uses a replacement Dawn device where available. No browser eviction policy."
+          ]
         }
       }
     },
@@ -2925,6 +3823,25 @@
             }
           ],
           "unsupportedBehavior": "Invalid declared inputs produce GL errors. Valid operations beyond the declared Rust profile report library diagnostics."
+        },
+        "node-rust-dawn": {
+          "status": "differential-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Testing hooks expose top-left RGBA captures and execution diagnostics for the actual selected route.",
+          "tests": [
+            "packages/node/verify.mjs"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "docs/tasks/178-native-three-scenes.md",
+            "artifacts/node-dawn/task-178/all-eight/pixels.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Node capture uses synchronous Dawn readback underneath the async testing interface."
+          ]
         }
       }
     },
@@ -2967,6 +3884,24 @@
             "artifacts/conformance/campaign/srgb-on-main/rust/results.json"
           ],
           "unsupportedBehavior": "sRGB textures accept UNSIGNED_BYTE. RGB-only sRGB texture attachments are incomplete. generateMipmap on sRGB textures and copies involving sRGB framebuffer components produce GL errors. DOM source color-space selection is independent."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "EXT_sRGB supports encoded texture input, linear sampling/blending, sRGB output and encoding queries.",
+          "tests": [
+            "sdk/tests/conformance/extensions/ext-sRGB.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Requires extension enablement; no compressed sRGB formats."
+          ]
         }
       }
     },
@@ -3019,6 +3954,25 @@
             "artifacts/conformance/campaign/float-textures-on-main/rust/results.json"
           ],
           "unsupportedBehavior": "FLOAT uploads generate INVALID_ENUM before extension activation. OES_texture_float_linear and WEBGL_color_buffer_float are unavailable. Float attachments are incomplete and linear filtering uses incomplete-texture sampling."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "OES_texture_float enables sample-only FLOAT images and completeness rules.",
+          "tests": [
+            "sdk/tests/conformance/extensions/oes-texture-float.html",
+            "sdk/tests/conformance/extensions/oes-texture-float-with-image-data.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "No FLOAT color attachment extension. Linear filtering separately requires OES_texture_float_linear."
+          ]
         }
       }
     },
@@ -3061,6 +4015,25 @@
             "artifacts/conformance/campaign/vertex-arrays-on-main/rust/results.json"
           ],
           "unsupportedBehavior": "The binding query generates INVALID_ENUM before enabling the extension. Foreign bind/delete and binding a deleted object generate INVALID_OPERATION."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "OES_vertex_array_object owns element binding and array descriptors, but not generic attribute values.",
+          "tests": [
+            "sdk/tests/conformance/extensions/oes-vertex-array-object.html",
+            "sdk/tests/conformance/extensions/oes-vertex-array-object-bufferData.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Fresh VAO namespace and extension generation after context restoration."
+          ]
         }
       }
     },
@@ -3079,7 +4052,11 @@
             "tests/chrome/compressed-texture.spec.ts",
             "sdk/tests/conformance/textures/misc/compressed-tex-image.html"
           ],
-          "evidence": ["docs/tasks/055-compressed-texture-validation.md", "artifacts/conformance/campaign/compressed/verified/js/results.json", "artifacts/conformance/campaign/compressed/public.log"],
+          "evidence": [
+            "docs/tasks/055-compressed-texture-validation.md",
+            "artifacts/conformance/campaign/compressed/verified/js/results.json",
+            "artifacts/conformance/campaign/compressed/public.log"
+          ],
           "unsupportedBehavior": "Unavailable formats on a bound texture produce INVALID_ENUM. A missing texture binding produces INVALID_OPERATION. Rejected uploads preserve image contents.",
           "limits": [
             "Compressed texture extensions and successful compressed uploads require separate implementation and verification."
@@ -3093,10 +4070,34 @@
             "tests/chrome/compressed-texture.spec.ts",
             "sdk/tests/conformance/textures/misc/compressed-tex-image.html"
           ],
-          "evidence": ["docs/tasks/055-compressed-texture-validation.md", "artifacts/conformance/campaign/compressed/verified/rust/results.json", "artifacts/conformance/campaign/compressed/public.log"],
+          "evidence": [
+            "docs/tasks/055-compressed-texture-validation.md",
+            "artifacts/conformance/campaign/compressed/verified/rust/results.json",
+            "artifacts/conformance/campaign/compressed/public.log"
+          ],
           "unsupportedBehavior": "Unavailable formats on a bound texture produce INVALID_ENUM. A missing texture binding produces INVALID_OPERATION. Rejected uploads preserve image contents.",
           "limits": [
             "Compressed texture extensions and successful compressed uploads require separate implementation and verification."
+          ]
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Fourteen extensions on the measured Dawn device and compiler; case-insensitive lookup, per-generation enablement and capability checks.",
+          "tests": [
+            "sdk/tests/conformance/extensions/get-extension.html",
+            "packages/node/parity-probe.mjs"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json",
+            "artifacts/node-dawn/task-179/parity.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Depth clamp and float-linear require optional Dawn device features; GLSL extensions require compiler bits."
           ]
         }
       }
@@ -3156,6 +4157,24 @@
             "RGBA/UNSIGNED_BYTE is also the implementation-selected pair. Other formats and context restoration retain separate compatibility tasks.",
             "Native extreme-coordinate/span error differences are recorded with exact inputs and specification expectations."
           ]
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Synchronous RGBA/UNSIGNED_BYTE readback with lower-left rows, clipping and PACK_ALIGNMENT.",
+          "tests": [
+            "sdk/tests/conformance/reading/read-pixels-pack-alignment.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "No float readback. Implementation formats are limited to the declared WebGL1 profile."
+          ]
         }
       }
     },
@@ -3191,6 +4210,24 @@
             "artifacts/conformance/campaign/queue-completion/"
           ],
           "unsupportedBehavior": "Synchronous waiting for pending GPU work is a known gap in the default browser host. After submitting outstanding work, finish raises NotSupportedError if completion is still unconfirmed."
+        },
+        "node-rust-dawn": {
+          "status": "implemented-unverified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "finish waits for a covering Dawn queue fence and reaps retired resources.",
+          "tests": [
+            "packages/node/parity-probe.mjs"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/parity.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "flush and automatic submission do not imply GPU completion."
+          ]
         }
       }
     },
@@ -3214,6 +4251,24 @@
           "tests": [],
           "evidence": [],
           "unsupportedBehavior": "The WebGL1 context has no getBufferSubData, fenceSync or clientWaitSync method. Reading these properties yields undefined."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "The public synchronous readPixels path maps a covering Dawn copy with no browser Canvas2D readback dependency.",
+          "tests": [
+            "sdk/tests/conformance/reading/read-pixels-pack-alignment.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Transfers only the validated intersection and scatters into the caller view."
+          ]
         }
       }
     },
@@ -3252,6 +4307,26 @@
             "artifacts/conformance/campaign/raster-coverage/dual-core/result.json"
           ],
           "unsupportedBehavior": "Unknown capability enums set INVALID_ENUM. This profile reports zero sample buffers."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Polygon offset state, signed clamp, and sampleCoverage plus its query/validation state.",
+          "tests": [
+            "sdk/tests/conformance/extensions/ext-polygon-offset-clamp.html",
+            "packages/node/parity-probe.mjs"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json",
+            "artifacts/node-dawn/task-179/parity.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Single-sample rendering does not provide multisample coverage."
+          ]
         }
       },
       "specRefs": [
@@ -3278,6 +4353,19 @@
           "tests": [],
           "evidence": [],
           "unsupportedBehavior": "The selected Rust context reports NotSupportedError for unsupported operations."
+        },
+        "node-rust-dawn": {
+          "status": "unimplemented",
+          "environments": [],
+          "coverage": "Additional extension-dependent formats and APIs outside the declared WebGL1 profile are unavailable.",
+          "tests": [],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md"
+          ],
+          "unsupportedBehavior": "Not provided by the Node route.",
+          "limits": [
+            "No instancing, draw buffers, depth textures, half-float or compressed formats."
+          ]
         }
       }
     },
@@ -3303,6 +4391,19 @@
           "tests": [],
           "evidence": [],
           "unsupportedBehavior": "The common factory rejects version 2 with NotSupportedError."
+        },
+        "node-rust-dawn": {
+          "status": "unimplemented",
+          "environments": [],
+          "coverage": "WebGL2 is unavailable on the Node backend.",
+          "tests": [],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md"
+          ],
+          "unsupportedBehavior": "Not provided by the Node route.",
+          "limits": [
+            "Canvas getContext(webgl2) returns null."
+          ]
         }
       }
     },
@@ -3411,6 +4512,27 @@
             "Native WebGL1 has no Buffer byte-readback query. Byte snapshots and versions are compared between JS and Rust; native comparison covers public state/errors/identity."
           ],
           "unsupportedBehavior": "Invalid supported inputs produce GL errors; invalid JS overloads produce TypeError in the shared facade. Errors preserve existing valid state."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Generational Buffer handles cover binding, deletion, ownership, CPU input consumption and version snapshots.",
+          "tests": [
+            "sdk/tests/conformance/buffers/buffer-bind-test.html",
+            "sdk/tests/conformance/buffers/buffer-data-and-buffer-sub-data.html",
+            "packages/node/parity-probe.mjs"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json",
+            "artifacts/node-dawn/task-179/parity.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Physical resources hold prior versions through ordered queued work."
+          ]
         }
       },
       "specRefs": [
@@ -3487,6 +4609,24 @@
             "See texture-packed-typed-upload for the verified packed typed CubeMap cases and texture-dom-sources for the supported packed DOM inputs. See texture-mip-levels for explicit levels. See texture-mipmap-generation for mipmap generation. See framebuffer-cube-face for level-zero CubeMap framebuffer attachments."
           ],
           "unsupportedBehavior": "Invalid supported calls produce GL errors. Valid operations beyond the declared profile report NotSupportedError."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Six-face cube storage, completeness and sampler aggregation through Dawn.",
+          "tests": [
+            "sdk/tests/conformance/textures/misc/texture-size-cube-maps.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Retains equal square face extents and shared format/type constraints."
+          ]
         }
       }
     },
@@ -3537,6 +4677,24 @@
             "See texture-mipmap-generation for generated levels. Enable OES_fbo_render_mipmap for nonzero offscreen color attachment levels."
           ],
           "unsupportedBehavior": "Invalid levels or dimensions produce INVALID_VALUE. Updates of undefined images produce INVALID_OPERATION. Incomplete sampling returns opaque black."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Explicit 2D and cube mip-level storage and sampling, including renderable levels when enabled.",
+          "tests": [
+            "sdk/tests/conformance/extensions/oes-fbo-render-mipmap.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Completeness and non-power-of-two restrictions follow the shared core."
+          ]
         }
       }
     },
@@ -3583,6 +4741,24 @@
             "See framebuffer-cube-face for generation following cube face framebuffer writes."
           ],
           "unsupportedBehavior": "Invalid targets produce INVALID_ENUM. Missing, empty, NPOT or cube-incomplete base images produce INVALID_OPERATION."
+        },
+        "node-rust-dawn": {
+          "status": "cts-verified",
+          "environments": [
+            "node24-macos-arm64-dawn"
+          ],
+          "coverage": "Ordered mip derivation through Dawn, with replacement of earlier levels and read-after-write source ordering.",
+          "tests": [
+            "sdk/tests/conformance/extensions/oes-texture-float-linear.html"
+          ],
+          "evidence": [
+            "docs/tasks/179-native-webgl1-parity-cts.md",
+            "artifacts/node-dawn/task-179/cts/node-rust-dawn.json"
+          ],
+          "unsupportedBehavior": "Invalid GL arguments use the shared Rust error queue. Unsupported valid profiles are not emulated.",
+          "limits": [
+            "Formats, mip eligibility and filtering follow shared restrictions."
+          ]
         }
       }
     }
@@ -3805,6 +4981,15 @@
       "contract": "packages/core-api",
       "facade": "packages/webgl",
       "scope": "ESSL 1.00 shaders, structured uniforms and sampler arrays, all seven WebGL1 primitive modes, matrix vertex attributes, 8-/16-bit indices, optional 32-bit indices and vertex arrays. Texture2D and CubeMap support mip levels and mipmap generation. Extension-dependent paths cover FLOAT textures and sRGB formats. The shared host supports framebuffer color, depth, stencil and synchronous RGBA/UNSIGNED_BYTE readPixels. Per-entry limits describe supported formats and operations."
+    },
+    "node-rust-dawn": {
+      "profile": "webgl1-render-to-texture",
+      "implementation": "crates/core",
+      "binding": "crates/native + native/node-addon + packages/node",
+      "contract": "packages/core-api + private native executor ABI 5",
+      "facade": "packages/webgl",
+      "host": "native/dawn-host",
+      "scope": "Synchronous WebGL1 on a headless Node canvas after explicit preparation. Device-gated extensions and per-entry limits apply. No browser compositor, DOM media playback, or transferred OffscreenCanvas."
     }
   },
   "officialConformance": {
@@ -4285,5 +5470,30 @@
     "deploymentDrawSamplesPerBackend": 58,
     "deploymentEvidence": "artifacts/cubemap/pr3/dist-result.json",
     "report": "docs/validation/2026-11-18-cubemap.md"
+  },
+  "nodeNativeConformance": {
+    "backend": "node-rust-dawn",
+    "sourceRevision": "39443210f7f81db4773eb104facadfb85d05dfa4",
+    "testVersion": "1.0.4",
+    "results": {
+      "pass": 864,
+      "fail": 3,
+      "platform-unavailable": 104,
+      "unsupported": 0,
+      "timeout": 0,
+      "harness-error": 0
+    },
+    "assertions": {
+      "passed": 232663,
+      "failed": 33,
+      "skipped": 0,
+      "skippedFailures": 0,
+      "assertionTimeouts": 0
+    },
+    "inventoryFiles": 971,
+    "recordedFiles": 971,
+    "evidence": "artifacts/node-dawn/task-179/cts/node-rust-dawn.json",
+    "gapLedger": "artifacts/node-dawn/task-179/cts/gaps.json",
+    "scope": "Original pinned files under Node. Platform-unavailable results are not counted as passes."
   }
 }

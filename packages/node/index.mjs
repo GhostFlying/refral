@@ -1,8 +1,11 @@
 // Raw Node entry. A worktree can import this module without any native or
 // generated files present. The explicit build bundles the shared TS facade.
-export { NodeCanvas } from './src/canvas.ts';
+export { NodeCanvas, createNodeCanvasContext, notifyNodeCanvasResize, inspectNodeCanvas, registerNodeCanvasCapture } from './src/canvas.ts';
+export { NodeImageData, makeNodeImageDataClass } from './src/image-data.ts';
+import { inspectNodeImageData } from './src/image-data.ts';
+import { inspectNodeCanvas, registerNodeCanvasCapture } from './src/canvas.ts';
 export { flipRows } from './src/flip-rows.ts';
-export { decodeNodeImage, makeNodeImageClass } from './src/images.ts';
+export { associateNodeImage, decodeNodeImage, makeNodeImageClass, inspectNodeImage } from './src/images.ts';
 export { adaptAngleTextureUploads } from './src/angle-textures.ts';
 export { GL } from '../core-api/src/gl.ts';
 import { inspectNodeImage } from './src/images.ts';
@@ -17,7 +20,10 @@ export async function prepareNodeContextFactory(options) {
       throw new Error('Could not load the Node Refral runtime. Run pnpm native:build.', { cause });
     }
   }
-  return runtime.prepareNodeContextFactory({ ...options, inspectImage: inspectNodeImage });
+  return runtime.prepareNodeContextFactory({
+    ...options, registerCanvasCapture: registerNodeCanvasCapture,
+    inspectImage: value => inspectNodeImageData(value) ?? inspectNodeCanvas(value) ?? inspectNodeImage(value),
+  });
 }
 
 export function getNodeTestingHooks(context) {

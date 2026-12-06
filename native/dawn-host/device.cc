@@ -2,6 +2,7 @@
 
 #include <dawn/native/DawnNative.h>
 
+#include <array>
 #include <stdexcept>
 #include <string_view>
 
@@ -53,12 +54,13 @@ Device::Device() {
     throw std::runtime_error("Dawn requires a hardware Metal adapter");
 
   auto desc = WGPU_DEVICE_DESCRIPTOR_INIT;
-  const WGPUFeatureName float32 = WGPUFeatureName_Float32Filterable;
-  float32_filterable_ = procs_.adapterHasFeature(adapter_.get(), float32);
-  if (float32_filterable_) {
-    desc.requiredFeatureCount = 1;
-    desc.requiredFeatures = &float32;
+  std::array<WGPUFeatureName, 2> features{};
+  for (const auto feature : {WGPUFeatureName_Float32Filterable,
+                             WGPUFeatureName_DepthClipControl}) {
+    if (procs_.adapterHasFeature(adapter_.get(), feature))
+      features[desc.requiredFeatureCount++] = feature;
   }
+  desc.requiredFeatures = features.data();
   desc.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowProcessEvents;
   desc.deviceLostCallbackInfo.userdata1 = &diagnostics_;
   desc.deviceLostCallbackInfo.callback =
@@ -91,6 +93,10 @@ Device::Device() {
   if (!Wait(procs_.adapterRequestDevice(adapter_.get(), &desc, ready)) ||
       !device_)
     throw std::runtime_error("Dawn device unavailable");
+  float32_filterable_ =
+      procs_.deviceHasFeature(device(), WGPUFeatureName_Float32Filterable);
+  depth_clip_control_ =
+      procs_.deviceHasFeature(device(), WGPUFeatureName_DepthClipControl);
   queue_.reset(procs_.deviceGetQueue(device()));
   if (procs_.deviceGetLimits(device(), &limits_) != WGPUStatus_Success)
     throw std::runtime_error("Dawn device limits unavailable");

@@ -183,7 +183,7 @@ uint32_t IndexValue(const RfDrawPlan& d, uint32_t i) {
 }
 
 constexpr uint32_t kPrimitiveBatch = 8192;
-using PipelineKeyWords = std::array<uint32_t, 20 + 10 + 16>;
+using PipelineKeyWords = std::array<uint32_t, 21 + 10 + 16>;
 
 struct GeometryKey {
   std::array<uint32_t, 10> words{};
@@ -1773,6 +1773,7 @@ struct Host::State {
                          r.blend_equation_alpha,
                          std::bit_cast<uint32_t>(r.polygon_offset_factor),
                          std::bit_cast<uint32_t>(r.polygon_offset_units),
+                         std::bit_cast<uint32_t>(r.polygon_offset_clamp),
                          uint32_t(current.auxiliary_format()) |
                              (uint32_t(current.color->format) << 8) |
                              (uint32_t(current.has_depth) << 16) |
@@ -1781,7 +1782,7 @@ struct Host::State {
                          sample_mask,
                          g.points,
                          uint32_t(g.count)};
-    size_t n = 20;
+    size_t n = 21;
     if (current.has_stencil && (r.flags & RF_STENCIL)) {
       for (const auto* face : {&r.stencil_front, &r.stencil_back}) {
         for (auto v : {face->func, face->fail, face->depth_fail, face->pass})
@@ -1876,6 +1877,7 @@ struct Host::State {
           std::clamp<double>(std::round(r.polygon_offset_units), INT32_MIN,
                              INT32_MAX);
       dp.depthBiasSlopeScale = r.polygon_offset_factor;
+      dp.depthBiasClamp = r.polygon_offset_clamp;
     }
     auto desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
     auto& resources = Resources(p, sample_mask);
@@ -1887,6 +1889,7 @@ struct Host::State {
     desc.vertex.bufferCount = g.count;
     desc.vertex.buffers = streams.data();
     desc.primitive.topology = g.topology;
+    desc.primitive.unclippedDepth = (r.flags & RF_DEPTH_CLAMP) != 0;
     if (g.index && (g.topology == WGPUPrimitiveTopology_LineStrip ||
                     g.topology == WGPUPrimitiveTopology_TriangleStrip))
       desc.primitive.stripIndexFormat = g.index_format;
@@ -2271,7 +2274,6 @@ struct Host::State {
   uint32_t Draw(const RfDrawPlan& d) {
     Break();
     CaptureSamples(d);
-    if (d.raster.flags & RF_DEPTH_CLAMP) return RF_UNSUPPORTED;
     if ((d.mode == 6 && d.count < 3) || (d.mode == 2 && d.count < 2) ||
         (d.mode >= 4 && (d.raster.flags & RF_CULL) &&
          d.raster.cull_face == 0x408))
@@ -2561,10 +2563,16 @@ struct Host::State {
       return RF_OK;
     }
     if (reason == RF_BREAK) Break();
-    if (reason == RF_FLUSH || reason == RF_FINISH) {
+    if (reason == RF_FLUSH || reason == RF_FINISH || reason == RF_RESIZE) {
       gpu.Poll();
       if (gpu.Lost()) return RF_DEVICE_FAILED;
       Flush();
+    }
+    if (reason == RF_RESIZE) {
+      if (current.color == &default_color) current = {};
+      RetireImage(default_color);
+      RetireImage(default_auxiliary);
+      default_target = {};
     }
     if (reason == RF_FINISH) {
       gpu.Finish();

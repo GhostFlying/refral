@@ -2,7 +2,7 @@ import { createContextInterface, webglInterfaces } from './interfaces.js';
 import type { ContextDispatch, ContextMethods } from './interfaces.js';
 import { createVertexArrayExtension } from './vertex-arrays.js';
 import { GL, SRGB, BLEND_MINMAX, SHADER_EXTENSIONS, DERIVATIVE_HINT_OES, VERTEX_ARRAY_BINDING_OES, allocateContextId, ExecutionResources } from "@refral/core-api";
-import type { BufferSnapshot, CoreKind, DrawingCore } from "@refral/core-api";
+import type { BufferSnapshot, CoreKind, DrawingCore, DrawingSurface } from "@refral/core-api";
 import { createJsDrawingCore } from "@refral/core-js";
 import { prepareRustDrawingCores, prepareRustModule } from "@refral/core-wasm";
 import type { RustCommandBatchStats } from "@refral/core-wasm";
@@ -27,16 +27,48 @@ export interface ContextOptions extends WebGLContextAttributes {
   compilerBaseURL?: string;
 }
 
-export interface TestingHooks {
+export interface RuntimeTestingHooks {
+  readonly route: string;
   readonly core: CoreKind;
   inspectBuffer(buffer: WebGLBuffer): BufferSnapshot | null;
   capture(): Promise<CapturedPixels>;
   rustCommandBatchStats(): RustCommandBatchStats | null;
-  readonly stats: BrowserHost["stats"];
+  readonly stats: object;
   readonly environment: Record<string, unknown>;
   readonly errors: string[];
-  readonly device: GPUDevice;
   dispose(): Promise<void>;
+}
+
+export interface TestingHooks extends RuntimeTestingHooks {
+  readonly stats: BrowserHost["stats"];
+  readonly device: GPUDevice;
+}
+
+export interface RuntimeCanvas extends EventTarget {
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface FacadeRuntimeHost extends Pick<BrowserHost, 'capture' | 'captureCanvas' | 'dispose'> {
+  readonly surface: DrawingSurface;
+  readonly features: { has(name: GPUFeatureName): boolean };
+  readonly stats: object;
+  readonly environment: Record<string, unknown>;
+  readonly errors: string[];
+  readonly device?: GPUDevice;
+  readonly lost?: Promise<{ readonly message: string }>;
+  captureDomCanvas?: BrowserHost['captureDomCanvas'];
+}
+
+export interface PreparedFacadeRuntime {
+  readonly route: string;
+  readonly shaderExtensionMask?: number;
+  create(canvas: RuntimeCanvas, attributes: WebGLContextAttributes): {
+    core: DrawingCore;
+    host: FacadeRuntimeHost;
+    releaseResources(): void;
+  };
+  dispose(): void;
 }
 
 export interface PreparedRealm {
@@ -49,7 +81,7 @@ export interface PreparedContextFactory {
   dispose(): Promise<void>;
 }
 
-const hooks = new WeakMap<object, TestingHooks>();
+const hooks = new WeakMap<object, RuntimeTestingHooks & { readonly device?: GPUDevice }>();
 const defaults: WebGLContextAttributes = {
   alpha: true, depth: true, stencil: false, antialias: false,
   premultipliedAlpha: true, preserveDrawingBuffer: false,
@@ -89,13 +121,16 @@ function trackBitmapTransfer(canvas: HTMLCanvasElement | OffscreenCanvas, curren
   };
 }
 
-function createGeneration(realm: typeof globalThis, host: BrowserHost, core: DrawingCore, releaseResources: () => void,
+function createGeneration(realm: typeof globalThis, host: FacadeRuntimeHost, core: DrawingCore, releaseResources: () => void,
   shaderExtensionMask: number) {
   const interfaces = webglInterfaces(realm);
   const bufferFacade = createBufferFacade(core, interfaces);
   const programFacade = createProgramFacade(core, interfaces, bufferFacade.wrap);
   const resourceFacade = createResourceFacade(core,
-    (source, width, height, plan) => host.captureDomCanvas(source, width, height, plan),
+    (source, width, height, plan) => {
+      if (!host.captureDomCanvas) return unsupported('DOM canvas upload');
+      return host.captureDomCanvas(source, width, height, plan);
+    },
     realm.TypeError, interfaces);
   const supportsSrgb = core.invoke('supportsSrgbTextures', []) === true;
   let srgbExtension: object | undefined;
@@ -115,7 +150,7 @@ function createGeneration(realm: typeof globalThis, host: BrowserHost, core: Dra
       operation: 'enablePolygonOffsetClamp', enums: { POLYGON_OFFSET_CLAMP_EXT: 0x8e1b },
       methods: { polygonOffsetClampEXT: resourceFacade.methods.polygonOffsetClampEXT! } };
   }
-  if (host.device.features.has('depth-clip-control') && core.invoke('supportsDepthClamp', []) === true) {
+  if (host.features.has('depth-clip-control') && core.invoke('supportsDepthClamp', []) === true) {
     coreExtensions.ext_depth_clamp = { name: 'EXT_depth_clamp', operation: 'enableDepthClamp',
       enums: { DEPTH_CLAMP_EXT: 0x864f } };
   }
@@ -123,7 +158,7 @@ function createGeneration(realm: typeof globalThis, host: BrowserHost, core: Dra
     coreExtensions.webgl_debug_shaders = { name: 'WEBGL_debug_shaders', enums: {},
       methods: { getTranslatedShaderSource: programFacade.methods.getTranslatedShaderSource! } };
   }
-  if (supportsFloat && host.device.features.has('float32-filterable')
+  if (supportsFloat && host.features.has('float32-filterable')
     && core.invoke('supportsFloatLinearTextures', []) === true) {
     coreExtensions.oes_texture_float_linear = { name: 'OES_texture_float_linear',
       operation: 'enableFloatLinearTextures', enums: {} };
@@ -211,12 +246,14 @@ function createGeneration(realm: typeof globalThis, host: BrowserHost, core: Dra
     } };
 }
 
-function observeDeviceLoss(device: GPUDevice, owner: WeakRef<ReturnType<typeof createContextLoss>>): void {
-  void device.lost.then(info => owner.deref()?.deviceLoss(info.message));
+function observeDeviceLoss(lost: FacadeRuntimeHost['lost'], owner: WeakRef<ReturnType<typeof createContextLoss>>): void {
+  void lost?.then(info => owner.deref()?.deviceLoss(info.message));
 }
 
-function wrapContext(canvas: HTMLCanvasElement | OffscreenCanvas, attributes: WebGLContextAttributes,
-  create: () => ReturnType<typeof createGeneration>, onDispose: () => void, binding?: PreparedRealm): WebGL1PrototypeContext {
+function wrapContext(canvas: RuntimeCanvas, attributes: WebGLContextAttributes,
+  create: () => ReturnType<typeof createGeneration>, onDispose: () => void, route: string,
+  binding?: PreparedRealm, browserCanvas?: HTMLCanvasElement | OffscreenCanvas,
+  browserHost?: () => BrowserHost): WebGL1PrototypeContext {
   let current = create();
   const interfaces = current.interfaces;
   let disposed: Promise<void> | undefined;
@@ -244,18 +281,18 @@ function wrapContext(canvas: HTMLCanvasElement | OffscreenCanvas, attributes: We
       }
     },
   });
-  const untrackBitmap = trackBitmapTransfer(canvas, () => {
+  const captureHost = () => {
     current.core.drainPendingCommands?.();
-    return current.host;
-  });
-  const unregisterSource = registerCanvasSource(canvas, {
+    return browserHost!();
+  };
+  const untrackBitmap = browserCanvas ? trackBitmapTransfer(browserCanvas, captureHost) : () => {};
+  const unregisterSource = browserCanvas ? registerCanvasSource(browserCanvas, {
     prepare() {
-      current.core.drainPendingCommands?.();
-      current.host.prepareCanvasSource();
+      captureHost().prepareCanvasSource();
     },
     isLost: () => current.core.isContextLost(),
-  });
-  observeDeviceLoss(current.host.device, new WeakRef(lost));
+  }) : () => {};
+  observeDeviceLoss(current.host.lost, new WeakRef(lost));
   const fallback = (property: string, args: unknown[]): unknown => {
     const { core, host, bufferFacade, programFacade, resourceFacade } = current;
     if (property === 'canvas') return canvas;
@@ -278,7 +315,7 @@ function wrapContext(canvas: HTMLCanvasElement | OffscreenCanvas, attributes: We
     }
     if (property === 'getContextAttributes') return core.isContextLost() ? null : { ...attributes };
     if (property === 'getSupportedExtensions') return core.isContextLost() ? null :
-      [...(current.supportsSrgb ? ['EXT_sRGB'] : []), ...(current.supportsFloat ? ['OES_texture_float'] : []), ...(current.supportsArrays ? ['OES_vertex_array_object'] : []), ...current.coreExtensionNames, 'WEBGL_lose_context'];
+      [...(current.supportsSrgb ? ['EXT_sRGB'] : []), ...(current.supportsFloat ? ['OES_texture_float'] : []), ...(current.supportsArrays ? ['OES_vertex_array_object'] : []), ...current.coreExtensionNames, ...(browserCanvas ? ['WEBGL_lose_context'] : [])];
     if (property === 'getExtension') {
       requireArguments(property, args, 1);
       const name = `${args[0]}`.toLowerCase();
@@ -286,7 +323,7 @@ function wrapContext(canvas: HTMLCanvasElement | OffscreenCanvas, attributes: We
       if (name === 'ext_srgb') return current.enableSrgbTextures();
       if (name === 'oes_texture_float') return current.enableFloatTextures();
       if (name === 'oes_vertex_array_object') return current.enableVertexArrays();
-      return name === 'webgl_lose_context' ? lost.extension : current.enableCoreExtension(name);
+      return name === 'webgl_lose_context' ? (browserCanvas ? lost.extension : null) : current.enableCoreExtension(name);
     }
     return core.invoke(property, args);
   };
@@ -296,7 +333,7 @@ function wrapContext(canvas: HTMLCanvasElement | OffscreenCanvas, attributes: We
   };
   const proxy = createContextInterface(interfaces.context, dispatch);
   hooks.set(proxy, {
-    core: current.core.kind,
+    core: current.core.kind, route,
     inspectBuffer: buffer => current.bufferFacade.inspect(buffer),
     capture: () => current.host.capture(current.core.captureTarget()),
     rustCommandBatchStats: () => current.core.kind === 'rust'
@@ -351,8 +388,9 @@ async function prepareRuntime(options: RuntimeOptions) {
     const realm = binding?.realm ?? ('ownerDocument' in canvas ? canvas.ownerDocument.defaultView : null) ?? globalThis;
     const attributes = actualAttributes(requested);
     const errors: string[] = [];
+    let browserHost: BrowserHost;
     return wrapContext(canvas, attributes, () => {
-      const host = makeHost(canvas, { alpha: attributes.alpha!, depth: attributes.depth!, stencil: attributes.stencil, premultipliedAlpha: attributes.premultipliedAlpha, preserveDrawingBuffer: attributes.preserveDrawingBuffer, errors });
+      const host = browserHost = makeHost(canvas, { alpha: attributes.alpha!, depth: attributes.depth!, stencil: attributes.stencil, premultipliedAlpha: attributes.premultipliedAlpha, preserveDrawingBuffer: attributes.preserveDrawingBuffer, errors });
       const registry = createCompilerRegistry(compiler);
       const contextId = allocateContextId();
       const resources = new ExecutionResources(contextId, host);
@@ -363,7 +401,14 @@ async function prepareRuntime(options: RuntimeOptions) {
       const services = { compiler: registry, host, resources };
       try {
         const core = makeCore(coreOptions, services);
-        return createGeneration(realm, host, core, () => { resources.dispose(); registry.dispose(); },
+        return createGeneration(realm, {
+          surface: host.surface, features: host.device.features, device: host.device, lost: host.device.lost,
+          get stats() { return host.stats; }, environment: host.environment, errors: host.errors,
+          capture: target => host.capture(target),
+          captureCanvas: (target, region) => host.captureCanvas(target, region),
+          captureDomCanvas: (source, width, height, plan) => host.captureDomCanvas(source, width, height, plan),
+          dispose: () => host.dispose(),
+        }, core, () => { resources.dispose(); registry.dispose(); },
           compiler.shaderExtensionMask ?? 0);
       } catch (error) {
         registry.dispose();
@@ -371,7 +416,7 @@ async function prepareRuntime(options: RuntimeOptions) {
         void host.dispose();
         throw error;
       }
-    }, onDispose, binding);
+    }, onDispose, kind === 'rust' ? 'chrome-refral-rust-wasm' : 'chrome-refral-js', binding, canvas, () => browserHost);
   };
   return { create, dispose: makeHost.dispose };
 }
@@ -379,25 +424,61 @@ async function prepareRuntime(options: RuntimeOptions) {
 /** Harness-only synchronous construction after browser device/compiler initialization. */
 export async function prepareContextFactory(options: RuntimeOptions = {}): Promise<PreparedContextFactory> {
   const prepared = await prepareRuntime(options);
+  return managedFactory((canvas: HTMLCanvasElement | OffscreenCanvas, attrs, dispose, binding) =>
+    prepared.create(canvas, attrs, dispose, binding), prepared.dispose);
+}
+
+/** Construct the shared facade after a non-browser runtime has prepared its services. */
+export function createRuntimeContextFactory(runtime: PreparedFacadeRuntime) {
+  return managedFactory((canvas: RuntimeCanvas, requested, dispose, binding) => {
+    const attributes = actualAttributes(requested);
+    return wrapContext(canvas, attributes, () => {
+      const { core, host, releaseResources } = runtime.create(canvas, attributes);
+      try {
+        return createGeneration(binding?.realm ?? globalThis, host, core, releaseResources,
+          runtime.shaderExtensionMask ?? 0);
+      } catch (error) {
+        core.dispose();
+        releaseResources();
+        void host.dispose();
+        throw error;
+      }
+    }, dispose, runtime.route, binding);
+  }, () => runtime.dispose());
+}
+
+function managedFactory<C>(create: (canvas: C, attrs: WebGLContextAttributes, dispose: () => void,
+  binding?: PreparedRealm) => WebGL1PrototypeContext, disposeRuntime: () => void) {
   const contexts = new Set<WeakRef<WebGL1PrototypeContext>>();
-  const factory: PreparedContextFactory = (canvas, requested = {}, binding) => {
-    const context = prepared.create(canvas, requested, () => contexts.delete(reference), binding);
+  let disposing: Promise<void> | undefined;
+  const factory = (canvas: C, requested: WebGLContextAttributes = {}, binding?: PreparedRealm) => {
+    if (disposing) throw new TypeError('The prepared context factory is disposed.');
+    const context = create(canvas, requested, () => contexts.delete(reference), binding);
     const reference = new WeakRef(context);
     contexts.add(reference);
     return context;
   };
-  factory.dispose = async () => {
-    await Promise.all([...contexts].map(ref => {
-      const context = ref.deref();
-      return context && getTestingHooks(context).dispose();
-    }));
-    contexts.clear();
-    prepared.dispose();
-  };
+  factory.dispose = () => disposing ??= (async () => {
+    try {
+      await Promise.all([...contexts].map(ref => {
+        const context = ref.deref();
+        return context && getRuntimeTestingHooks(context).dispose();
+      }));
+    } finally {
+      contexts.clear();
+      disposeRuntime();
+    }
+  })();
   return factory;
 }
 
 export function getTestingHooks(context: WebGL1PrototypeContext): TestingHooks {
+  const result = hooks.get(context);
+  if (!result?.device) throw new TypeError("Expected a browser Refral context");
+  return result as TestingHooks;
+}
+
+export function getRuntimeTestingHooks(context: WebGL1PrototypeContext): RuntimeTestingHooks {
   const result = hooks.get(context);
   if (!result) throw new TypeError("Expected a Refral context");
   return result;

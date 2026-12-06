@@ -37,6 +37,13 @@ name = "refral-core"
 version = "0.0.0"
 
 [[package]]
+name = "refral-native"
+version = "0.0.0"
+dependencies = [
+ "refral-core",
+]
+
+[[package]]
 name = "refral-wasm"
 version = "0.0.0"
 dependencies = [

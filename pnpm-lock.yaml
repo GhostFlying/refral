@@ -68,6 +68,18 @@ importers:
         specifier: workspace:*
         version: link:../core-api
 
+  packages/node:
+    dependencies:
+      '@refral/compiler':
+        specifier: workspace:*
+        version: link:../compiler
+      '@refral/core-api':
+        specifier: workspace:*
+        version: link:../core-api
+      '@refral/webgl':
+        specifier: workspace:*
+        version: link:../webgl
+
   packages/webgl:
     dependencies:
       '@refral/browser-host':

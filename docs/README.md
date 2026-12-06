@@ -62,3 +62,5 @@ ADR 011 records [vertex component formats, triangle strips and the ABI4 draw sna
 ADR 015 records [optional validated Rust draw-run replies](adr/015-validated-rust-draw-runs.md) and their shared host consumption.
 
 ADR 016 proposes [compiler-certified two-stage draw runs](adr/016-two-stage-draw-runs.md) and records how they coexist with the V-only executable.
+
+ADR 017 proposes [Node native Rust/Dawn execution](adr/017-native-dawn-backend.md) for [Task 175](tasks/175-native-dawn-foundation.md).

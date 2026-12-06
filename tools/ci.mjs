@@ -14,7 +14,7 @@ export function selectChecks(paths) {
   return {
     js: infrastructure || paths.some(path => !documentation(path) && !nativeRust(path) && path !== 'docs/support.json'),
     rust: infrastructure || paths.some(path => !documentation(path) && (
-      nativeRust(path) || path.startsWith('packages/core-api/') || path.startsWith('packages/core-wasm/') || path === 'tools/rust.mjs'
+      nativeRust(path) || path.startsWith('native/') || path.startsWith('packages/core-api/') || path.startsWith('packages/core-wasm/') || path === 'tools/rust.mjs'
     )),
   };
 }

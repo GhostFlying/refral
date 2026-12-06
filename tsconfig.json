@@ -13,6 +13,7 @@
     "skipLibCheck": true,
     "resolveJsonModule": true,
     "paths": {
+      "@refral/node": ["./packages/node/src/index.ts"],
       "@refral/webgl": ["./packages/webgl/src/index.ts"],
       "@refral/browser-host": ["./packages/browser-host/src/index.ts"],
       "@refral/compiler": ["./packages/compiler/src/index.ts"],

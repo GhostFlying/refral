@@ -217,6 +217,8 @@ RfStatus rf_native_uniform1f(RfContext*, RfHandle, double);
 RfStatus rf_native_uniform1i(RfContext*, RfHandle, int32_t);
 RfStatus rf_native_uniform3fv(RfContext*, RfHandle, const float*);
 RfStatus rf_native_uniform4fv(RfContext*, RfHandle, const float*, size_t);
+RfStatus rf_native_uniform_matrix3fv(RfContext*, RfHandle, uint32_t transpose,
+                                     const float*, size_t);
 RfStatus rf_native_uniform_matrix4fv(RfContext*, RfHandle, uint32_t transpose,
                                      const float*, size_t);
 RfStatus rf_native_buffer_sub_data(RfContext*, uint32_t target, double offset,

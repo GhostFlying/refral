@@ -428,11 +428,11 @@ void InvokeNormalized(const Call& args) {
   X(scissor)                        \
   X(isEnabled)
 
-#define RF_FRAMEBUFFER_OPERATIONS(X)      \
+#define RF_EXTENDED_OPERATIONS(X)         \
   X(createFramebuffer, 0)                 \
   X(bindFramebuffer, 2)                   \
-  X(framebufferTexture2D, 5)               \
-  X(framebufferRenderbuffer, 4)            \
+  X(framebufferTexture2D, 5)              \
+  X(framebufferRenderbuffer, 4)           \
   X(checkFramebufferStatus, 1)            \
   X(deleteFramebuffer, 1)                 \
   X(isFramebuffer, 1)                     \
@@ -440,7 +440,7 @@ void InvokeNormalized(const Call& args) {
   X(createRenderbuffer, 0)                \
   X(bindRenderbuffer, 2)                  \
   X(renderbufferStorage, 4)               \
-  X(deleteRenderbuffer, 1)                 \
+  X(deleteRenderbuffer, 1)                \
   X(isRenderbuffer, 1)                    \
   X(getRenderbufferParameter, 2)          \
   X(clearDepth, 1)                        \
@@ -452,13 +452,29 @@ void InvokeNormalized(const Call& args) {
   X(stencilOp, 3)                         \
   X(stencilOpSeparate, 4)                 \
   X(copyTexImage2D, 8)                    \
-  X(copyTexSubImage2D, 8)
+  X(copyTexSubImage2D, 8)                 \
+  X(createVertexArrayOES, 0)              \
+  X(bindVertexArrayOES, 1)                \
+  X(deleteVertexArrayOES, 1)              \
+  X(isVertexArrayOES, 1)                  \
+  X(getProgramInfoLog, 1)                 \
+  X(getShaderInfoLog, 1)                  \
+  X(getShaderPrecisionFormat, 2)          \
+  X(lineWidth, 1)                         \
+  X(vertexAttrib1f, 2)                    \
+  X(vertexAttrib2f, 3)                    \
+  X(vertexAttrib3f, 4)                    \
+  X(vertexAttrib4f, 5)                    \
+  X(vertexAttrib1fv, 2)                   \
+  X(vertexAttrib2fv, 2)                   \
+  X(vertexAttrib3fv, 2)                   \
+  X(vertexAttrib4fv, 2)
 
 #define RF_OPERATION_NAME(name) constexpr char kOp_##name[] = #name;
 RF_NORMALIZED_OPERATIONS(RF_OPERATION_NAME)
-#define RF_FRAMEBUFFER_NAME(name, capacity) RF_OPERATION_NAME(name)
-RF_FRAMEBUFFER_OPERATIONS(RF_FRAMEBUFFER_NAME)
-#undef RF_FRAMEBUFFER_NAME
+#define RF_EXTENDED_NAME(name, capacity) RF_OPERATION_NAME(name)
+RF_EXTENDED_OPERATIONS(RF_EXTENDED_NAME)
+#undef RF_EXTENDED_NAME
 #undef RF_OPERATION_NAME
 
 void Uniform1f(const Call& args) {
@@ -476,8 +492,8 @@ void Uniform1i(const Call& args) {
           context, "uniform1i");
   });
 }
-template <bool Matrix>
-void Uniform4(const Call& args) {
+template <unsigned Matrix>
+void UniformSpan(const Call& args) {
   GuardFixed(args, [&] {
     auto& context = Receiver(args);
     const auto location = UniformHandle(args);
@@ -487,11 +503,18 @@ void Uniform4(const Call& args) {
     const auto data = ReadView(input);
     const auto* floats = reinterpret_cast<const float*>(data.data);
     const auto len = data.bytes / sizeof(float);
-    const auto status = Matrix
-        ? rf_native_uniform_matrix4fv(Live(context), location, Bool(args[3]),
-                                      floats, len)
-        : rf_native_uniform4fv(Live(context), location, floats, len);
-    Check(status, context, Matrix ? "uniformMatrix4fv" : "uniform4fv");
+    if constexpr (Matrix == 3) {
+      Check(rf_native_uniform_matrix3fv(Live(context), location, Bool(args[3]),
+                                        floats, len),
+            context, "uniformMatrix3fv");
+    } else if constexpr (Matrix == 4) {
+      Check(rf_native_uniform_matrix4fv(Live(context), location, Bool(args[3]),
+                                        floats, len),
+            context, "uniformMatrix4fv");
+    } else {
+      Check(rf_native_uniform4fv(Live(context), location, floats, len), context,
+            "uniform4fv");
+    }
   });
 }
 void BufferSubData(const Call& args) {
@@ -839,8 +862,9 @@ NODE_MODULE_INIT() {
   method("uniform1f", Uniform1f);
   extended_method("uniform1i", Uniform1i);
   method("uniform3fv", Uniform3fv);
-  extended_method("uniform4fv", Uniform4<false>);
-  extended_method("uniformMatrix4fv", Uniform4<true>);
+  extended_method("uniform4fv", UniformSpan<0>);
+  extended_method("uniformMatrix3fv", UniformSpan<3>);
+  extended_method("uniformMatrix4fv", UniformSpan<4>);
   extended_method("bufferSubData", BufferSubData);
   extended_method("texImage2D", TexturePixels<false>);
   extended_method("texSubImage2D", TexturePixels<true>);
@@ -848,11 +872,11 @@ NODE_MODULE_INIT() {
   RF_NORMALIZED_OPERATIONS(RF_REGISTER_OP)
 #undef RF_REGISTER_OP
 #undef RF_NORMALIZED_OPERATIONS
-#define RF_REGISTER_FRAMEBUFFER(name, capacity) \
+#define RF_REGISTER_EXTENDED(name, capacity) \
   extended_method(#name, InvokeNormalized<kOp_##name, capacity>);
-  RF_FRAMEBUFFER_OPERATIONS(RF_REGISTER_FRAMEBUFFER)
-#undef RF_REGISTER_FRAMEBUFFER
-#undef RF_FRAMEBUFFER_OPERATIONS
+  RF_EXTENDED_OPERATIONS(RF_REGISTER_EXTENDED)
+#undef RF_REGISTER_EXTENDED
+#undef RF_EXTENDED_OPERATIONS
   method("drawArrays", DrawArrays);
   method("drawElements", DrawElements);
   method("resize", Resize);

@@ -12,10 +12,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -48,6 +50,9 @@ struct Procs {
   PROC(glGetIntegerv);
   PROC(glGetBooleanv);
   PROC(glGetFloatv);
+  PROC(glGetShaderPrecisionFormat);
+  PROC(glLineWidth);
+  PROC(glPolygonOffset);
   PROC(glRequestExtensionANGLE);
   PROC(glDebugMessageCallbackKHR);
   PROC(glGenTextures);
@@ -103,11 +108,32 @@ struct Procs {
   PROC(glEnableVertexAttribArray);
   PROC(glDisableVertexAttribArray);
   PROC(glVertexAttribPointer);
+  PROC(glVertexAttrib1f);
+  PROC(glVertexAttrib2f);
+  PROC(glVertexAttrib3f);
+  PROC(glVertexAttrib4f);
+  PROC(glVertexAttrib1fv);
+  PROC(glVertexAttrib2fv);
+  PROC(glVertexAttrib3fv);
+  PROC(glVertexAttrib4fv);
+  decltype(&::glGenVertexArraysOES) glGenVertexArraysOES =
+      reinterpret_cast<decltype(&::glGenVertexArraysOES)>(
+          rfAngleProc("glGenVertexArraysOES"));
+  decltype(&::glBindVertexArrayOES) glBindVertexArrayOES =
+      reinterpret_cast<decltype(&::glBindVertexArrayOES)>(
+          rfAngleProc("glBindVertexArrayOES"));
+  decltype(&::glIsVertexArrayOES) glIsVertexArrayOES =
+      reinterpret_cast<decltype(&::glIsVertexArrayOES)>(
+          rfAngleProc("glIsVertexArrayOES"));
+  decltype(&::glDeleteVertexArraysOES) glDeleteVertexArraysOES =
+      reinterpret_cast<decltype(&::glDeleteVertexArraysOES)>(
+          rfAngleProc("glDeleteVertexArraysOES"));
   PROC(glUniform1f);
   PROC(glUniform1i);
   PROC(glUniform3f);
   PROC(glUniform3fv);
   PROC(glUniform4fv);
+  PROC(glUniformMatrix3fv);
   PROC(glUniformMatrix4fv);
   PROC(glDrawArrays);
   PROC(glDrawElements);
@@ -153,6 +179,25 @@ std::string Hex(GLenum error) {
   text << "0x" << std::hex << error;
   return text.str();
 }
+
+struct Extension {
+  const char* webgl;
+  const char* gles;
+  const char* alternate = nullptr;
+};
+constexpr Extension kExtensions[] = {
+    {"WEBGL_depth_texture", "GL_ANGLE_depth_texture", "GL_OES_depth_texture"},
+    {"OES_vertex_array_object", "GL_OES_vertex_array_object"},
+    {"OES_element_index_uint", "GL_OES_element_index_uint"},
+    {"EXT_blend_minmax", "GL_EXT_blend_minmax"},
+    {"EXT_frag_depth", "GL_EXT_frag_depth"},
+    {"EXT_sRGB", "GL_EXT_sRGB"},
+    {"EXT_shader_texture_lod", "GL_EXT_shader_texture_lod"},
+    {"OES_standard_derivatives", "GL_OES_standard_derivatives"},
+    {"OES_texture_float", "GL_OES_texture_float"},
+    {"OES_texture_float_linear", "GL_OES_texture_float_linear"},
+    {"OES_fbo_render_mipmap", "GL_OES_fbo_render_mipmap"},
+};
 
 struct Angle;
 struct Environment {
@@ -254,6 +299,16 @@ struct Angle {
     gl.glRequestExtensionANGLE(extension);
     extensions = Extensions(GL_EXTENSIONS);
     return extensions.contains(extension);
+  }
+  bool SupportsExtension(const Extension& extension) const {
+    if (std::string_view(extension.gles) == "GL_OES_vertex_array_object" &&
+        !(gl.glGenVertexArraysOES && gl.glBindVertexArrayOES &&
+          gl.glIsVertexArrayOES && gl.glDeleteVertexArraysOES))
+      return false;
+    auto supports = [&](const char* name) {
+      return name && (extensions.contains(name) || requestable.contains(name));
+    };
+    return supports(extension.gles) || supports(extension.alternate);
   }
   void Init() {
     const auto& table = refral::NativeProcs();
@@ -438,6 +493,23 @@ enum Op {
   kUniform3fv,
   kUniform4fv,
   kUniformMatrix4fv,
+  kUniformMatrix3fv,
+  kAttrib1f,
+  kAttrib2f,
+  kAttrib3f,
+  kAttrib4f,
+  kAttrib1fv,
+  kAttrib2fv,
+  kAttrib3fv,
+  kAttrib4fv,
+  kCreateVao,
+  kBindVao,
+  kIsVao,
+  kDeleteVao,
+  kPrecision,
+  kSupportedExtensions,
+  kLineWidth,
+  kPolygonOffset,
   kCreateTexture,
   kDeleteTexture,
   kIsTexture,
@@ -536,6 +608,16 @@ void Dispatch(const Call& args) {
       if (!args[j]->IsArrayBufferView())
         throw std::invalid_argument("expected ANGLE buffer view");
       return args[j].As<ArrayBufferView>();
+    };
+    auto floats = [&](int j) {
+      const auto view = buffer(j);
+      if (!args[j]->IsFloat32Array())
+        throw std::invalid_argument("expected normalized ANGLE float data");
+      auto storage = view->Buffer()->GetBackingStore();
+      const auto* base = static_cast<const uint8_t*>(storage->Data());
+      const auto* data = base ? base + view->ByteOffset() : nullptr;
+      return std::pair{reinterpret_cast<const float*>(data),
+                       view->ByteLength() / sizeof(float)};
     };
     auto flag = [&](int j) { return args[j]->BooleanValue(i); };
     auto value = args.GetReturnValue();
@@ -660,11 +742,62 @@ void Dispatch(const Call& args) {
         gl.glVertexAttribPointer(num(0), num(1), num(2),
                                  args[3]->BooleanValue(i), num(4), ptr(5));
         break;
+      case kAttrib1f:
+        gl.glVertexAttrib1f(num(0), num(1));
+        break;
+      case kAttrib2f:
+        gl.glVertexAttrib2f(num(0), num(1), num(2));
+        break;
+      case kAttrib3f:
+        gl.glVertexAttrib3f(num(0), num(1), num(2), num(3));
+        break;
+      case kAttrib4f:
+        gl.glVertexAttrib4f(num(0), num(1), num(2), num(3), num(4));
+        break;
+      case kAttrib1fv:
+      case kAttrib2fv:
+      case kAttrib3fv:
+      case kAttrib4fv: {
+        const auto [data, length] = floats(1);
+        const size_t width = op - kAttrib1fv + 1;
+        if (length < width) {
+          a->RecordError(GL_INVALID_VALUE, "glVertexAttribfv");
+          break;
+        }
+        const auto set = std::array{gl.glVertexAttrib1fv, gl.glVertexAttrib2fv,
+                                    gl.glVertexAttrib3fv, gl.glVertexAttrib4fv};
+        set[width - 1](num(0), data);
+        break;
+      }
+      case kCreateVao:
+      case kBindVao:
+      case kIsVao:
+      case kDeleteVao: {
+        if (!a->extensions.contains("GL_OES_vertex_array_object") ||
+            !a->SupportsExtension(kExtensions[1])) {
+          a->RecordError(GL_INVALID_OPERATION, "vertex array extension");
+          break;
+        }
+        if (op == kCreateVao) {
+          GLuint id = 0;
+          gl.glGenVertexArraysOES(1, &id);
+          value.Set(id);
+        } else if (op == kBindVao) {
+          gl.glBindVertexArrayOES(name(0));
+        } else if (op == kIsVao) {
+          value.Set(gl.glIsVertexArrayOES(name(0)) != GL_FALSE);
+        } else {
+          const auto id = name(0);
+          gl.glDeleteVertexArraysOES(1, &id);
+        }
+        break;
+      }
       case kUniform1f:
         if (!args[0]->IsNullOrUndefined()) gl.glUniform1f(num(0), num(1));
         break;
       case kUniform1i:
-        if (!args[0]->IsNullOrUndefined()) gl.glUniform1i(num(0), num(1));
+        if (!args[0]->IsNullOrUndefined())
+          gl.glUniform1i(num(0), args[1]->IsBoolean() ? flag(1) : num(1));
         break;
       case kUniform3f:
         if (!args[0]->IsNullOrUndefined())
@@ -672,21 +805,28 @@ void Dispatch(const Call& args) {
         break;
       case kUniform3fv:
       case kUniform4fv:
+      case kUniformMatrix3fv:
       case kUniformMatrix4fv: {
-        const int j = op == kUniformMatrix4fv ? 2 : 1;
-        const size_t stride = op == kUniform3fv ? 12 : op == kUniform4fv ? 16 : 64;
-        auto view = buffer(j);
-        if (!args[j]->IsFloat32Array() || view->ByteLength() % stride)
-          throw std::invalid_argument("invalid ANGLE float uniform data");
-        auto storage = view->Buffer()->GetBackingStore();
-        if (!args[0]->IsNullOrUndefined() && view->ByteLength()) {
-          const auto* data = reinterpret_cast<const float*>(
-              static_cast<const uint8_t*>(storage->Data()) + view->ByteOffset());
-          const auto count = view->ByteLength() / stride;
-          if (op == kUniform3fv) gl.glUniform3fv(num(0), count, data);
-          else if (op == kUniform4fv) gl.glUniform4fv(num(0), count, data);
-          else gl.glUniformMatrix4fv(num(0), count, flag(1), data);
+        if (args[0]->IsNullOrUndefined()) break;
+        const bool matrix = op == kUniformMatrix3fv || op == kUniformMatrix4fv;
+        const size_t stride = op == kUniform3fv         ? 3
+                              : op == kUniform4fv       ? 4
+                              : op == kUniformMatrix3fv ? 9
+                                                        : 16;
+        const auto [data, length] = floats(matrix ? 2 : 1);
+        if (length % stride || (matrix && flag(1))) {
+          a->RecordError(GL_INVALID_VALUE, "glUniform float list");
+          break;
         }
+        const auto count = length / stride;
+        if (op == kUniform3fv)
+          gl.glUniform3fv(num(0), count, data);
+        else if (op == kUniform4fv)
+          gl.glUniform4fv(num(0), count, data);
+        else if (op == kUniformMatrix3fv)
+          gl.glUniformMatrix3fv(num(0), count, GL_FALSE, data);
+        else
+          gl.glUniformMatrix4fv(num(0), count, GL_FALSE, data);
         break;
       }
       case kCreateTexture: {
@@ -904,22 +1044,49 @@ void Dispatch(const Call& args) {
         break;
       }
       case kCheckExtension: {
-        const auto name = string(0);
-        bool available = false;
-        if (name == "webgl_depth_texture")
-          available = a->EnableExtension("GL_ANGLE_depth_texture") ||
-                      a->EnableExtension("GL_OES_depth_texture");
-        else if (name == "oes_element_index_uint")
-          available = a->EnableExtension("GL_OES_element_index_uint");
-        else if (name == "ext_blend_minmax")
-          available = a->EnableExtension("GL_EXT_blend_minmax");
-        else if (name == "oes_texture_float")
-          available = a->EnableExtension("GL_OES_texture_float");
-        else if (name == "oes_texture_float_linear")
-          available = a->EnableExtension("GL_OES_texture_float_linear");
-        else if (name == "oes_fbo_render_mipmap")
-          available = a->EnableExtension("GL_OES_fbo_render_mipmap");
-        value.Set(available);
+        const auto requested = string(0);
+        bool enabled = false;
+        for (const auto& extension : kExtensions) {
+          std::string key(extension.webgl);
+          std::transform(key.begin(), key.end(), key.begin(),
+                         [](unsigned char c) { return std::tolower(c); });
+          if (requested != key || !a->SupportsExtension(extension)) continue;
+          enabled =
+              a->EnableExtension(extension.gles) ||
+              (extension.alternate && a->EnableExtension(extension.alternate));
+          break;
+        }
+        value.Set(enabled);
+        break;
+      }
+      case kSupportedExtensions: {
+        auto result = Array::New(i);
+        uint32_t index = 0;
+        for (const auto& extension : kExtensions) {
+          if (a->SupportsExtension(extension) &&
+              !result
+                   ->CreateDataProperty(i->GetCurrentContext(), index++,
+                                        Text(i, extension.webgl))
+                   .FromMaybe(false))
+            throw std::runtime_error("ANGLE extension list failed");
+        }
+        value.Set(result);
+        break;
+      }
+      case kPrecision: {
+        GLint range[2]{}, precision = 0;
+        gl.glGetShaderPrecisionFormat(num(0), num(1), range, &precision);
+        auto result = Object::New(i);
+        auto set = [&](const char* key, GLint n) {
+          return result
+              ->CreateDataProperty(i->GetCurrentContext(), Text(i, key),
+                                   Integer::New(i, n))
+              .FromMaybe(false);
+        };
+        if (!set("rangeMin", range[0]) || !set("rangeMax", range[1]) ||
+            !set("precision", precision))
+          throw std::runtime_error("ANGLE precision result failed");
+        value.Set(result);
         break;
       }
       case kDrawArrays:
@@ -960,6 +1127,12 @@ void Dispatch(const Call& args) {
       case kBlendEquation: gl.glBlendEquation(num(0)); break;
       case kBlendEquationSeparate: gl.glBlendEquationSeparate(num(0), num(1)); break;
       case kBlendColor: gl.glBlendColor(num(0), num(1), num(2), num(3)); break;
+      case kLineWidth:
+        gl.glLineWidth(num(0));
+        break;
+      case kPolygonOffset:
+        gl.glPolygonOffset(num(0), num(1));
+        break;
       case kCullFace: gl.glCullFace(num(0)); break;
       case kFrontFace: gl.glFrontFace(num(0)); break;
       case kColorMask:
@@ -1264,7 +1437,7 @@ NODE_MODULE_INIT() {
         Text(i, name),
         FunctionTemplate::New(i, Dispatch, Integer::New(i, op), signature));
   }
-  const std::pair<const char*, Op> framebuffer_methods[] = {
+  const std::pair<const char*, Op> extended_methods[] = {
       {"createFramebuffer", kCreateFramebuffer},
       {"bindFramebuffer", kBindFramebuffer},
       {"deleteFramebuffer", kDeleteFramebuffer},
@@ -1292,8 +1465,25 @@ NODE_MODULE_INIT() {
       {"stencilOp", kStencilOp},
       {"stencilOpSeparate", kStencilOpSeparate},
       {"readPixels", kReadPixels},
+      {"uniformMatrix3fv", kUniformMatrix3fv},
+      {"vertexAttrib1f", kAttrib1f},
+      {"vertexAttrib2f", kAttrib2f},
+      {"vertexAttrib3f", kAttrib3f},
+      {"vertexAttrib4f", kAttrib4f},
+      {"vertexAttrib1fv", kAttrib1fv},
+      {"vertexAttrib2fv", kAttrib2fv},
+      {"vertexAttrib3fv", kAttrib3fv},
+      {"vertexAttrib4fv", kAttrib4fv},
+      {"createVertexArrayOES", kCreateVao},
+      {"bindVertexArrayOES", kBindVao},
+      {"isVertexArrayOES", kIsVao},
+      {"deleteVertexArrayOES", kDeleteVao},
+      {"getShaderPrecisionFormat", kPrecision},
+      {"getSupportedExtensions", kSupportedExtensions},
+      {"lineWidth", kLineWidth},
+      {"polygonOffset", kPolygonOffset},
   };
-  for (const auto& [name, op] : framebuffer_methods) {
+  for (const auto& [name, op] : extended_methods) {
     type->PrototypeTemplate()->Set(
         Text(i, name),
         FunctionTemplate::New(i, Dispatch, Integer::New(i, op), signature));

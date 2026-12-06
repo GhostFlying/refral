@@ -7,10 +7,14 @@ type Angle = {
   pixelStorei(target: number, value: number): void;
   getParameter(target: number): unknown;
   enableExtensionForControl(name: string): boolean;
+  createVertexArrayOES?(): unknown;
+  bindVertexArrayOES?(vao: unknown): void;
+  deleteVertexArrayOES?(vao: unknown): void;
+  isVertexArrayOES?(vao: unknown): boolean;
   getExtension?: (name: string) => object | null;
 };
 const channels = (format: number) =>
-  format === GL.RGBA ? 4 : format === GL.RGB ? 3 : format === GL.LUMINANCE_ALPHA ? 2 : 1;
+  format === GL.RGBA || format === 0x8c42 ? 4 : format === GL.RGB || format === 0x8c40 ? 3 : format === GL.LUMINANCE_ALPHA ? 2 : 1;
 const mul = (color: number, alpha: number) => Math.floor((color * alpha + 127) / 255);
 
 /** The dynamic control has its own GL state, validation and compiler. This
@@ -24,7 +28,13 @@ export function adaptAngleTextureUploads(gl: Angle): void {
     const key = String(name).toLowerCase();
     if (!extensions.has(key)) extensions.set(key, gl.enableExtensionForControl(key)
       ? Object.freeze(key === 'ext_blend_minmax' ? { MIN_EXT: 0x8007, MAX_EXT: 0x8008 } :
-          key === 'webgl_depth_texture' ? { UNSIGNED_INT_24_8_WEBGL: 0x84fa } : {})
+          key === 'webgl_depth_texture' ? { UNSIGNED_INT_24_8_WEBGL: 0x84fa } :
+          key === 'ext_srgb' ? { SRGB_EXT: 0x8c40, SRGB_ALPHA_EXT: 0x8c42, SRGB8_ALPHA8_EXT: 0x8c43,
+            FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING_EXT: 0x8210 } :
+          key === 'oes_standard_derivatives' ? { FRAGMENT_SHADER_DERIVATIVE_HINT_OES: 0x8b8b } :
+          key === 'oes_vertex_array_object' ? { VERTEX_ARRAY_BINDING_OES: 0x85b5,
+            createVertexArrayOES: gl.createVertexArrayOES!.bind(gl), bindVertexArrayOES: gl.bindVertexArrayOES!.bind(gl),
+            deleteVertexArrayOES: gl.deleteVertexArrayOES!.bind(gl), isVertexArrayOES: gl.isVertexArrayOES!.bind(gl) } : {})
       : null);
     return extensions.get(key)!;
   };

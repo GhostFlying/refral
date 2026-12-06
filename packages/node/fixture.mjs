@@ -4,7 +4,11 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 
-export const scenes = ['animometer', 'animometer-attrib-256', 'aquarium', 'aquarium-20k', 'cubemap'];
+import { frozenThreeScenes } from '../../benchmarks/three-frozen.ts';
+
+export const scenes = ['animometer', 'animometer-attrib-256', 'aquarium', 'aquarium-20k', 'cubemap', ...Object.keys(frozenThreeScenes)];
+export const isThreeScene = name => Object.hasOwn(frozenThreeScenes, name);
+export const threePin = JSON.parse(readFileSync(new URL('../../fixtures.lock.json', import.meta.url))).threeScenes;
 const animometerRevision = '86355610e801bceb0b4f4da465c29699690b5b6f';
 const samplesRevision = '6d56695888ec72b1ef2674498e307f1ab4310226';
 export const width = 800, height = 600;
@@ -14,6 +18,10 @@ export const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 
 export function source(scene) {
   assert(scenes.includes(scene), `Unknown scene ${scene}`);
+  if (isThreeScene(scene)) {
+    const { width: rawWidth, height: rawHeight } = frozenThreeScenes[scene];
+    return { three: true, rawWidth, rawHeight, revision: threePin.revision };
+  }
   const aquarium = scene.startsWith('aquarium');
   const cubemap = scene === 'cubemap';
   const indexed = aquarium || cubemap;

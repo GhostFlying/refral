@@ -14,8 +14,9 @@ function seededRandom() {
   };
 }
 
-export async function suzanneMeshes(renderer: WebGL1Renderer, aspect: number, count: number) {
-  const geometry = await new BufferGeometryLoader().loadAsync(suzanneUrl);
+export async function suzanneMeshes(renderer: WebGL1Renderer, aspect: number, count: number,
+  load = () => new BufferGeometryLoader().loadAsync(suzanneUrl)) {
+  const geometry = await load();
   geometry.computeVertexNormals();
   const material = new MeshNormalMaterial();
   const scene = new Scene();

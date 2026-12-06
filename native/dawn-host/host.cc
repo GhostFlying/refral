@@ -174,13 +174,31 @@ float Component(const uint8_t* p, uint32_t type, bool normalized) {
   }
 }
 
+uint32_t IndexValue(const RfDrawPlan& d, uint32_t i) {
+  if (!d.index_type) return d.first + i;
+  const auto* p = d.index.bytes.data + d.index_offset;
+  if (d.index_type == 0x1401) return p[i];
+  if (d.index_type == 0x1403) return Load<uint16_t>(p + size_t(i) * 2);
+  return Load<uint32_t>(p + size_t(i) * 4);
+}
+
+constexpr uint32_t kPrimitiveBatch = 8192;
+using PipelineKeyWords = std::array<uint32_t, 20 + 10 + 16>;
+
 struct GeometryKey {
   std::array<uint32_t, 10> words{};
   std::array<uint64_t, 4> wide{};
   bool operator==(const GeometryKey&) const = default;
 };
+struct PointGatherKey {
+  uint32_t context = 0, slot = 0, generation = 0, type = 0, count = 0;
+  uint64_t storage = 0, version = 0;
+  size_t offset = 0;
+  bool operator==(const PointGatherKey&) const = default;
+};
 struct GeometryEntry {
   GeometryKey key;
+  std::optional<PointGatherKey> gather;
   Buffer buffer;
   uint32_t vertices;
   size_t bytes;
@@ -194,6 +212,7 @@ struct BoundGeometry {
   WGPUBuffer index = nullptr;
   WGPUIndexFormat index_format = WGPUIndexFormat_Undefined;
   uint32_t elements = 0;
+  bool points = false;
   WGPUPrimitiveTopology topology = WGPUPrimitiveTopology_TriangleList;
 };
 struct Page {
@@ -228,17 +247,17 @@ struct Program {
   Shader vertex, fragment, run;
   GroupLayout ordinary_group, run_group;
   std::map<uint32_t, SampledLayout> layouts;
-  std::map<std::vector<uint32_t>, Pipeline> ordinary;
+  std::map<PipelineKeyWords, Pipeline> ordinary;
   struct Variant {
     Pipeline pipeline;
     WGPUFuture future{};
     bool done = false;
   };
-  std::map<std::vector<uint32_t>, std::unique_ptr<Variant>> variants;
+  std::map<PipelineKeyWords, std::unique_ptr<Variant>> variants;
   std::map<BindKey, Group> ordinary_bindings, run_bindings;
 };
 struct DriverBinding {
-  std::array<uint32_t, 4> key;
+  std::array<uint32_t, 6> key;
   Buffer buffer;
   Group group;
 };
@@ -263,11 +282,11 @@ struct PreparedDraw {
   uint32_t sample_mask = 0;
   bool run_candidate = false;
   uint64_t f_version = 0;
-  std::shared_ptr<const std::vector<uint8_t>> fragment;
+  RfBytes fragment{};
 };
 struct PendingRun {
   PreparedDraw draw;
-  uint32_t stride = 0, rows = 0;
+  uint32_t stride = 0, rows = 0, capacity = 0;
 };
 
 // GL object identity and image content generations have independent lifetimes.
@@ -430,6 +449,7 @@ struct Host::State {
   // This hint stores only keys and must reacquire live entries on every hit.
   std::array<GeometryKey, 16> hint{};
   size_t hint_count = 0;
+  uint32_t previous_array_end = 0;
   Stream vertices, fragments, storage, clears;
   std::vector<Buffer> retiring;
   std::vector<Texture> retiring_textures;
@@ -449,7 +469,7 @@ struct Host::State {
   Program* last_v_program = nullptr;
   Program* last_f_program = nullptr;
   const Program* previous_f_program = nullptr;
-  std::shared_ptr<const std::vector<uint8_t>> previous_f_payload;
+  std::vector<uint8_t> fragment_payload;
   uint64_t previous_f_version = 0;
   uint64_t last_f_version = 0;
   uint32_t last_v_len = 0;
@@ -460,7 +480,7 @@ struct Host::State {
   uint32_t anchor_rows = 0, retry_run_at = 0;
   std::optional<PreparedDraw> ordinary_template;
   std::optional<PendingRun> pending;
-  std::vector<uint8_t> slab;
+  std::unique_ptr<uint8_t[]> slab;
   std::vector<std::unique_ptr<Program::Variant>> retired_variants;
 
 #define RF_COUNT(key, n)         \
@@ -475,7 +495,8 @@ struct Host::State {
         LayoutEntry(0, WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
                     WGPUBufferBindingType_Uniform, false, 32);
     driver_layout = Layout({&binding, 1});
-    if (p != RunPolicy::kOrdinary) slab.reserve(kPageBytes);
+    if (p != RunPolicy::kOrdinary)
+      slab = std::make_unique_for_overwrite<uint8_t[]>(kPageBytes);
   }
   ~State() {
     // Callback userdata is retained until its future has been serviced.
@@ -503,7 +524,6 @@ struct Host::State {
     if (last_f_program == &it->second) last_f_program = nullptr;
     if (previous_f_program == &it->second) {
       previous_f_program = nullptr;
-      previous_f_payload.reset();
     }
     if (previous_sampled_program == &it->second) ResetSampledResult();
     for (const auto& [_, layout] : it->second.layouts) {
@@ -1508,15 +1528,17 @@ struct Host::State {
     }
     return k;
   }
-  auto FindGeometry(const GeometryKey& key, uint32_t count) {
+  auto FindGeometry(const GeometryKey& key, uint32_t count,
+                    const std::optional<PointGatherKey>& gather = {}) {
     return std::find_if(geometry.begin(), geometry.end(),
                         [&](const auto& entry) {
-                          return entry.key == key && entry.vertices >= count;
+                          return entry.key == key && entry.vertices >= count &&
+                                 entry.gather == gather;
                         });
   }
-  void KeepGeometry(GeometryKey key, Buffer b, uint32_t vertices,
-                    size_t bytes) {
-    geometry.push_front({key, std::move(b), vertices, bytes});
+  void KeepGeometry(GeometryKey key, Buffer b, uint32_t vertices, size_t bytes,
+                    const std::optional<PointGatherKey>& gather = {}) {
+    geometry.push_front({key, gather, std::move(b), vertices, bytes});
     geometry_bytes += bytes;
     while (geometry.size() > 1 && (geometry.size() > kGeometryEntries ||
                                    geometry_bytes > kGeometryBytes)) {
@@ -1528,41 +1550,46 @@ struct Host::State {
     }
   }
   WGPUBuffer PrepareAttribute(const RfAttribute& a, GeometryKey key,
-                              uint32_t required) {
+                              uint32_t required, const RfDrawPlan* gather,
+                              size_t prefix_limit) {
     const size_t lanes = Lanes(a.shader_type),
                  component = ComponentBytes(a.type);
     const bool data = a.buffer.handle.kind != 0;
     const size_t stride = a.stride ? a.stride : a.size * component;
     if (!data) required = 1;
-    auto existing = FindGeometry(key, required);
+    std::optional<PointGatherKey> gather_key;
+    if (gather) {
+      const auto& b = gather->index;
+      gather_key = PointGatherKey{b.handle.context_id, b.handle.slot,
+                                  b.handle.generation, gather->index_type,
+                                  gather->count,       b.storage_generation,
+                                  b.content_version,   gather->index_offset};
+    }
+    auto existing = FindGeometry(key, required, gather_key);
     if (existing != geometry.end()) {
       geometry.splice(geometry.begin(), geometry, existing);
       return geometry.front().buffer.get();
     }
     size_t count = required;
-    if (data) {
+    if (data && !gather && prefix_limit > count) {
       const size_t available =
           1 + (a.buffer.bytes.len - a.offset - a.size * component) / stride;
-      // Prefer a whole small contiguous prefix. Large streams grow with the
-      // request and are bounded by the exact source version and resident
-      // budget.
-      count = std::min(available, std::max<size_t>(required, 2048));
-      if (required > 2048)
-        count = std::min(available, std::bit_ceil(size_t(required)));
+      count = std::min(available, prefix_limit);
     }
     const size_t bytes = count * lanes * sizeof(float);
     std::vector<float> packed(count * lanes);
-    if (data && a.type == 0x1406 && a.size == lanes &&
+    if (data && !gather && a.type == 0x1406 && a.size == lanes &&
         stride == lanes * sizeof(float)) {
       std::memcpy(packed.data(), a.buffer.bytes.data + a.offset, bytes);
     } else {
       for (size_t i = 0; i < count; ++i) {
+        const size_t vertex = gather ? IndexValue(*gather, i) : i;
         for (size_t j = 0; j < lanes; ++j) {
           packed[i * lanes + j] =
               !data         ? a.constant[j]
               : j >= a.size ? float(j == 3)
                             : Component(a.buffer.bytes.data + a.offset +
-                                            i * stride + j * component,
+                                            vertex * stride + j * component,
                                         a.type, a.normalized);
         }
       }
@@ -1572,7 +1599,7 @@ struct Host::State {
     Write(gpu_buffer.get(), 0, packed.data(), bytes);
     RF_COUNT(geometry_upload_bytes, bytes);
     for (auto it = geometry.begin(); it != geometry.end();) {
-      if (it->key == key) {
+      if (it->key == key && it->gather == gather_key) {
         geometry_bytes -= it->bytes;
         Retire(std::move(it->buffer), it->bytes);
         it = geometry.erase(it);
@@ -1580,13 +1607,19 @@ struct Host::State {
         ++it;
     }
     auto b = gpu_buffer.get();
-    KeepGeometry(key, std::move(gpu_buffer), count, bytes);
+    KeepGeometry(key, std::move(gpu_buffer), count, bytes, gather_key);
     return b;
   }
 
-  void PrepareIndices(const RfDrawPlan& d, BoundGeometry& g) {
-    const bool indexed = d.index_type != 0;
-    if (!indexed && d.mode != 2 && d.mode != 6) return;
+  void PrepareIndices(const RfDrawPlan& d, BoundGeometry& g,
+                      uint32_t start = 0) {
+    const bool loop = d.mode == 2, fan = d.mode == 6;
+    const bool expanded = loop || fan;
+    if ((!d.index_type && !expanded) || g.points) return;
+    const uint32_t primitives =
+        expanded ? std::min(kPrimitiveBatch, d.count - (fan ? 2 : 0) - start)
+                 : d.count;
+    g.elements = primitives * (loop ? 2 : fan ? 3 : 1);
     GeometryKey key;
     key.words = {d.index.handle.context_id,
                  d.index.handle.slot,
@@ -1595,36 +1628,24 @@ struct Host::State {
                  d.index_type,
                  d.first,
                  d.count,
-                 0,
+                 start,
                  0,
                  1};
     key.wide = {d.index.storage_generation, d.index.content_version,
-                d.index_offset, 0};
-    g.elements = d.mode == 2   ? d.count + 1
-                 : d.mode == 6 ? (d.count - 2) * 3
-                               : d.count;
+                d.index_offset};
     const bool strip = g.topology == WGPUPrimitiveTopology_LineStrip ||
                        g.topology == WGPUPrimitiveTopology_TriangleStrip;
-    // Exclude WebGPU's reserved strip-restart value; all Uint16 indices are
-    // legal WebGL vertex indices. Uint8 elements always widen to Uint16.
-    const bool wide = d.index_type == 0x1405 ||
-                      (strip && d.index_type != 0x1401 &&
-                       d.vertex_count >= 0x10000);
-    g.index_format =
-        wide ? WGPUIndexFormat_Uint32 : WGPUIndexFormat_Uint16;
+    // WebGPU reserves the maximum strip index for restart. WebGL1 does not.
+    const bool wide =
+        expanded || d.index_type == 0x1405 ||
+        (strip && d.index_type != 0x1401 && d.vertex_count >= 0x10000);
+    g.index_format = wide ? WGPUIndexFormat_Uint32 : WGPUIndexFormat_Uint16;
     auto hit = FindGeometry(key, g.elements);
     if (hit != geometry.end()) {
       geometry.splice(geometry.begin(), geometry, hit);
       g.index = geometry.front().buffer.get();
       return;
     }
-    auto value = [&](size_t i) {
-      if (!indexed) return d.first + uint32_t(i);
-      const auto* p = d.index.bytes.data + d.index_offset;
-      if (d.index_type == 0x1401) return uint32_t(p[i]);
-      if (d.index_type == 0x1403) return uint32_t(Load<uint16_t>(p + i * 2));
-      return Load<uint32_t>(p + i * 4);
-    };
     const size_t element_size = wide ? 4 : 2;
     const size_t bytes = Align(size_t(g.elements) * element_size, 4);
     std::vector<uint8_t> indices(bytes);
@@ -1638,20 +1659,23 @@ struct Host::State {
       }
       offset += element_size;
     };
-    if (d.mode == 6) {
-      for (uint32_t i = 2; i < d.count; ++i) {
-        add(value(0));
-        add(value(i - 1));
-        add(value(i));
+    if (expanded) {
+      const auto anchor = IndexValue(d, 0);
+      for (uint32_t i = start; i < start + primitives; ++i) {
+        if (loop) {
+          add(IndexValue(d, i));
+          add(i + 1 == d.count ? anchor : IndexValue(d, i + 1));
+        } else {
+          add(anchor);
+          add(IndexValue(d, i + 1));
+          add(IndexValue(d, i + 2));
+        }
       }
+    } else if (d.index_type == (wide ? 0x1405 : 0x1403)) {
+      std::memcpy(indices.data(), d.index.bytes.data + d.index_offset,
+                  size_t(d.count) * element_size);
     } else {
-      if (indexed && d.mode != 2 && d.index_type == (wide ? 0x1405 : 0x1403)) {
-        std::memcpy(indices.data(), d.index.bytes.data + d.index_offset,
-                    size_t(d.count) * element_size);
-      } else {
-        for (uint32_t i = 0; i < d.count; ++i) add(value(i));
-        if (d.mode == 2) add(value(0));
-      }
+      for (uint32_t i = 0; i < d.count; ++i) add(IndexValue(d, i));
     }
     auto b = MakeBuffer(bytes, WGPUBufferUsage_Index | WGPUBufferUsage_CopyDst);
     g.index = b.get();
@@ -1663,13 +1687,19 @@ struct Host::State {
   BoundGeometry PrepareGeometry(const RfDrawPlan& d) {
     BoundGeometry g;
     g.count = d.attribute_count;
-    g.topology = d.mode == 1 ? WGPUPrimitiveTopology_LineList
-                 : (d.mode == 2 || d.mode == 3)
-                     ? WGPUPrimitiveTopology_LineStrip
-                 : d.mode == 5 ? WGPUPrimitiveTopology_TriangleStrip
-                               : WGPUPrimitiveTopology_TriangleList;
+    g.points = d.mode == 0;
+    g.topology = (d.mode == 1 || d.mode == 2) ? WGPUPrimitiveTopology_LineList
+                 : d.mode == 3                ? WGPUPrimitiveTopology_LineStrip
+                 : (g.points || d.mode == 5)
+                     ? WGPUPrimitiveTopology_TriangleStrip
+                     : WGPUPrimitiveTopology_TriangleList;
+    const auto* gather = g.points && d.index_type ? &d : nullptr;
+    const auto required = gather ? d.count : d.vertex_count;
+    const bool array = !g.points && !d.index_type;
+    const bool contiguous = array && d.first && d.first == previous_array_end;
+    previous_array_end = array ? d.vertex_count : 0;
     std::array<GeometryKey, 16> keys{};
-    bool covered = hint_count == g.count && g.count > 0;
+    bool covered = !gather && hint_count == g.count && g.count > 0;
     for (size_t i = 0; i < g.count; ++i) {
       const auto& attr = d.attributes[i];
       keys[i] = AttributeKey(attr);
@@ -1680,7 +1710,7 @@ struct Host::State {
     }
     if (covered) {
       for (size_t i = 0; i < g.count; ++i) {
-        auto item = FindGeometry(keys[i], g.stride[i] ? d.vertex_count : 1);
+        auto item = FindGeometry(keys[i], g.stride[i] ? required : 1);
         if (item == geometry.end()) {
           covered = false;
           break;
@@ -1690,11 +1720,25 @@ struct Host::State {
       }
     }
     if (!covered) {
+      size_t total_stride = 0;
+      for (size_t i = 0; i < g.count; ++i) total_stride += g.stride[i];
+      // Never overpack a gap or a new storage/content version. A same-version
+      // adjacent range may grow to a bounded covering prefix.
+      constexpr size_t bucket = 16384;
+      const auto prefix =
+          contiguous && total_stride
+              ? std::min({required <= bucket ? std::bit_ceil(size_t(required))
+                                             : Align(required, bucket),
+                          kGeometryBytes / total_stride,
+                          size_t(gpu.limits().maxBufferSize / total_stride)})
+              : 0;
+      const size_t previous_count = hint_count;
       for (size_t i = 0; i < g.count; ++i)
-        g.buffers[i] =
-            PrepareAttribute(d.attributes[i], keys[i], d.vertex_count);
+        g.buffers[i] = PrepareAttribute(
+            d.attributes[i], keys[i], required, g.stride[i] ? gather : nullptr,
+            i < previous_count && keys[i] == hint[i] ? prefix : 0);
       hint = keys;
-      hint_count = g.count;
+      hint_count = gather ? 0 : g.count;
     }
     PrepareIndices(d, g);
     // A plan can span an executor submission boundary. Hold independent
@@ -1710,42 +1754,44 @@ struct Host::State {
     return g;
   }
 
-  std::vector<uint32_t> PipelineKey(const BoundGeometry& g, const RfRaster& r,
-                                    uint32_t sample_mask) {
+  PipelineKeyWords PipelineKey(const BoundGeometry& g, const RfRaster& r,
+                               uint32_t sample_mask) {
     const bool strip = g.topology == WGPUPrimitiveTopology_LineStrip ||
                        g.topology == WGPUPrimitiveTopology_TriangleStrip;
-    std::vector<uint32_t> key{uint32_t(g.topology),
-                              strip ? uint32_t(g.index_format) : 0u,
-                              r.flags & ~RF_SCISSOR,
-                              r.color_mask,
-                              r.depth_func,
-                              r.front_face,
-                              r.cull_face,
-                              r.blend_src_rgb,
-                              r.blend_dst_rgb,
-                              r.blend_src_alpha,
-                              r.blend_dst_alpha,
-                              r.blend_equation_rgb,
-                              r.blend_equation_alpha,
-                              std::bit_cast<uint32_t>(r.polygon_offset_factor),
-                              std::bit_cast<uint32_t>(r.polygon_offset_units),
-                              uint32_t(current.auxiliary_format()) |
-                                  (uint32_t(current.color->format) << 8) |
-                                  (uint32_t(current.has_depth) << 16) |
-                                  (uint32_t(current.has_stencil) << 17),
-                              uint32_t(current.opaque),
-                              sample_mask};
+    PipelineKeyWords key{uint32_t(g.topology),
+                         strip ? uint32_t(g.index_format) : 0u,
+                         r.flags & ~RF_SCISSOR,
+                         r.color_mask,
+                         r.depth_func,
+                         r.front_face,
+                         r.cull_face,
+                         r.blend_src_rgb,
+                         r.blend_dst_rgb,
+                         r.blend_src_alpha,
+                         r.blend_dst_alpha,
+                         r.blend_equation_rgb,
+                         r.blend_equation_alpha,
+                         std::bit_cast<uint32_t>(r.polygon_offset_factor),
+                         std::bit_cast<uint32_t>(r.polygon_offset_units),
+                         uint32_t(current.auxiliary_format()) |
+                             (uint32_t(current.color->format) << 8) |
+                             (uint32_t(current.has_depth) << 16) |
+                             (uint32_t(current.has_stencil) << 17),
+                         uint32_t(current.opaque),
+                         sample_mask,
+                         g.points,
+                         uint32_t(g.count)};
+    size_t n = 20;
     if (current.has_stencil && (r.flags & RF_STENCIL)) {
-      for (const auto* face : {&r.stencil_front, &r.stencil_back})
-        key.insert(key.end(), {face->func, face->fail, face->depth_fail,
-                               face->pass});
-      key.push_back(r.stencil_front.compare_mask & 0xff);
-      key.push_back(r.stencil_front.write_mask & 0xff);
+      for (const auto* face : {&r.stencil_front, &r.stencil_back}) {
+        for (auto v : {face->func, face->fail, face->depth_fail, face->pass})
+          key[n++] = v;
+      }
+      key[n++] = r.stencil_front.compare_mask & 0xff;
+      key[n++] = r.stencil_front.write_mask & 0xff;
     }
     for (size_t i = 0; i < g.count; ++i) {
-      key.push_back(g.slots[i]);
-      key.push_back(g.lanes[i]);
-      key.push_back(g.stride[i]);
+      key[n++] = g.slots[i] | (g.lanes[i] << 8) | (g.stride[i] << 16);
     }
     return key;
   }
@@ -1775,7 +1821,8 @@ struct Host::State {
       attrs[i].shaderLocation = g.slots[i];
       streams[i] = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
       streams[i].arrayStride = g.stride[i];
-      streams[i].stepMode = WGPUVertexStepMode_Vertex;
+      streams[i].stepMode =
+          g.points ? WGPUVertexStepMode_Instance : WGPUVertexStepMode_Vertex;
       streams[i].attributes = &attrs[i];
       streams[i].attributeCount = 1;
     }
@@ -1800,7 +1847,8 @@ struct Host::State {
     }
     auto fragment = WGPU_FRAGMENT_STATE_INIT;
     fragment.module = p.fragment.get();
-    fragment.entryPoint = Text(p.meta.fragment_entry);
+    fragment.entryPoint =
+        g.points ? Text("refralPointMain") : Text(p.meta.fragment_entry);
     fragment.targetCount = 1;
     fragment.targets = &target;
     auto dp = WGPU_DEPTH_STENCIL_STATE_INIT;
@@ -1819,7 +1867,7 @@ struct Host::State {
       dp.stencilReadMask = r.stencil_front.compare_mask & 0xff;
       dp.stencilWriteMask = r.stencil_front.write_mask & 0xff;
     }
-    if (current.has_depth && (r.flags & RF_POLYGON_OFFSET) &&
+    if (!g.points && current.has_depth && (r.flags & RF_POLYGON_OFFSET) &&
         g.topology != WGPUPrimitiveTopology_LineList &&
         g.topology != WGPUPrimitiveTopology_LineStrip &&
         std::isfinite(r.polygon_offset_units) &&
@@ -1833,16 +1881,20 @@ struct Host::State {
     auto& resources = Resources(p, sample_mask);
     desc.layout = run ? resources.run.get() : resources.ordinary.get();
     desc.vertex.module = run ? p.run.get() : p.vertex.get();
-    desc.vertex.entryPoint = Text(run ? p.meta.run_entry : p.meta.vertex_entry);
+    desc.vertex.entryPoint =
+        g.points ? Text("refralPointMain")
+                 : Text(run ? p.meta.run_entry : p.meta.vertex_entry);
     desc.vertex.bufferCount = g.count;
     desc.vertex.buffers = streams.data();
     desc.primitive.topology = g.topology;
     if (g.index && (g.topology == WGPUPrimitiveTopology_LineStrip ||
                     g.topology == WGPUPrimitiveTopology_TriangleStrip))
       desc.primitive.stripIndexFormat = g.index_format;
-    desc.primitive.frontFace =
-        r.front_face == 0x901 ? WGPUFrontFace_CW : WGPUFrontFace_CCW;
-    if ((r.flags & RF_CULL) && g.topology != WGPUPrimitiveTopology_LineList &&
+    desc.primitive.frontFace = r.front_face == 0x901 && !g.points
+                                   ? WGPUFrontFace_CW
+                                   : WGPUFrontFace_CCW;
+    if (!g.points && (r.flags & RF_CULL) &&
+        g.topology != WGPUPrimitiveTopology_LineList &&
         g.topology != WGPUPrimitiveTopology_LineStrip)
       desc.primitive.cullMode =
           r.cull_face == 0x404 ? WGPUCullMode_Front : WGPUCullMode_Back;
@@ -1879,14 +1931,15 @@ struct Host::State {
     return variant->pipeline.get();
   }
 
-  WGPUBindGroup Driver(const RfRaster& r, uint32_t count) {
+  WGPUBindGroup Driver(const RfRaster& r, uint32_t count, bool points) {
     const size_t bytes = std::max(32u, count);
-    const std::array<uint32_t, 4> key{
-        std::bit_cast<uint32_t>(r.depth_range[0]),
-        std::bit_cast<uint32_t>(r.depth_range[1]),
-        ((current.color->height & 65535) << 16) |
-            (current.color->width & 65535),
-        uint32_t(bytes)};
+    const std::array<uint32_t, 6> key{std::bit_cast<uint32_t>(r.depth_range[0]),
+                                      std::bit_cast<uint32_t>(r.depth_range[1]),
+                                      ((current.color->height & 65535) << 16) |
+                                          (current.color->width & 65535),
+                                      uint32_t(bytes),
+                                      points ? uint32_t(r.viewport[2]) : 0,
+                                      points ? uint32_t(r.viewport[3]) : 0};
     auto it = std::find_if(drivers.begin(), drivers.end(),
                            [&](auto& b) { return b.key == key; });
     if (it != drivers.end()) {
@@ -1896,6 +1949,8 @@ struct Host::State {
       std::copy_n(key.begin(), 3, data.begin());
       data[3] = 0x817f7f7f;
       data[4] = 1u << 20;
+      data[6] = key[4];
+      data[7] = key[5];
       auto buffer =
           MakeBuffer(bytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
       Write(buffer.get(), 0, data.data(), bytes);
@@ -1965,16 +2020,16 @@ struct Host::State {
     return slot;
   }
   Slot FragmentRow(const PreparedDraw& d) {
-    if (!d.fragment) return {};
+    if (!d.fragment.len) return {};
     if (d.program == last_f_program && d.f_version != UINT64_MAX &&
         d.f_version == last_f_version) {
       RF_COUNT(fragment_uniform_reuses, 1);
       return last_f_slot;
     }
     last_f_slot =
-        Stage(fragments, WGPUBufferUsage_Uniform, d.fragment->data(),
-              d.fragment->size(), gpu.limits().minUniformBufferOffsetAlignment);
-    RF_COUNT(fragment_uniform_bytes, d.fragment->size());
+        Stage(fragments, WGPUBufferUsage_Uniform, d.fragment.data,
+              d.fragment.len, gpu.limits().minUniformBufferOffsetAlignment);
+    RF_COUNT(fragment_uniform_bytes, d.fragment.len);
     last_f_program = d.program;
     last_f_version = d.f_version;
     return last_f_slot;
@@ -2076,19 +2131,22 @@ struct Host::State {
       bound_vertices[i] = d.geometry.buffers[i];
       RF_COUNT(vertex_binds, 1);
     }
-    if (d.geometry.index &&
-        (bound_index != d.geometry.index ||
-         bound_index_format != d.geometry.index_format)) {
-      gpu.procs().renderPassEncoderSetIndexBuffer(pass.get(), d.geometry.index,
-                                                  d.geometry.index_format, 0,
-                                                  WGPU_WHOLE_SIZE);
-      bound_index = d.geometry.index;
-      bound_index_format = d.geometry.index_format;
+    BindIndex(d.geometry);
+  }
+  void BindIndex(const BoundGeometry& g) {
+    if (g.index &&
+        (bound_index != g.index || bound_index_format != g.index_format)) {
+      gpu.procs().renderPassEncoderSetIndexBuffer(
+          pass.get(), g.index, g.index_format, 0, WGPU_WHOLE_SIZE);
+      bound_index = g.index;
+      bound_index_format = g.index_format;
       RF_COUNT(index_binds, 1);
     }
   }
   void Emit(const PreparedDraw& d, uint32_t instances) {
-    if (d.geometry.index)
+    if (d.geometry.points)
+      gpu.procs().renderPassEncoderDraw(pass.get(), 4, d.count, 0, d.first);
+    else if (d.geometry.index)
       gpu.procs().renderPassEncoderDrawIndexed(pass.get(), d.geometry.elements,
                                                instances, 0, 0, 0);
     else
@@ -2111,12 +2169,12 @@ struct Host::State {
     // Queue writes are ordered relative to earlier command submissions. Rewind
     // the bounded pages only after submitting the preceding commands.
     if (UniformPageExhausted(vertices, std::max<size_t>(16, data.len)) ||
-        (d.fragment && UniformPageExhausted(fragments, d.fragment->size())))
+        (d.fragment.len && UniformPageExhausted(fragments, d.fragment.len)))
       FlushEncoded();
     auto f = FragmentRow(d);
     auto v = VertexRow(*d.program, data);
     auto group = UniformGroup(*d.program, v, f);
-    Bind(d, d.pipeline, group, {v.offset, f.offset}, d.fragment ? 2 : 1);
+    Bind(d, d.pipeline, group, {v.offset, f.offset}, d.fragment.len ? 2 : 1);
     Emit(d, 1);
   }
   uint32_t MaxRows(uint32_t stride) const {
@@ -2130,8 +2188,8 @@ struct Host::State {
     auto& p = *pending;
     uint32_t emitted = 0;
     if (p.rows >= kRunCutoff && p.draw.variant && storage.index < kMaxRunPages) {
-      if (p.draw.fragment &&
-          UniformPageExhausted(fragments, p.draw.fragment->size()))
+      if (p.draw.fragment.len &&
+          UniformPageExhausted(fragments, p.draw.fragment.len))
         FlushEncoded();
       const auto f = FragmentRow(p.draw);
       const auto alignment = gpu.limits().minStorageBufferOffsetAlignment;
@@ -2156,12 +2214,12 @@ struct Host::State {
         const uint32_t rows =
             std::min<uint32_t>(p.rows - emitted, available);
         const size_t bytes = size_t(rows) * p.stride;
-        auto v = Stage(storage, WGPUBufferUsage_Storage,
-                       slab.data() + size_t(emitted) * p.stride, bytes,
-                       alignment);
+        auto v =
+            Stage(storage, WGPUBufferUsage_Storage,
+                  slab.get() + size_t(emitted) * p.stride, bytes, alignment);
         auto group = UniformGroup(*p.draw.program, v, f, bytes);
         Bind(p.draw, p.draw.variant, group, {v.offset, f.offset},
-             p.draw.fragment ? 2 : 1);
+             p.draw.fragment.len ? 2 : 1);
         Emit(p.draw, rows);
         RF_COUNT(fused_rows, rows);
         emitted += rows;
@@ -2169,9 +2227,8 @@ struct Host::State {
     }
     // Only emit the suffix that has not entered a certified instanced draw.
     for (uint32_t i = emitted; i < p.rows; ++i)
-      Encode(p.draw, {slab.data() + i * p.stride, p.stride});
+      Encode(p.draw, {slab.get() + i * p.stride, p.stride});
     p.rows = 0;
-    slab.clear();
   }
   void Break() {
     const auto* anchor = pending ? &pending->draw
@@ -2195,19 +2252,29 @@ struct Host::State {
     anchor_rows = retry_run_at = 0;
   }
   void Append(RfBytes row) {
-    if (pending->rows == MaxRows(pending->stride)) DrainRows();
-    slab.insert(slab.end(), row.data, row.data + row.len);
-    ++pending->rows;
+    auto& run = *pending;
+    if (run.rows == run.capacity) DrainRows();
+    auto* destination = slab.get() + size_t(run.rows++) * run.stride;
+    // Animometer's 32-byte row is common enough to copy inline. All other
+    // certified layouts use the same bounded slab and the exact row size.
+    if (row.len == 32)
+      std::memcpy(destination, row.data, 32);
+    else
+      std::memcpy(destination, row.data, row.len);
+  }
+  void StartRun(PreparedDraw&& plan, RfBytes vertex) {
+    const auto stride = static_cast<uint32_t>(vertex.len);
+    pending.emplace(PendingRun{std::move(plan), stride, 0, MaxRows(stride)});
+    Append(vertex);
   }
 
   uint32_t Draw(const RfDrawPlan& d) {
     Break();
     CaptureSamples(d);
-    const bool line = d.mode >= 1 && d.mode <= 3;
-    if (d.mode == 0 || (d.raster.flags & RF_DEPTH_CLAMP))
-      return RF_UNSUPPORTED;
+    if (d.raster.flags & RF_DEPTH_CLAMP) return RF_UNSUPPORTED;
     if ((d.mode == 6 && d.count < 3) || (d.mode == 2 && d.count < 2) ||
-        (!line && (d.raster.flags & RF_CULL) && d.raster.cull_face == 0x408))
+        (d.mode >= 4 && (d.raster.flags & RF_CULL) &&
+         d.raster.cull_face == 0x408))
       return RF_OK;
     const auto& r = d.raster;
     if (!d.target.width || !d.target.height || !r.viewport[2] ||
@@ -2230,23 +2297,23 @@ struct Host::State {
     plan.count = d.count;
     plan.f_version = d.fragment_version;
     if (p.meta.f_bytes) {
-      if (d.fragment_adjacent && previous_f_program == &p &&
-          previous_f_version == plan.f_version && previous_f_payload) {
-        plan.fragment = previous_f_payload;
-      } else {
+      // Break() has consumed the preceding anchor. Reuse one owned staging
+      // span for the new anchor, without allocating on each material change.
+      if (!d.fragment_adjacent || previous_f_program != &p ||
+          previous_f_version != plan.f_version) {
         if (d.fragment.len < p.meta.f_bytes) return RF_INVALID_ABI;
-        plan.fragment = std::make_shared<std::vector<uint8_t>>(
-            d.fragment.data, d.fragment.data + p.meta.f_bytes);
+        fragment_payload.assign(d.fragment.data,
+                                d.fragment.data + p.meta.f_bytes);
         previous_f_program = &p;
         previous_f_version = plan.f_version;
-        previous_f_payload = plan.fragment;
       }
+      plan.fragment = {fragment_payload.data(), fragment_payload.size()};
     }
     const auto [sampled, sample_mask] = ResolveSamples(p);
     gpu.procs().bindGroupAddRef(sampled);
     plan.sampled.reset(sampled);
     plan.pipeline = GetPipeline(p, plan.geometry, r, false, sample_mask);
-    plan.driver = Driver(r, p.meta.driver_bytes);
+    plan.driver = Driver(r, p.meta.driver_bytes, plan.geometry.points);
     plan.sample_mask = sample_mask;
     const bool suppressed = backoff != 0;
     if (suppressed) --backoff;
@@ -2273,12 +2340,20 @@ struct Host::State {
     ++frame_draws;
     RF_COUNT(logical_draws, 1);
     if (plan.variant) {
-      pending.emplace(
-          PendingRun{std::move(plan), static_cast<uint32_t>(d.vertex.len), 0});
-      Append(d.vertex);
+      StartRun(std::move(plan), d.vertex);
     } else {
       Encode(plan, d.vertex);
-      if (d.target.is_default) ordinary_template.emplace(std::move(plan));
+      if (d.mode == 2 || d.mode == 6) {
+        const auto primitives = d.count - (d.mode == 6 ? 2 : 0);
+        for (uint32_t start = kPrimitiveBatch; start < primitives;
+             start += kPrimitiveBatch) {
+          PrepareIndices(d, plan.geometry, start);
+          BindIndex(plan.geometry);
+          Emit(plan, 1);
+        }
+      } else if (d.target.is_default) {
+        ordinary_template.emplace(std::move(plan));
+      }
     }
     return RF_OK;
   }
@@ -2302,10 +2377,8 @@ struct Host::State {
                                    true, plan.sample_mask);
         if (variant) {
           plan.variant = variant;
-          pending.emplace(PendingRun{std::move(plan),
-                                     static_cast<uint32_t>(vertex.len), 0});
+          StartRun(std::move(plan), vertex);
           ordinary_template.reset();
-          Append(vertex);
           RF_COUNT(run_promoted, 1);
           return RF_OK;
         }
@@ -2482,10 +2555,8 @@ struct Host::State {
     if (reason == RF_DISCARD) {
       pending.reset();
       ordinary_template.reset();
-      slab.clear();
       ResetSampledResult();
       last_sampled.clear();
-      previous_f_payload.reset();
       previous_f_program = nullptr;
       return RF_OK;
     }

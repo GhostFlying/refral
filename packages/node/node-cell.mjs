@@ -17,6 +17,12 @@ const audit = mode === 'audit';
 const input = source(scene);
 const { rawWidth, rawHeight } = input;
 mkdirSync(dirname(stem), { recursive: true });
+if (input.three) {
+  const { runNodeThree } = await import('./three-cell.mjs');
+  await runNodeThree(scene, input, route, policy, audit, stem, warmup, samples);
+} else await runExternal();
+
+async function runExternal() {
 const rust = route === 'rust-dawn';
 assert(rust || route === 'angle-dawn');
 const factory = rust ? await api.prepareNodeContextFactory({ runPolicy: policy, audit, autoFlush: false }) : null;
@@ -270,4 +276,5 @@ try {
 } finally {
   if (factory) await factory.dispose();
   else angle?.dispose();
+}
 }

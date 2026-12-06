@@ -181,7 +181,7 @@ impl From<RasterState> for RfRaster {
     }
 }
 
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 #[no_mangle]
 pub extern "C" fn rf_native_abi_version() -> u32 {
     VERSION
@@ -616,6 +616,26 @@ pub unsafe extern "C" fn rf_native_uniform4fv(
             location,
             false,
             UniformSetter::FloatList(UniformWidth::Four),
+            values,
+            len,
+        )
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rf_native_uniform_matrix3fv(
+    context: *mut RfContext,
+    location: RfHandle,
+    transpose: u32,
+    values: *const f32,
+    len: usize,
+) -> u32 {
+    unsafe {
+        uniform_float_span(
+            context,
+            location,
+            transpose != 0,
+            UniformSetter::Matrix3,
             values,
             len,
         )
@@ -1095,14 +1115,14 @@ pub unsafe extern "C" fn rf_native_invoke(
         | "supportsSrgbTextures"
         | "supportsFloatTextures"
         | "supportsElementIndexUint"
-        | "supportsBlendMinmax" => Reply::Boolean(true),
+        | "supportsBlendMinmax"
+        | "supportsVertexArrayObjects"
+        | "supportsShaderExtensions" => Reply::Boolean(true),
         "supportsFloatLinearTextures" => Reply::Boolean(ctx.float32_filterable),
         "enableFloatLinearTextures" if !ctx.float32_filterable => return UNSUPPORTED,
-        "supportsVertexArrayObjects"
-        | "supportsPolygonOffsetClamp"
-        | "supportsDepthClamp"
-        | "supportsDebugShaders"
-        | "supportsShaderExtensions" => Reply::Boolean(false),
+        "supportsPolygonOffsetClamp" | "supportsDepthClamp" | "supportsDebugShaders" => {
+            Reply::Boolean(false)
+        }
         op if operation_supported(op) => {
             // The normalized scalar and object calls in the scene need no
             // transport allocation. Variable-width data stays on the cold path.
@@ -1197,6 +1217,12 @@ fn operation_supported(op: &str) -> bool {
             | "enableElementIndexUint"
             | "enableFramebufferMipmaps"
             | "enableBlendMinmax"
+            | "enableShaderExtension"
+            | "enableVertexArrayObjects"
+            | "createVertexArrayOES"
+            | "bindVertexArrayOES"
+            | "deleteVertexArrayOES"
+            | "isVertexArrayOES"
             | "viewport"
             | "scissor"
             | "clear"

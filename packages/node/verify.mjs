@@ -5,12 +5,12 @@ import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { PNG } from 'pngjs';
 import { faceNames, faceSize } from './cubemap-audit.mjs';
-import { aquariumRenderAssets, cubemapRenderAssets, hash, scenes } from './fixture.mjs';
+import { aquariumRenderAssets, cubemapRenderAssets, hash, isThreeScene, scenes } from './fixture.mjs';
 
 const { values } = parseArgs({ options: {
   scenes: { type: 'string', default: scenes.join(',') },
   routes: { type: 'string', default: 'rust-dawn,angle-dawn' },
-  output: { type: 'string', default: 'artifacts/node-dawn/task-177/delivery' },
+  output: { type: 'string', default: 'artifacts/node-dawn/delivery' },
   measure: { type: 'boolean', default: false },
   rounds: { type: 'string', default: '3' },
   warmup: { type: 'string', default: '30' },
@@ -34,6 +34,8 @@ const digests = Object.fromEntries(['artifacts/compiler/compiler.wasm', 'artifac
   'artifacts/node-dawn/refral-node.mjs', ...binaries,
   'packages/node/fixture.mjs', 'packages/node/fixture-dom.mjs', 'packages/node/node-cell.mjs',
   'packages/node/chrome-cell.mjs', 'packages/node/cubemap-audit.mjs', 'benchmarks/browser-baseline-v1.json',
+  'benchmarks/three-frozen.ts', 'benchmarks/three-large.ts', 'benchmarks/three-heavy.ts', 'pnpm-lock.yaml',
+  'packages/node/three-cell.mjs', 'packages/node/three-chrome.mjs', 'packages/node/three-sampling.mjs',
   'benchmarks/external-page.mjs', 'tools/external-benchmarks.mjs']
   .map(path => [path, hash(readFileSync(path))]));
 const dylibs = Object.fromEntries(binaries.map(path => [path,
@@ -44,14 +46,14 @@ function write(path, value) {
   writeFileSync(path, JSON.stringify(value, null, 2) + '\n');
 }
 write(join(output, 'environment.json'), {
-  manifestVersion: 'native-dawn-task-177-v1',
+  manifestVersion: 'native-dawn-task-178-v1',
   head: git('rev-parse', 'HEAD'), dirty: git('status', '--short'),
   patchSha256: hash(execFileSync('git', ['diff', '--binary'], { maxBuffer: 32 * 1024 * 1024 })),
   chrome: '158.0.8127.108', node: process.version, v8: process.versions.v8, nodeAbi: process.versions.modules,
   macOS: execFileSync('sw_vers', { encoding: 'utf8' }).trim(),
   hardware: execFileSync('sysctl', ['-n', 'machdep.cpu.brand_string'], { encoding: 'utf8' }).trim(),
   selected, routes, rounds, warmup, samples, digests, dylibs,
-  clock: 'ms, virtual rAF tick, callback and explicit flush, then covering GPU completion in the same frame',
+  clock: 'ms, frozen virtual frame time, render and explicit flush, then covering GPU completion in the same frame',
   timingScope: 'CPU includes callback collection, scene input preparation and submission; presentation and allocation audits are off-clock. Browser cells wait for real rAF before starting each sample.',
   chromium: '77a6c69fa3d914688d149bfa4f427f9be4bcc1cb',
   dawn: '922930e3193753e58591f14a96ab116e5d630964',
@@ -141,11 +143,18 @@ const facePicture = [];
 const auditRows = [];
 const repeatRows = [];
 const unavailable = new Set();
+const unavailableControls = [];
+const threeWork = new Map();
 function mismatchStatus(row) {
   if (row.invalidCapture) return 'invalid-control';
   if (row.rgbaExact) return 'exact';
   const nodeVsChrome = row.left.includes('-dawn-') !== row.right.includes('-dawn-');
   const hasControl = [row.left, row.right].some(name => name === 'chrome-webgl' || name.startsWith('angle-dawn'));
+  if (isThreeScene(row.scene)) {
+    if ([row.left, row.right].some(name => name.startsWith('angle-dawn')))
+      return 'independent-renderer-delta';
+    if (row.nativeTolerance?.passed) return 'within-existing-native-tolerance';
+  }
   if (row.scene === 'animometer' && row.pixels <= 3 && row.alpha === 0 && Math.max(...row.max) <= 1)
     return 'known-animometer-rounding';
   if (row.scene.startsWith('aquarium')) {
@@ -171,7 +180,12 @@ function mismatchStatus(row) {
   return 'unexpected';
 }
 
-function cubeTolerance(row) {
+function nativeTolerance(row) {
+  if (isThreeScene(row.scene) && !row.invalidCapture &&
+      [row.left, row.right].includes('chrome-webgl') &&
+      ![row.left, row.right].some(name => name.startsWith('angle-dawn')))
+    return { rgbDeltaGreaterThan: 2, ratioMustBeBelow: 0.002,
+      passed: row.alpha === 0 && row.over2Ratio < 0.002 };
   if (row.scene !== 'cubemap' || row.invalidCapture || ![row.left, row.right].includes('chrome-webgl')) return null;
   const bothChrome = [row.left, row.right].every(name => name.startsWith('chrome-'));
   if (row.kind !== 'canvas-only' && !(bothChrome && row.kind === 'presented')) return null;
@@ -203,7 +217,8 @@ function checkCube(audit) {
 for (const scene of selected) {
   const aquarium = scene.startsWith('aquarium');
   const cubemap = scene === 'cubemap';
-  const additional = routes.includes('rust-dawn') && !aquarium && !cubemap
+  const three = isThreeScene(scene);
+  const additional = routes.includes('rust-dawn') && (scene.startsWith('animometer'))
     ? ['pending', 'rejected', 'ready'].map(policy => ({ route: 'rust-dawn', policy })) : [];
   const work = [];
   let common;
@@ -213,6 +228,14 @@ for (const scene of selected) {
     const metadata = { scene, route: label(c), mode: 'audit' };
     const audit = attempt(metadata, () => cell(scene, c, 'audit', stem));
     if (!audit) { unavailable.add(scene + ':' + label(c)); continue; }
+    if (scene === 'shapes-four' && c.route === 'angle-dawn' &&
+        audit.executionFailure?.includes('does not expose EXT_sRGB') &&
+        !audit.extensions?.includes('EXT_sRGB') && !audit.glError && !audit.errors?.length) {
+      unavailable.add(scene + ':' + label(c));
+      unavailableControls.push({ scene, route: label(c), reason: audit.executionFailure, extensions: audit.extensions });
+      write(join(output, 'unavailable-controls.json'), unavailableControls);
+      continue;
+    }
     const invalidCapture = Boolean(audit.runnerFailure || audit.glError || audit.startupGlError || audit.errors?.length || audit.pageErrors?.length);
     if (invalidCapture) {
       unavailable.add(scene + ':' + label(c));
@@ -220,6 +243,25 @@ for (const scene of selected) {
         `GL error ${audit.glError || audit.startupGlError}`);
     }
     if (!invalidCapture && cubemap) attempt(metadata, () => checkCube(audit));
+    if (!invalidCapture && three) attempt(metadata, () => {
+      assert.equal(audit.work.length, 1 + warmup + samples);
+      assert.deepEqual(audit.auditWork, audit.work.at(-1));
+      const [seconds, calls, triangles, lines, points] = audit.auditWork;
+      assert.equal(seconds, (warmup + samples) / 60);
+      if (scene === 'suzanne-3000') {
+        assert(calls > 2500 && calls <= 3000);
+        assert.deepEqual([triangles, lines, points], [calls * 967, 0, 0]);
+      } else if (scene === 'interactive-cubes') {
+        assert.deepEqual([calls, triangles, lines, points], [2000, 24000, 0, 0]);
+      } else {
+        const views = [[0, 0, 800, 600], [800, 0, 800, 600], [0, 600, 800, 600], [800, 600, 800, 600]];
+        assert.deepEqual(audit.views, { viewport: views, scissor: views });
+        assert(triangles > 0 && lines === 5236 && points === 5200);
+        if (warmup + samples === 150) assert.deepEqual([calls, triangles], [369, 34592]);
+      }
+      if (!threeWork.has(scene)) threeWork.set(scene, audit.work);
+      assert.deepEqual(audit.work, threeWork.get(scene));
+    });
     if (!invalidCapture && c.route === 'rust-dawn') attempt(metadata, () => {
         const stats = audit.stats;
         if (scene === 'animometer') {
@@ -230,6 +272,20 @@ for (const scene of selected) {
           if (!fused) assert(stats.uniform_upload_bytes > 5_000_000 && stats.uniform_upload_bytes <= 5_120_000);
           if (c.policy === 'pending') assert(stats.run_pending > 0);
           if (c.policy === 'rejected') assert(stats.run_rejected > 0);
+        } else if (three) {
+          const calls = audit.auditWork[1];
+          assert.equal(stats.logical_draws, calls);
+          if (scene === 'suzanne-3000' && c.policy === 'auto') {
+            assert.equal(stats.fused_rows, calls);
+            assert(stats.physical_draws <= 4);
+          } else {
+            assert.deepEqual([stats.fused_rows, stats.physical_draws], [0, calls]);
+          }
+          if (scene === 'shapes-four') assert.equal(stats.clear_scissored, 4);
+          for (const key of ['buffers', 'groups', 'pipelines', 'texture_allocations', 'geometry_upload_bytes'])
+            assert.equal(stats[key], 0, `Warm ${scene} ${key}`);
+          for (const key of ['retired_bytes', 'retired_texture_bytes', 'retired_views'])
+            assert.equal(audit.afterFence[key], 0, `After fence ${scene} ${key}`);
         } else if (cubemap) {
           assert.deepEqual([stats.logical_draws, stats.physical_draws, stats.fused_rows], [176, 176, 0]);
           assert.equal(stats.offscreen_draws, 150);
@@ -255,7 +311,7 @@ for (const scene of selected) {
         }
       return true;
     });
-    const workSignature = row => [row.tick, row.randomState, row.html, hash(JSON.stringify(row.ranges ?? [])), row.setters,
+    const workSignature = row => three ? [row.revision, row.work, row.views, row.assets] : [row.tick, row.randomState, row.html, hash(JSON.stringify(row.ranges ?? [])), row.setters,
       row.cubeWork?.draws, row.cubeWork?.clears];
     const signature = workSignature(audit);
     if (common) {
@@ -289,7 +345,7 @@ for (const scene of selected) {
       afterFlush: audit.afterFlush, afterFence: audit.afterFence, adapter: audit.adapter, rgba: audit.rgba,
       glError: audit.glError, startupGlError: audit.startupGlError, errors: audit.errors, runnerFailure: audit.runnerFailure,
       chromeVersion: audit.version, chromeAlternateProbe: audit.chromeAlternateProbe,
-      cubeWork: audit.cubeWork, cubeFaces: audit.cubeFaces });
+      cubeWork: audit.cubeWork, cubeFaces: audit.cubeFaces, work: audit.auditWork, views: audit.views });
   }
   for (const [i, a] of work.entries()) for (const b of work.slice(i + 1)) {
     const invalidCapture = a.invalidCapture || b.invalidCapture;
@@ -298,7 +354,7 @@ for (const scene of selected) {
       const left = label(a), right = label(b);
       const row = { scene, kind, left, right, invalidCapture, ...compare(join(folder, `${left}-${kind}.png`),
         join(folder, `${right}-${kind}.png`), join(folder, 'diff', `${left}-${right}-${kind}.png`)) };
-      row.nativeTolerance = cubeTolerance(row);
+      row.nativeTolerance = nativeTolerance(row);
       picture.push({ ...row, status: mismatchStatus(row) });
     }
     if ((aquarium || cubemap) && (!a.policy || !b.policy)) {
@@ -307,7 +363,7 @@ for (const scene of selected) {
       const leftKind = a.policy ? 'presented' : kind, rightKind = b.policy ? 'presented' : kind;
       const row = { scene, kind, left, right, invalidCapture, ...compare(join(folder, `${left}-${leftKind}.png`),
         join(folder, `${right}-${rightKind}.png`), join(folder, 'diff', `${left}-${right}-${kind}.png`)) };
-      row.nativeTolerance = cubeTolerance(row);
+      row.nativeTolerance = nativeTolerance(row);
       picture.push({ ...row, status: mismatchStatus(row) });
     }
     if (cubemap) for (const face of faceNames.filter(name =>
@@ -347,6 +403,7 @@ if (values.measure) {
           const row = cell(scene, c, 'measure', stem);
           assert.equal(row.cpu.length, samples);
           assert.equal(row.completed.length, samples);
+          if (isThreeScene(scene)) assert.deepEqual(row.work, threeWork.get(scene));
           return row;
         });
         if (!row) continue;

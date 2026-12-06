@@ -11,6 +11,8 @@ struct Sample {
 enum Event {
     Draw {
         artifact: u32,
+        mode: u32,
+        attributes: Vec<(u32, u32, bool, [f32; 4])>,
         first: u32,
         count: u32,
         offset: usize,
@@ -66,6 +68,18 @@ unsafe extern "C" fn draw(p: *mut c_void, d: *const RfDrawPlan) -> u32 {
         .unwrap_or_default();
     rec.events.push(Event::Draw {
         artifact: d.artifact,
+        mode: d.mode,
+        attributes: attrs
+            .iter()
+            .map(|a| {
+                (
+                    a.location,
+                    a.shader_type,
+                    a.buffer.handle.kind != 0,
+                    a.constant,
+                )
+            })
+            .collect(),
         first: d.first,
         count: d.count,
         offset: d.index_offset,
@@ -1481,7 +1495,7 @@ fn rejected_finish_fence_and_readback_loss_are_observable_once() {
 
 #[test]
 fn version_layout_negotiation_is_portable() {
-    assert_eq!(rf_native_abi_version(), 3);
+    assert_eq!(rf_native_abi_version(), 4);
     let count = unsafe { rf_native_layout(std::ptr::null_mut(), 0) };
     let mut layout = vec![0; count];
     assert_eq!(
@@ -1497,4 +1511,270 @@ fn version_layout_negotiation_is_portable() {
             mem::offset_of!(RfBytes, len) as u32
         ]
     );
+}
+
+#[test]
+fn vao_element_lifetime_and_index_extension_gate_reach_the_executor() {
+    let h = Harness::new(1);
+    h.scalar_program(42);
+    let n = RfValue::number;
+    let null = RfValue::default();
+    assert_eq!(h.op("supportsVertexArrayObjects", &[]).number, 1.0);
+    h.op("enableVertexArrayObjects", &[]);
+    let a = h.op("createVertexArrayOES", &[]);
+    let b = h.op("createVertexArrayOES", &[]);
+    assert_eq!(a.handle.kind, 8);
+    let elements = h.op("createBuffer", &[]);
+    for vao in [a, b] {
+        assert_eq!(h.op("bindVertexArrayOES", &[vao]).number, 1.0);
+        h.vertices(&[0; 32]);
+        h.op("bindBuffer", &[n(ELEMENT_ARRAY_BUFFER), elements]);
+    }
+    let indices = [0u32, 1, 2, 3].map(u32::to_ne_bytes).concat();
+    h.op(
+        "bufferData",
+        &[
+            n(ELEMENT_ARRAY_BUFFER),
+            RfValue::range(BYTES, &indices),
+            n(STATIC_DRAW),
+        ],
+    );
+    let draw = |ty| unsafe { rf_native_draw_elements(h.ctx, TRIANGLES, 3, ty, 0.0) };
+    assert_eq!(draw(0x1405), OK);
+    assert_eq!(h.error(), INVALID_ENUM);
+    h.op("enableElementIndexUint", &[]);
+    assert_eq!(draw(0x1405), OK);
+    assert_eq!(h.error(), 0);
+    h.op("deleteBuffer", &[elements]);
+    assert_eq!(
+        h.op("getBufferBinding", &[n(ELEMENT_ARRAY_BUFFER_BINDING)])
+            .tag,
+        NULL
+    );
+    h.op("bindVertexArrayOES", &[a]);
+    assert_eq!(
+        h.op("getBufferBinding", &[n(ELEMENT_ARRAY_BUFFER_BINDING)])
+            .handle,
+        elements.handle
+    );
+    assert_eq!(draw(0x1405), OK);
+    assert_eq!(draw(0x1403), OK);
+    assert_eq!(h.error(), 0);
+    let types = h
+        .rec
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Draw {
+                index_type, index, ..
+            } => {
+                assert_eq!(index, &indices);
+                Some(*index_type)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(types, [0x1405, 0x1405, 0x1403]);
+    h.op("deleteVertexArrayOES", &[a]);
+    assert_eq!(h.op("getParameter", &[n(0x85b5)]).tag, NULL);
+    assert_eq!(h.op("isVertexArrayOES", &[a]).number, 0.0);
+    assert_eq!(h.op("isVertexArrayOES", &[b]).number, 1.0);
+    h.op("bindVertexArrayOES", &[a]);
+    assert_eq!(h.error(), INVALID_OPERATION);
+    h.op("bindVertexArrayOES", &[null]);
+}
+
+#[test]
+fn all_gl_topologies_preserve_matrix_columns_and_generic_values() {
+    let h = Harness::new(1);
+    let n = RfValue::number;
+    let program = h.op("createProgram", &[]);
+    let matrix = RfVariable {
+        name: b"basis".as_slice().into(),
+        ty: 0x8b5b, // FLOAT_MAT3
+        size: 1,
+        location: 0,
+        ..Default::default()
+    };
+    h.commit_program_layout(
+        program,
+        42,
+        true,
+        &RfLayout {
+            attributes: &matrix,
+            attribute_count: 1,
+            uniforms: std::ptr::null(),
+            uniform_count: 0,
+            vertex_bytes: 0,
+            fragment_bytes: 0,
+            samplers: std::ptr::null(),
+            sampler_count: 0,
+        },
+    );
+    h.op("useProgram", &[program]);
+    h.vertices(&[0; 32]);
+    h.op("vertexAttrib3f", &[n(1), n(1), n(2), n(3)]);
+    h.op(
+        "vertexAttrib4fv",
+        &[n(2), RfValue::range(F32, &[4.0f32, 5.0, 6.0, 7.0])],
+    );
+    for mode in 0..=6 {
+        assert_eq!(unsafe { rf_native_draw_arrays(h.ctx, mode, 1, 3) }, OK);
+    }
+    let mut modes = Vec::new();
+    for event in &h.rec.events {
+        if let Event::Draw {
+            mode,
+            first,
+            count,
+            attributes,
+            ..
+        } = event
+        {
+            modes.push(*mode);
+            assert_eq!((*first, *count), (1, 3));
+            assert_eq!(
+                attributes,
+                &[
+                    (0, FLOAT_VEC3, true, [0.0, 0.0, 0.0, 1.0]),
+                    (1, FLOAT_VEC3, false, [1.0, 2.0, 3.0, 1.0]),
+                    (2, FLOAT_VEC3, false, [4.0, 5.0, 6.0, 7.0]),
+                ]
+            );
+        }
+    }
+    assert_eq!(modes, [0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(h.error(), 0);
+}
+
+#[test]
+fn matrix_spans_are_snapshotted_with_column_padding_and_transpose_validation() {
+    let h = Harness::new(1);
+    let program = h.op("createProgram", &[]);
+    let fields = [
+        RfVariable {
+            name: b"m".as_slice().into(),
+            ty: 0x8b5b,
+            size: 1,
+            vertex_offset: 0,
+            fragment_offset: u64::MAX,
+            matrix_stride: 16,
+            ..Default::default()
+        },
+        RfVariable {
+            name: b"n".as_slice().into(),
+            ty: 0x8b5c,
+            size: 1,
+            vertex_offset: 48,
+            fragment_offset: u64::MAX,
+            matrix_stride: 16,
+            ..Default::default()
+        },
+    ];
+    h.commit_program_layout(
+        program,
+        42,
+        true,
+        &RfLayout {
+            attributes: std::ptr::null(),
+            attribute_count: 0,
+            uniforms: fields.as_ptr(),
+            uniform_count: 2,
+            vertex_bytes: 112,
+            fragment_bytes: 0,
+            samplers: std::ptr::null(),
+            sampler_count: 0,
+        },
+    );
+    h.op("useProgram", &[program]);
+    let location = |name: u8| {
+        h.op(
+            "getUniformLocation",
+            &[program, RfValue::range(UTF16, &[u16::from(name)])],
+        )
+        .handle
+    };
+    let mut mat3 = std::array::from_fn::<_, 9, _>(|i| (i + 1) as f32);
+    let mut mat4 = std::array::from_fn::<_, 20, _>(|i| i as f32 - 1.0);
+    unsafe {
+        assert_eq!(
+            rf_native_uniform_matrix3fv(h.ctx, location(b'm'), 0, mat3.as_ptr(), 9),
+            OK
+        );
+        assert_eq!(
+            rf_native_uniform_matrix4fv(h.ctx, location(b'n'), 0, mat4[2..18].as_ptr(), 16),
+            OK
+        );
+        assert_eq!(
+            rf_native_uniform_matrix4fv(h.ctx, location(b'n'), 1, mat4[0..16].as_ptr(), 16),
+            OK
+        );
+    }
+    assert_eq!(h.error(), INVALID_VALUE);
+    assert_eq!(mat3[0], 1.0);
+    assert_eq!(mat4[2], 1.0);
+    mat3.fill(-1.0);
+    mat4.fill(-1.0);
+    assert_eq!(h.array(0, 3), OK);
+    let vertex = h
+        .rec
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::Draw { vertex, .. } => Some(vertex),
+            _ => None,
+        })
+        .unwrap();
+    let words = vertex
+        .chunks_exact(4)
+        .map(|bytes| f32::from_ne_bytes(bytes.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        &words[..12],
+        &[1., 2., 3., 0., 4., 5., 6., 0., 7., 8., 9., 0.]
+    );
+    assert_eq!(
+        &words[12..],
+        &(1..=16).map(|i| i as f32).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn native_extension_and_query_dispatch_uses_core_state() {
+    let h = Harness::new(1);
+    let n = RfValue::number;
+    for name in [
+        "supportsShaderExtensions",
+        "supportsElementIndexUint",
+        "supportsBlendMinmax",
+        "supportsSrgbTextures",
+        "supportsFloatTextures",
+    ] {
+        assert_eq!(h.op(name, &[]).number, 1.0, "{name}");
+    }
+    assert_eq!(h.op("supportsFloatLinearTextures", &[]).number, 0.0);
+    assert_eq!(h.render("enableFloatLinearTextures", &[]).0, UNSUPPORTED);
+    assert_eq!(h.op("getParameter", &[n(0x8b8b)]).tag, NULL);
+    assert_eq!(h.error(), INVALID_ENUM);
+    h.op("enableShaderExtension", &[n(7)]);
+    assert_eq!(h.op("getParameter", &[n(0x8b8b)]).number, 0x1100 as f64);
+    h.op("enableBlendMinmax", &[]);
+    h.op("blendEquation", &[n(0x8008)]);
+    assert_eq!(h.op("getParameter", &[n(0x8009)]).number, 0x8008 as f64);
+    h.op("viewport", &[n(1), n(2), n(4), n(5)]);
+    h.op("scissor", &[n(3), n(4), n(5), n(6)]);
+    for pname in [0x0ba2, 0x0c10] {
+        let reply = h.op("getParameter", &[n(pname)]);
+        assert_eq!((reply.tag, reply.len), (I32, 4));
+    }
+    let precision = h.op("getShaderPrecisionFormat", &[n(VERTEX_SHADER), n(0x8df2)]);
+    assert_eq!(precision.tag, PRECISION);
+    let shader = h.op("createShader", &[n(VERTEX_SHADER)]);
+    assert_eq!(h.op("getShaderInfoLog", &[shader]).len, 0);
+    let (program, _) = h.scalar_program(42);
+    assert_eq!(
+        h.op("getProgramInfoLog", &[program]).len,
+        "recorded link".len()
+    );
+    assert_eq!(h.error(), 0);
 }

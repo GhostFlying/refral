@@ -46,6 +46,11 @@ it('keeps layout sizes separate from intrinsic canvas and locks WebGL1 acquisiti
   expect(canvas.getContext('webgl')).toBe(gl);
   expect(acquireContext).toHaveBeenCalledExactlyOnceWith(canvas, { alpha: false, antialias: false });
   expect(() => canvas.getContext('2d')).toThrow('Fixture canvas does not support');
+  canvas.setAttribute('WIDTH', '512');
+  canvas.height = 256;
+  expect([canvas.width, canvas.height, canvas.getAttribute('height')]).toEqual([512, 256, '256']);
+  canvas.removeAttribute('Height');
+  expect([canvas.height, canvas.clientHeight]).toEqual([150, 600]);
 });
 
 it('resolves same-origin sibling dependencies but rejects requests outside the fixture', () => {

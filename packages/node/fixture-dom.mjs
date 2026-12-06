@@ -178,10 +178,26 @@ class FixtureElement extends FixtureNode {
 
 class FixtureCanvas extends FixtureElement {
   #gl;
-  get width() { return this.hasAttribute('width') ? Number(this.getAttribute('width')) : 300; }
+  #width = 300;
+  #height = 150;
+  // The runtime reads both surface dimensions on every draw. Reflect them on
+  // attribute mutation so timed draws don't reparse unchanged attribute text.
+  get width() { return this.#width; }
   set width(value) { this.setAttribute('width', value); }
-  get height() { return this.hasAttribute('height') ? Number(this.getAttribute('height')) : 150; }
+  get height() { return this.#height; }
   set height(value) { this.setAttribute('height', value); }
+  setAttribute(name, value) {
+    const key = name.toLowerCase();
+    super.setAttribute(key, value);
+    if (key === 'width') this.#width = Number(this.attributes.get(key));
+    if (key === 'height') this.#height = Number(this.attributes.get(key));
+  }
+  removeAttribute(name) {
+    const key = name.toLowerCase();
+    super.removeAttribute(key);
+    if (key === 'width') this.#width = 300;
+    if (key === 'height') this.#height = 150;
+  }
   dimension(name) { return super.dimension(name) || this[name]; }
   getContext(kind, attributes) {
     if (kind === 'webgl2') return null;

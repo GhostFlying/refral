@@ -791,18 +791,25 @@ NODE_MODULE_INIT() {
     prototype->Set(Key(isolate, name),
                    FunctionTemplate::New(isolate, callback, data, signature));
   };
+  // Leave the original hot callbacks on the compact instance template. The
+  // larger texture and state surface can share slots on the prototype.
+  auto extended_method = [&](const char* name, FunctionCallback callback) {
+    type->PrototypeTemplate()->Set(
+        Key(isolate, name),
+        FunctionTemplate::New(isolate, callback, data, signature));
+  };
   method("invoke", Invoke);
   method("commit", Commit);
   method("releaseArtifact", Release);
   method("uniform1f", Uniform1f);
-  method("uniform1i", Uniform1i);
+  extended_method("uniform1i", Uniform1i);
   method("uniform3fv", Uniform3fv);
-  method("uniform4fv", Uniform4<false>);
-  method("uniformMatrix4fv", Uniform4<true>);
-  method("bufferSubData", BufferSubData);
-  method("texImage2D", TexturePixels<false>);
-  method("texSubImage2D", TexturePixels<true>);
-#define RF_REGISTER_OP(name) method(#name, InvokeNormalized<kOp_##name>);
+  extended_method("uniform4fv", Uniform4<false>);
+  extended_method("uniformMatrix4fv", Uniform4<true>);
+  extended_method("bufferSubData", BufferSubData);
+  extended_method("texImage2D", TexturePixels<false>);
+  extended_method("texSubImage2D", TexturePixels<true>);
+#define RF_REGISTER_OP(name) extended_method(#name, InvokeNormalized<kOp_##name>);
   RF_NORMALIZED_OPERATIONS(RF_REGISTER_OP)
 #undef RF_REGISTER_OP
 #undef RF_NORMALIZED_OPERATIONS

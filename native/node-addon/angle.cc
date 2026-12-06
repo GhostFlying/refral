@@ -10,11 +10,14 @@
 #include <node.h>
 #include <v8.h>
 
+#include <algorithm>
+#include <array>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 #include "device.h"
 
@@ -46,23 +49,33 @@ struct Procs {
   PROC(glGetBooleanv);
   PROC(glGetFloatv);
   PROC(glRequestExtensionANGLE);
+  PROC(glDebugMessageCallbackKHR);
   PROC(glGenTextures);
   PROC(glDeleteTextures);
+  PROC(glIsTexture);
   PROC(glActiveTexture);
   PROC(glBindTexture);
   PROC(glTexImage2D);
   PROC(glTexImage2DRobustANGLE);
   PROC(glTexSubImage2DRobustANGLE);
+  PROC(glCopyTexImage2D);
+  PROC(glCopyTexSubImage2D);
   PROC(glTexParameteri);
   PROC(glGenerateMipmap);
   PROC(glPixelStorei);
   PROC(glGenFramebuffers);
+  PROC(glDeleteFramebuffers);
+  PROC(glIsFramebuffer);
   PROC(glBindFramebuffer);
   PROC(glFramebufferTexture2D);
   PROC(glCheckFramebufferStatus);
+  PROC(glGetFramebufferAttachmentParameteriv);
   PROC(glGenRenderbuffers);
+  PROC(glDeleteRenderbuffers);
+  PROC(glIsRenderbuffer);
   PROC(glBindRenderbuffer);
   PROC(glRenderbufferStorage);
+  PROC(glGetRenderbufferParameteriv);
   PROC(glFramebufferRenderbuffer);
   PROC(glCreateShader);
   PROC(glShaderSource);
@@ -100,12 +113,20 @@ struct Procs {
   PROC(glDrawElements);
   PROC(glClearColor);
   PROC(glClearDepthf);
+  PROC(glClearStencil);
   PROC(glClear);
   PROC(glEnable);
   PROC(glDisable);
+  PROC(glIsEnabled);
   PROC(glDepthMask);
   PROC(glDepthFunc);
   PROC(glDepthRangef);
+  PROC(glStencilFunc);
+  PROC(glStencilFuncSeparate);
+  PROC(glStencilMask);
+  PROC(glStencilMaskSeparate);
+  PROC(glStencilOp);
+  PROC(glStencilOpSeparate);
   PROC(glBlendFunc);
   PROC(glBlendFuncSeparate);
   PROC(glBlendEquation);
@@ -119,8 +140,19 @@ struct Procs {
   PROC(glFlush);
   PROC(glFinish);
   PROC(glReadPixels);
+  PROC(glReadPixelsRobustANGLE);
 };
 #undef PROC
+
+// GLES2 exposes this WebGL attachment through ANGLE's WebGL context, but
+// the enum declaration itself is in the GLES3 header.
+constexpr GLenum kDepthStencilAttachment = 0x821a;
+
+std::string Hex(GLenum error) {
+  std::ostringstream text;
+  text << "0x" << std::hex << error;
+  return text.str();
+}
 
 struct Angle;
 struct Environment {
@@ -140,18 +172,75 @@ struct Angle {
   EGLContext context = EGL_NO_CONTEXT;
   bool initialized = false;
   bool audit;
-  bool alpha, has_depth;
+  bool alpha, has_depth, has_stencil;
   std::unordered_set<std::string> extensions, requestable;
   GLuint target = 0, color = 0, depth = 0;
+  GLuint framebuffer = 0;
+  std::unordered_set<GLuint> framebuffers;
+  std::array<GLboolean, 4> color_mask{GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
+  std::vector<GLenum> pending_errors;
+  std::vector<std::string> gl_diagnostics;
   uint32_t width, height;
   uint64_t draws = 0;
   std::string renderer;
   Global<Object> js;
 
   Angle(Environment& e, uint32_t w, uint32_t h, bool audit,
-        bool alpha, bool depth)
+        bool alpha, bool depth, bool stencil)
       : env(e), gl(*e.gl), audit(audit), alpha(alpha), has_depth(depth),
-        width(w), height(h) {}
+        has_stencil(stencil), width(w), height(h) {}
+  void RecordError(GLenum error, const char* operation) {
+    if (std::find(pending_errors.begin(), pending_errors.end(), error) ==
+        pending_errors.end()) {
+      pending_errors.push_back(error);
+    }
+    if (audit) {
+      gl_diagnostics.push_back(std::string(operation) + ": " + Hex(error));
+    }
+  }
+  GLenum GetError() {
+    if (pending_errors.empty()) return gl.glGetError();
+    const auto result = pending_errors.front();
+    pending_errors.erase(pending_errors.begin());
+    return result;
+  }
+  static void GL_APIENTRY DebugError(GLenum, GLenum type, GLuint id, GLenum,
+                                    GLsizei length, const GLchar* message,
+                                    const void* user) noexcept {
+    if (type != GL_DEBUG_TYPE_ERROR_KHR) return;
+    try {
+      auto* angle = const_cast<Angle*>(static_cast<const Angle*>(user));
+      angle->gl_diagnostics.emplace_back("ANGLE GL " + Hex(id) + ": " +
+                                         std::string(message, length));
+    } catch (...) {
+      // A GL diagnostic must not throw through ANGLE's callback boundary.
+    }
+  }
+  void ApplyColorMask() const {
+    gl.glColorMask(color_mask[0], color_mask[1], color_mask[2],
+                   (alpha || framebuffer) && color_mask[3]);
+  }
+  void BindFramebuffer(GLuint id) {
+    const bool changes_alpha_policy =
+        !alpha && ((framebuffer == 0) != (id == 0));
+    gl.glBindFramebuffer(GL_FRAMEBUFFER, id ? id : target);
+    framebuffer = id;
+    if (changes_alpha_policy && color_mask[3]) ApplyColorMask();
+  }
+  bool UseUserFramebuffer(GLenum binding, const char* operation) {
+    if (binding != GL_FRAMEBUFFER) {
+      RecordError(GL_INVALID_ENUM, operation);
+    } else if (!framebuffer) {
+      RecordError(GL_INVALID_OPERATION, operation);
+    } else {
+      return true;
+    }
+    return false;
+  }
+  void CheckGl(const char* operation) const {
+    if (const auto error = gl.glGetError(); error != GL_NO_ERROR)
+      throw std::runtime_error(std::string(operation) + " returned " + Hex(error));
+  }
   std::unordered_set<std::string> Extensions(GLenum pname) {
     const auto* value = reinterpret_cast<const char*>(gl.glGetString(pname));
     std::istringstream words(value ? value : "");
@@ -217,35 +306,51 @@ struct Angle {
       requestable = Extensions(GL_REQUESTABLE_EXTENSIONS_ANGLE);
     if (!EnableExtension("GL_ANGLE_robust_client_memory"))
       throw std::runtime_error("ANGLE control needs robust client-memory texture uploads");
+    if (audit && EnableExtension("GL_KHR_debug")) {
+      gl.glEnable(GL_DEBUG_OUTPUT_KHR);
+      gl.glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS_KHR);
+      gl.glDebugMessageCallbackKHR(DebugError, this);
+    }
 
     gl.glGenTextures(1, &color);
     gl.glBindTexture(GL_TEXTURE_2D, color);
     gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA,
                     GL_UNSIGNED_BYTE, nullptr);
+    CheckGl("glTexImage2D(default color)");
     gl.glGenFramebuffers(1, &target);
     gl.glBindFramebuffer(GL_FRAMEBUFFER, target);
     gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                               GL_TEXTURE_2D, color, 0);
-    if (has_depth) {
+    CheckGl("glFramebufferTexture2D(default color)");
+    if (has_depth || has_stencil) {
       gl.glGenRenderbuffers(1, &depth);
       gl.glBindRenderbuffer(GL_RENDERBUFFER, depth);
-      const auto format = EnableExtension("GL_OES_depth24") ?
-          GL_DEPTH_COMPONENT24_OES : GL_DEPTH_COMPONENT16;
+      const GLenum format = has_stencil
+          ? (has_depth ? GL_DEPTH_STENCIL_OES : GL_STENCIL_INDEX8)
+          : (EnableExtension("GL_OES_depth24") ? GL_DEPTH_COMPONENT24_OES
+                                               : GL_DEPTH_COMPONENT16);
+      const GLenum attachment = has_stencil
+          ? (has_depth ? kDepthStencilAttachment : GL_STENCIL_ATTACHMENT)
+          : GL_DEPTH_ATTACHMENT;
       gl.glRenderbufferStorage(GL_RENDERBUFFER, format, width, height);
-      gl.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
-                                   GL_RENDERBUFFER, depth);
+      CheckGl("glRenderbufferStorage(default depth/stencil)");
+      gl.glFramebufferRenderbuffer(GL_FRAMEBUFFER, attachment, GL_RENDERBUFFER,
+                                   depth);
+      CheckGl("glFramebufferRenderbuffer(default depth/stencil)");
     }
-    if (gl.glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
-      throw std::runtime_error("ANGLE/Dawn default target incomplete");
+    const GLenum status = gl.glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_COMPLETE) {
+      throw std::runtime_error("glCheckFramebufferStatus(default) returned " +
+                               Hex(status));
+    }
     gl.glBindTexture(GL_TEXTURE_2D, 0);
     gl.glBindRenderbuffer(GL_RENDERBUFFER, 0);
     gl.glViewport(0, 0, width, height);
     gl.glClearColor(0, 0, 0, alpha ? 0 : 1);
-    gl.glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    gl.glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
     gl.glClearColor(0, 0, 0, 0);
-    if (!alpha) gl.glColorMask(true, true, true, false);
-    if (gl.glGetError() != GL_NO_ERROR)
-      throw std::runtime_error("ANGLE/Dawn target initialization error");
+    if (!alpha) ApplyColorMask();
+    CheckGl("glClear(default framebuffer initialization)");
   }
   void Use() {
     if (context == EGL_NO_CONTEXT)
@@ -335,13 +440,30 @@ enum Op {
   kUniformMatrix4fv,
   kCreateTexture,
   kDeleteTexture,
+  kIsTexture,
   kBindTexture,
   kActiveTexture,
   kTexImage2D,
   kTexSubImage2D,
   kTexParameteri,
   kGenerateMipmap,
+  kCopyTexImage2D,
+  kCopyTexSubImage2D,
   kPixelStorei,
+  kCreateFramebuffer,
+  kBindFramebuffer,
+  kDeleteFramebuffer,
+  kIsFramebuffer,
+  kFramebufferTexture2D,
+  kFramebufferRenderbuffer,
+  kFramebufferStatus,
+  kFramebufferAttachmentParameter,
+  kCreateRenderbuffer,
+  kBindRenderbuffer,
+  kDeleteRenderbuffer,
+  kIsRenderbuffer,
+  kRenderbufferStorage,
+  kRenderbufferParameter,
   kGetActiveAttrib,
   kGetActiveUniform,
   kCheckExtension,
@@ -349,12 +471,21 @@ enum Op {
   kDrawElements,
   kClearColor,
   kClearDepth,
+  kClearStencil,
   kClear,
   kEnable,
   kDisable,
+  kIsEnabled,
+  kIsContextLost,
   kDepthMask,
   kDepthFunc,
   kDepthRange,
+  kStencilFunc,
+  kStencilFuncSeparate,
+  kStencilMask,
+  kStencilMaskSeparate,
+  kStencilOp,
+  kStencilOpSeparate,
   kBlendFunc,
   kBlendFuncSeparate,
   kBlendEquation,
@@ -368,6 +499,7 @@ enum Op {
   kFlush,
   kFinish,
   kRead,
+  kReadPixels,
   kGetError,
   kGetParameter,
   kRenderer,
@@ -564,13 +696,24 @@ void Dispatch(const Call& args) {
         break;
       }
       case kDeleteTexture: {
-        GLuint id = name(0);
-        gl.glDeleteTextures(1, &id);
+        const GLuint id = name(0);
+        if (id != a->color) gl.glDeleteTextures(1, &id);
         break;
       }
-      case kBindTexture:
-        gl.glBindTexture(num(0), name(1));
+      case kIsTexture: {
+        const GLuint id = name(0);
+        value.Set(id != a->color && gl.glIsTexture(id));
         break;
+      }
+      case kBindTexture: {
+        const GLuint id = name(1);
+        if (id == a->color) {
+          a->RecordError(GL_INVALID_OPERATION, "glBindTexture");
+        } else {
+          gl.glBindTexture(num(0), id);
+        }
+        break;
+      }
       case kActiveTexture:
         gl.glActiveTexture(num(0));
         break;
@@ -605,9 +748,138 @@ void Dispatch(const Call& args) {
       case kGenerateMipmap:
         gl.glGenerateMipmap(num(0));
         break;
+      case kCopyTexImage2D:
+        gl.glCopyTexImage2D(num(0), num(1), num(2), num(3), num(4), num(5),
+                            num(6), num(7));
+        break;
+      case kCopyTexSubImage2D:
+        gl.glCopyTexSubImage2D(num(0), num(1), num(2), num(3), num(4), num(5),
+                               num(6), num(7));
+        break;
       case kPixelStorei:
         gl.glPixelStorei(num(0), num(1));
         break;
+      case kCreateFramebuffer: {
+        GLuint id = 0;
+        gl.glGenFramebuffers(1, &id);
+        if (id) {
+          a->framebuffers.insert(id);
+          value.Set(id);
+        } else {
+          value.SetNull();
+        }
+        break;
+      }
+      case kBindFramebuffer: {
+        const GLuint id = name(1);
+        if (num(0) != GL_FRAMEBUFFER) {
+          a->RecordError(GL_INVALID_ENUM, "glBindFramebuffer");
+        } else if (id && !a->framebuffers.contains(id)) {
+          a->RecordError(GL_INVALID_OPERATION, "glBindFramebuffer");
+        } else {
+          a->BindFramebuffer(id);
+        }
+        break;
+      }
+      case kDeleteFramebuffer: {
+        const GLuint id = name(0);
+        if (a->framebuffers.erase(id)) {
+          gl.glDeleteFramebuffers(1, &id);
+          if (a->framebuffer == id) a->BindFramebuffer(0);
+        }
+        break;
+      }
+      case kIsFramebuffer: {
+        const GLuint id = name(0);
+        value.Set(a->framebuffers.contains(id) && gl.glIsFramebuffer(id));
+        break;
+      }
+      case kFramebufferTexture2D: {
+        const GLuint id = name(3);
+        if (id == a->color) {
+          a->RecordError(GL_INVALID_OPERATION, "glFramebufferTexture2D");
+        } else if (a->UseUserFramebuffer(num(0), "glFramebufferTexture2D")) {
+          gl.glFramebufferTexture2D(GL_FRAMEBUFFER, num(1), num(2), id, num(4));
+        }
+        break;
+      }
+      case kFramebufferRenderbuffer: {
+        const GLuint id = name(3);
+        if (id && id == a->depth) {
+          a->RecordError(GL_INVALID_OPERATION, "glFramebufferRenderbuffer");
+        } else if (a->UseUserFramebuffer(num(0), "glFramebufferRenderbuffer")) {
+          gl.glFramebufferRenderbuffer(GL_FRAMEBUFFER, num(1), num(2), id);
+        }
+        break;
+      }
+      case kFramebufferStatus:
+        value.Set(gl.glCheckFramebufferStatus(num(0)));
+        break;
+      case kFramebufferAttachmentParameter: {
+        if (!a->UseUserFramebuffer(num(0),
+                                   "glGetFramebufferAttachmentParameteriv")) {
+          value.SetNull();
+          break;
+        }
+        const GLenum pname = num(2);
+        GLint result = -1;
+        gl.glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, num(1), pname,
+                                                 &result);
+        if (result == -1 ||
+            (pname == GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME && !result)) {
+          value.SetNull();
+        } else {
+          value.Set(result);
+        }
+        break;
+      }
+      case kCreateRenderbuffer: {
+        GLuint id = 0;
+        gl.glGenRenderbuffers(1, &id);
+        if (id) {
+          value.Set(id);
+        } else {
+          value.SetNull();
+        }
+        break;
+      }
+      case kBindRenderbuffer: {
+        const GLuint id = name(1);
+        if (id && id == a->depth) {
+          a->RecordError(GL_INVALID_OPERATION, "glBindRenderbuffer");
+        } else {
+          gl.glBindRenderbuffer(num(0), id);
+        }
+        break;
+      }
+      case kDeleteRenderbuffer: {
+        const GLuint id = name(0);
+        if (id != a->depth) gl.glDeleteRenderbuffers(1, &id);
+        break;
+      }
+      case kIsRenderbuffer: {
+        const GLuint id = name(0);
+        value.Set(id != a->depth && gl.glIsRenderbuffer(id));
+        break;
+      }
+      case kRenderbufferStorage:
+        gl.glRenderbufferStorage(num(0), num(1), num(2), num(3));
+        break;
+      case kRenderbufferParameter: {
+        const GLenum pname = num(1);
+        GLint result = -1;
+        gl.glGetRenderbufferParameteriv(num(0), pname, &result);
+        if (pname == GL_RENDERBUFFER_INTERNAL_FORMAT &&
+            result == GL_DEPTH24_STENCIL8_OES) {
+          result = GL_DEPTH_STENCIL_OES;
+        }
+        if (result == -1) {
+          value.SetNull();
+        } else {
+          value.Set(result);
+        }
+        break;
+      }
       case kGetActiveAttrib:
       case kGetActiveUniform: {
         const auto program = name(0);
@@ -645,6 +917,8 @@ void Dispatch(const Call& args) {
           available = a->EnableExtension("GL_OES_texture_float");
         else if (name == "oes_texture_float_linear")
           available = a->EnableExtension("GL_OES_texture_float_linear");
+        else if (name == "oes_fbo_render_mipmap")
+          available = a->EnableExtension("GL_OES_fbo_render_mipmap");
         value.Set(available);
         break;
       }
@@ -660,14 +934,27 @@ void Dispatch(const Call& args) {
         gl.glClearColor(num(0), num(1), num(2), num(3));
         break;
       case kClearDepth: gl.glClearDepthf(num(0)); break;
+      case kClearStencil: gl.glClearStencil(num(0)); break;
       case kClear:
         gl.glClear(num(0));
         break;
       case kEnable: gl.glEnable(num(0)); break;
       case kDisable: gl.glDisable(num(0)); break;
+      case kIsEnabled: value.Set(gl.glIsEnabled(num(0)) != GL_FALSE); break;
+      case kIsContextLost: value.Set(a->device.Lost()); break;
       case kDepthMask: gl.glDepthMask(flag(0)); break;
       case kDepthFunc: gl.glDepthFunc(num(0)); break;
       case kDepthRange: gl.glDepthRangef(num(0), num(1)); break;
+      case kStencilFunc: gl.glStencilFunc(num(0), num(1), num(2)); break;
+      case kStencilFuncSeparate:
+        gl.glStencilFuncSeparate(num(0), num(1), num(2), num(3));
+        break;
+      case kStencilMask: gl.glStencilMask(num(0)); break;
+      case kStencilMaskSeparate: gl.glStencilMaskSeparate(num(0), num(1)); break;
+      case kStencilOp: gl.glStencilOp(num(0), num(1), num(2)); break;
+      case kStencilOpSeparate:
+        gl.glStencilOpSeparate(num(0), num(1), num(2), num(3));
+        break;
       case kBlendFunc: gl.glBlendFunc(num(0), num(1)); break;
       case kBlendFuncSeparate: gl.glBlendFuncSeparate(num(0), num(1), num(2), num(3)); break;
       case kBlendEquation: gl.glBlendEquation(num(0)); break;
@@ -675,7 +962,10 @@ void Dispatch(const Call& args) {
       case kBlendColor: gl.glBlendColor(num(0), num(1), num(2), num(3)); break;
       case kCullFace: gl.glCullFace(num(0)); break;
       case kFrontFace: gl.glFrontFace(num(0)); break;
-      case kColorMask: gl.glColorMask(flag(0), flag(1), flag(2), a->alpha && flag(3)); break;
+      case kColorMask:
+        for (int j = 0; j < 4; ++j) a->color_mask[j] = flag(j);
+        a->ApplyColorMask();
+        break;
       case kScissor: gl.glScissor(num(0), num(1), num(2), num(3)); break;
       case kViewport:
         gl.glViewport(num(0), num(1), num(2), num(3));
@@ -687,12 +977,32 @@ void Dispatch(const Call& args) {
         gl.glFinish();
         break;
       case kGetError:
-        value.Set(gl.glGetError());
+        value.Set(a->GetError());
         break;
       case kGetParameter: {
         const auto param = GLenum(num(0));
-        if (param == GL_VENDOR || param == GL_RENDERER || param == GL_VERSION ||
-            param == GL_SHADING_LANGUAGE_VERSION) {
+        if (param == GL_FRAMEBUFFER_BINDING) {
+          if (a->framebuffer) value.Set(a->framebuffer);
+          else value.SetNull();
+        } else if (param == GL_RENDERBUFFER_BINDING ||
+                   param == GL_TEXTURE_BINDING_2D ||
+                   param == GL_TEXTURE_BINDING_CUBE_MAP) {
+          GLint result = 0;
+          gl.glGetIntegerv(param, &result);
+          if (!result || (param == GL_RENDERBUFFER_BINDING &&
+                          GLuint(result) == a->depth) ||
+              (param == GL_TEXTURE_BINDING_2D && GLuint(result) == a->color)) {
+            value.SetNull();
+          } else {
+            value.Set(result);
+          }
+        } else if (!a->framebuffer &&
+                   ((param == GL_ALPHA_BITS && !a->alpha) ||
+                    (param == GL_DEPTH_BITS && !a->has_depth) ||
+                    (param == GL_STENCIL_BITS && !a->has_stencil))) {
+          value.Set(0);
+        } else if (param == GL_VENDOR || param == GL_RENDERER ||
+                   param == GL_VERSION || param == GL_SHADING_LANGUAGE_VERSION) {
           const auto* s = gl.glGetString(param);
           if (s)
             value.Set(Text(i, reinterpret_cast<const char*>(s)));
@@ -700,18 +1010,24 @@ void Dispatch(const Call& args) {
             value.SetNull();
         } else if (param == GL_DEPTH_WRITEMASK || param == GL_BLEND ||
                    param == GL_CULL_FACE || param == GL_DEPTH_TEST ||
-                   param == GL_SCISSOR_TEST) {
+                   param == GL_SCISSOR_TEST || param == GL_STENCIL_TEST) {
           GLboolean result = GL_FALSE;
           gl.glGetBooleanv(param, &result);
           value.Set(result != GL_FALSE);
         } else if (param == GL_COLOR_WRITEMASK) {
-          GLboolean mask[4]{};
-          gl.glGetBooleanv(param, mask);
           auto result = Array::New(i, 4);
-          for (size_t j = 0; j < 4; ++j)
-            if (!result->CreateDataProperty(i->GetCurrentContext(), j,
-                                            Boolean::New(i, mask[j])).FromMaybe(false))
+          for (size_t j = 0; j < 4; ++j) {
+            if (!result
+                     ->CreateDataProperty(i->GetCurrentContext(), j,
+                                          Boolean::New(i, a->color_mask[j]))
+                     .FromMaybe(false)) {
               throw std::runtime_error("ANGLE color mask result failed");
+            }
+          }
+          value.Set(result);
+        } else if (param == GL_DEPTH_CLEAR_VALUE) {
+          GLfloat result = 0;
+          gl.glGetFloatv(param, &result);
           value.Set(result);
         } else if (param == GL_DEPTH_RANGE || param == GL_BLEND_COLOR ||
                    param == GL_COLOR_CLEAR_VALUE) {
@@ -742,13 +1058,49 @@ void Dispatch(const Call& args) {
           throw std::invalid_argument(
               "ANGLE read region is outside the target");
         auto out = ArrayBuffer::New(i, size_t(w) * h * 4);
+        // The fixture's canvas capture reads the logical default without
+        // changing the current user framebuffer or its mask.
+        if (a->framebuffer) gl.glBindFramebuffer(GL_FRAMEBUFFER, a->target);
         GLint pack = 4;
         gl.glGetIntegerv(GL_PACK_ALIGNMENT, &pack);
         gl.glPixelStorei(GL_PACK_ALIGNMENT, 1);
         gl.glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE,
                         out->GetBackingStore()->Data());
         gl.glPixelStorei(GL_PACK_ALIGNMENT, pack);
+        if (a->framebuffer) {
+          gl.glBindFramebuffer(GL_FRAMEBUFFER, a->framebuffer);
+        }
         value.Set(Uint8Array::New(out, 0, size_t(w) * h * 4));
+        break;
+      }
+      case kReadPixels: {
+        if (args[6]->IsNullOrUndefined()) {
+          a->RecordError(GL_INVALID_VALUE, "glReadPixels");
+          break;
+        }
+        const auto pixels = buffer(6);
+        auto array = pixels->Buffer();
+        const auto storage = array->GetBackingStore();
+        if (array->WasDetached() || storage->IsResizableByUserJavaScript()) {
+          throw std::invalid_argument("invalid ANGLE readPixels destination");
+        }
+        if ((!args[6]->IsUint8Array() && !args[6]->IsUint8ClampedArray()) ||
+            pixels->ByteLength() > INT32_MAX) {
+          a->RecordError(GL_INVALID_OPERATION, "glReadPixels");
+          break;
+        }
+        auto x = args[0]->Int32Value(i->GetCurrentContext());
+        auto y = args[1]->Int32Value(i->GetCurrentContext());
+        auto w = args[2]->Int32Value(i->GetCurrentContext());
+        auto h = args[3]->Int32Value(i->GetCurrentContext());
+        if (x.IsNothing() || y.IsNothing() || w.IsNothing() || h.IsNothing()) {
+          return;
+        }
+        auto* data = static_cast<uint8_t*>(storage->Data());
+        gl.glReadPixelsRobustANGLE(x.FromJust(), y.FromJust(), w.FromJust(),
+                                  h.FromJust(), num(4), num(5),
+                                  pixels->ByteLength(), nullptr, nullptr, nullptr,
+                                  data ? data + pixels->ByteOffset() : nullptr);
         break;
       }
       case kRenderer:
@@ -756,6 +1108,8 @@ void Dispatch(const Call& args) {
         break;
       case kDiagnostics: {
         auto errors = a->device.Errors();
+        errors.insert(errors.end(), a->gl_diagnostics.begin(),
+                      a->gl_diagnostics.end());
         auto array = Array::New(i, errors.size());
         for (uint32_t j = 0; j < errors.size(); ++j)
           if (!array
@@ -802,9 +1156,11 @@ void Create(const Call& args) {
     if (!w || !h || w > 8192 || h > 8192)
       throw std::invalid_argument("invalid ANGLE target dimensions");
     if (!env->gl) env->gl = std::make_unique<Procs>();
-    auto angle = std::make_unique<Angle>(*env, w, h, args[2]->BooleanValue(i),
-                                        args[3]->IsUndefined() || args[3]->BooleanValue(i),
-                                        args[4]->IsUndefined() || args[4]->BooleanValue(i));
+    auto angle = std::make_unique<Angle>(
+        *env, w, h, args[2]->BooleanValue(i),
+        args[3]->IsUndefined() || args[3]->BooleanValue(i),
+        args[4]->IsUndefined() || args[4]->BooleanValue(i),
+        args[5]->BooleanValue(i));
     angle->Init();
     Local<Object> object;
     if (!env->type.Get(i)
@@ -905,6 +1261,40 @@ NODE_MODULE_INIT() {
       {"dispose", kDispose}};
   for (const auto& [name, op] : methods) {
     type->InstanceTemplate()->Set(
+        Text(i, name),
+        FunctionTemplate::New(i, Dispatch, Integer::New(i, op), signature));
+  }
+  const std::pair<const char*, Op> framebuffer_methods[] = {
+      {"createFramebuffer", kCreateFramebuffer},
+      {"bindFramebuffer", kBindFramebuffer},
+      {"deleteFramebuffer", kDeleteFramebuffer},
+      {"isFramebuffer", kIsFramebuffer},
+      {"framebufferTexture2D", kFramebufferTexture2D},
+      {"framebufferRenderbuffer", kFramebufferRenderbuffer},
+      {"getFramebufferAttachmentParameter", kFramebufferAttachmentParameter},
+      {"checkFramebufferStatus", kFramebufferStatus},
+      {"createRenderbuffer", kCreateRenderbuffer},
+      {"bindRenderbuffer", kBindRenderbuffer},
+      {"deleteRenderbuffer", kDeleteRenderbuffer},
+      {"isRenderbuffer", kIsRenderbuffer},
+      {"renderbufferStorage", kRenderbufferStorage},
+      {"getRenderbufferParameter", kRenderbufferParameter},
+      {"copyTexImage2D", kCopyTexImage2D},
+      {"copyTexSubImage2D", kCopyTexSubImage2D},
+      {"isTexture", kIsTexture},
+      {"isContextLost", kIsContextLost},
+      {"isEnabled", kIsEnabled},
+      {"clearStencil", kClearStencil},
+      {"stencilFunc", kStencilFunc},
+      {"stencilFuncSeparate", kStencilFuncSeparate},
+      {"stencilMask", kStencilMask},
+      {"stencilMaskSeparate", kStencilMaskSeparate},
+      {"stencilOp", kStencilOp},
+      {"stencilOpSeparate", kStencilOpSeparate},
+      {"readPixels", kReadPixels},
+  };
+  for (const auto& [name, op] : framebuffer_methods) {
+    type->PrototypeTemplate()->Set(
         Text(i, name),
         FunctionTemplate::New(i, Dispatch, Integer::New(i, op), signature));
   }

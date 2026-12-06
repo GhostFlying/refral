@@ -85,21 +85,35 @@ typedef struct {
   float constant[4];
 } RfAttribute;
 typedef struct {
+  uint32_t func;
+  int32_t reference;
+  uint32_t compare_mask, write_mask, fail, depth_fail, pass;
+} RfStencilFace;
+typedef struct {
   int32_t viewport[4], scissor[4];
   uint32_t flags, color_mask, depth_func, cull_face, front_face;
   float depth_range[2], blend_color[4];
   uint32_t blend_src_rgb, blend_dst_rgb, blend_src_alpha, blend_dst_alpha;
   uint32_t blend_equation_rgb, blend_equation_alpha;
   float polygon_offset_factor, polygon_offset_units;
+  RfStencilFace stencil_front, stencil_back;
 } RfRaster;
-typedef struct {
-  uint32_t width, height, is_default, has_depth, opaque;
-} RfTarget;
 typedef struct {
   RfHandle texture;
   uint64_t storage_generation, content_version;
   uint32_t image_target, level;
 } RfTextureVersion;
+typedef struct {
+  RfHandle renderbuffer;
+  uint64_t storage_generation;
+  uint32_t format;
+} RfRenderbufferAttachment;
+typedef struct {
+  uint32_t width, height, is_default, has_depth, opaque, has_stencil;
+  /* Absent images/attachments carry a zero handle. */
+  RfTextureVersion color;
+  RfRenderbufferAttachment color_renderbuffer, depth_stencil;
+} RfTarget;
 typedef struct {
   /* Missing/incomplete images use an empty span and keep their sampler kind. */
   const RfTextureVersion* images;
@@ -150,6 +164,7 @@ typedef struct {
   RfTarget target;
   uint32_t mask;
   float color[4], depth;
+  uint32_t stencil;
 } RfClearPlan;
 typedef struct {
   RfTarget target;
@@ -185,6 +200,7 @@ typedef struct {
   uint32_t context_id, width, height, alpha, depth, attribute_limit;
   uint32_t texture_dimension, float32_filterable;
   uint64_t buffer_limit;
+  uint32_t stencil;
 } RfContextOptions;
 
 uint32_t rf_native_abi_version(void);

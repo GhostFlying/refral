@@ -18,6 +18,7 @@ pub struct RfContext {
     repeat_open: bool,
     alpha: bool,
     depth: bool,
+    stencil: bool,
     float32_filterable: bool,
 }
 
@@ -122,6 +123,20 @@ impl RfValue {
     }
 }
 
+impl From<StencilFace> for RfStencilFace {
+    fn from(s: StencilFace) -> Self {
+        Self {
+            func: s.func,
+            reference: s.reference,
+            compare_mask: s.value_mask,
+            write_mask: s.write_mask,
+            fail: s.fail,
+            depth_fail: s.depth_fail,
+            pass: s.pass,
+        }
+    }
+}
+
 impl From<RasterState> for RfRaster {
     fn from(r: RasterState) -> Self {
         let flags = [
@@ -160,11 +175,13 @@ impl From<RasterState> for RfRaster {
             blend_equation_alpha: r.blend_equation_alpha,
             polygon_offset_factor: r.polygon_offset_factor,
             polygon_offset_units: r.polygon_offset_units,
+            stencil_front: r.stencil_front.into(),
+            stencil_back: r.stencil_back.into(),
         }
     }
 }
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 #[no_mangle]
 pub extern "C" fn rf_native_abi_version() -> u32 {
     VERSION
@@ -183,23 +200,25 @@ pub unsafe extern "C" fn rf_native_layout(out: *mut u32, len: usize) -> usize {
         RfValue { tag, aux, number, handle, data, len },
         RfBuffer { handle, storage_generation, content_version, bytes },
         RfAttribute { buffer, offset, location, shader_type, size, ty, normalized, stride, constant },
+        RfStencilFace { func, reference, compare_mask, write_mask, fail, depth_fail, pass },
         RfRaster { viewport, scissor, flags, color_mask, depth_func, cull_face, front_face, depth_range, blend_color,
             blend_src_rgb, blend_dst_rgb, blend_src_alpha, blend_dst_alpha, blend_equation_rgb,
-            blend_equation_alpha, polygon_offset_factor, polygon_offset_units },
-        RfTarget { width, height, is_default, has_depth, opaque },
+            blend_equation_alpha, polygon_offset_factor, polygon_offset_units, stencil_front, stencil_back },
+        RfTarget { width, height, is_default, has_depth, opaque, has_stencil, color, color_renderbuffer, depth_stencil },
         RfTextureVersion { texture, storage_generation, content_version, image_target, level },
+        RfRenderbufferAttachment { renderbuffer, storage_generation, format },
         RfSampledTexture { images, image_count, cube, levels, min_filter, mag_filter, wrap_s, wrap_t },
         RfResourceOp { kind, texel_format, version, previous, source, source_x, source_y, x, y, width, height,
             texture_width, texture_height, format, ty, data },
         RfDrawPlan { raster, target, program, link_generation, fragment_version, artifact, mode, first, count,
             vertex_count, index_type, index_offset, index, attributes, attribute_count, vertex, fragment,
             sampled, sampled_count, sampled_previous, fragment_adjacent },
-        RfClearPlan { raster, target, mask, color, depth },
+        RfClearPlan { raster, target, mask, color, depth, stencil },
         RfReadPlan { target, x, y, width, height, destination_offset, destination_stride, required_bytes },
         RfVariable { name, ty, size, location, vertex_offset, fragment_offset, array_stride, matrix_stride },
         RfLayout { attributes, uniforms, attribute_count, uniform_count, vertex_bytes, fragment_bytes, samplers, sampler_count },
         RfExecutorV1 { abi_version, struct_bytes, host, accept_draw, accept_repeat, accept_clear, barrier, read, publish_resource },
-        RfContextOptions { context_id, width, height, alpha, depth, attribute_limit, texture_dimension, float32_filterable, buffer_limit },
+        RfContextOptions { context_id, width, height, alpha, depth, attribute_limit, texture_dimension, float32_filterable, buffer_limit, stencil },
     };
     if !out.is_null() && len >= fields.len() {
         unsafe { out.copy_from_nonoverlapping(fields.as_ptr(), fields.len()) };
@@ -233,9 +252,9 @@ pub unsafe extern "C" fn rf_native_create(
     let Ok(mut core) = ContextCore::new(options.context_id, options.buffer_limit) else {
         return std::ptr::null_mut();
     };
-    let (alpha, depth) = (options.alpha != 0, options.depth != 0);
+    let (alpha, depth, stencil) = (options.alpha != 0, options.depth != 0, options.stencil != 0);
     core.configure_surface(options.width, options.height);
-    core.configure_context_attributes(alpha, depth, false);
+    core.configure_context_attributes(alpha, depth, stencil);
     core.configure_attribute_limit(options.attribute_limit as usize);
     core.configure_texture_dimension(options.texture_dimension);
     Box::into_raw(Box::new(RfContext {
@@ -247,6 +266,7 @@ pub unsafe extern "C" fn rf_native_create(
         repeat_open: false,
         alpha,
         depth,
+        stencil,
         float32_filterable: options.float32_filterable != 0,
     }))
 }
@@ -297,22 +317,43 @@ impl RfContext {
         self.previous_fragment = None;
     }
     fn target(&self, t: TargetSnapshot) -> RfTarget {
+        if t.is_default {
+            return RfTarget {
+                width: t.width,
+                height: t.height,
+                is_default: 1,
+                has_depth: self.depth.into(),
+                has_stencil: self.stencil.into(),
+                opaque: (!self.alpha).into(),
+                ..RfTarget::default()
+            };
+        }
+        let depth_stencil = t.depth.map_or_else(RfRenderbufferAttachment::default, |a| {
+            RfRenderbufferAttachment {
+                renderbuffer: a.renderbuffer.into(),
+                storage_generation: a.storage_generation,
+                format: a.format,
+            }
+        });
         RfTarget {
             width: t.width,
             height: t.height,
-            is_default: t.is_default.into(),
-            has_depth: (if t.is_default {
-                self.depth
-            } else {
-                t.depth.is_some()
-            })
+            is_default: 0,
+            has_depth: matches!(depth_stencil.format, 0x81a5 | 0x84f9).into(),
+            has_stencil: matches!(depth_stencil.format, 0x8d48 | 0x84f9).into(),
+            opaque: (t.color_texture_opaque
+                || t.color_renderbuffer.is_some_and(|r| r.format == 0x8d62))
             .into(),
-            opaque: (if t.is_default {
-                !self.alpha
-            } else {
-                t.color_texture_opaque
-            })
-            .into(),
+            color: t.color.map_or_else(RfTextureVersion::default, Into::into),
+            color_renderbuffer: t.color_renderbuffer.map_or_else(
+                RfRenderbufferAttachment::default,
+                |a| RfRenderbufferAttachment {
+                    renderbuffer: a.renderbuffer.into(),
+                    storage_generation: a.storage_generation,
+                    format: a.format,
+                },
+            ),
+            depth_stencil,
         }
     }
     fn buffer(&self, metadata: BufferMetadata) -> Option<RfBuffer> {
@@ -374,7 +415,7 @@ impl RfContext {
                 self.core.finish_color_write(&s.target);
                 let (before, after) = self.core.take_resource_operations();
                 debug_assert!(before.is_empty());
-                self.publish_resources(&after)
+                self.publish_writes(&after)
             } else {
                 self.invalidate_adjacency();
                 result
@@ -391,7 +432,12 @@ impl RfContext {
                 s.link_generation,
                 s.fragment_uniform_version,
             ));
-            if self.exec.accept_repeat.is_some() && self.core.draw_run_uniforms(&s).2 {
+            // Repeat only carries a uniform row. Offscreen writes must each
+            // publish a target plan followed by their exact version advance.
+            if s.target.is_default
+                && self.exec.accept_repeat.is_some()
+                && self.core.draw_run_uniforms(&s).2
+            {
                 self.core.begin_draw_reply();
                 self.repeat_open = true;
                 self.core.arm_repeat_draw(indexed, numbers, &s);
@@ -404,9 +450,6 @@ impl RfContext {
         self.status(status)
     }
     fn publish_draw(&mut self, s: &DrawSnapshot<()>, sampled_previous: bool) -> u32 {
-        if !s.target.is_default {
-            return UNSUPPORTED;
-        }
         let mut attributes = [RfAttribute::default(); 16];
         if s.attributes.len() > attributes.len() {
             return UNSUPPORTED;
@@ -473,15 +516,13 @@ impl RfContext {
         unsafe { self.exec.accept_draw.unwrap()(self.exec.host, &plan) }
     }
     fn clear(&mut self, s: ClearSnapshot) -> u32 {
-        if !s.target.is_default {
-            return UNSUPPORTED;
-        }
         let plan = RfClearPlan {
             raster: s.state.into(),
             target: self.target(s.target),
             mask: s.mask,
             color: s.color,
             depth: s.depth,
+            stencil: s.state.stencil_clear as u32 & 255,
         };
         unsafe { self.exec.accept_clear.unwrap()(self.exec.host, &plan) }
     }
@@ -766,9 +807,6 @@ pub unsafe extern "C" fn rf_native_read(
     let Reply::Target(target) = ctx.core.render_invoke("captureTarget", &[]) else {
         return INVALID_ABI;
     };
-    if !target.is_default {
-        return UNSUPPORTED;
-    }
     if x.checked_add(width)
         .is_none_or(|right| right > target.width)
         || y.checked_add(height).is_none_or(|top| top > target.height)
@@ -869,9 +907,6 @@ impl Output {
                 );
             }
             Reply::ReadPixelsPlan(p) => {
-                if !p.target.is_default {
-                    return UNSUPPORTED;
-                }
                 group(
                     READ_PLAN,
                     &[
@@ -882,6 +917,9 @@ impl Output {
                         RfValue::number(p.destination_offset as f64),
                         RfValue::number(p.destination_stride as f64),
                         RfValue::number(p.required_bytes as f64),
+                        RfValue::number(p.target.width),
+                        RfValue::number(p.target.height),
+                        RfValue::boolean(p.target.is_default),
                     ],
                 );
             }
@@ -890,9 +928,15 @@ impl Output {
                 number: u32::from(b).into(),
                 ..RfValue::default()
             }),
-            Reply::Unsupported(_) | Reply::Target(_) | Reply::Clear(_) | Reply::Draw(_) => {
-                return UNSUPPORTED
-            }
+            Reply::Target(t) => group(
+                LIST,
+                &[
+                    RfValue::number(t.width),
+                    RfValue::number(t.height),
+                    RfValue::boolean(t.is_default),
+                ],
+            ),
+            Reply::Unsupported(_) | Reply::Clear(_) | Reply::Draw(_) => return UNSUPPORTED,
         }
         OK
     }
@@ -1047,14 +1091,14 @@ pub unsafe extern "C" fn rf_native_invoke(
             out.send(RfValue::group(LIST, &ids));
             return OK;
         }
-        "supportsSrgbTextures"
+        "supportsCoreExtensions"
+        | "supportsSrgbTextures"
         | "supportsFloatTextures"
         | "supportsElementIndexUint"
         | "supportsBlendMinmax" => Reply::Boolean(true),
         "supportsFloatLinearTextures" => Reply::Boolean(ctx.float32_filterable),
         "enableFloatLinearTextures" if !ctx.float32_filterable => return UNSUPPORTED,
         "supportsVertexArrayObjects"
-        | "supportsCoreExtensions"
         | "supportsPolygonOffsetClamp"
         | "supportsDepthClamp"
         | "supportsDebugShaders"
@@ -1120,6 +1164,21 @@ fn operation_supported(op: &str) -> bool {
             | "getVertexAttrib"
             | "getVertexAttribOffset"
             | "getParameter"
+            | "createFramebuffer"
+            | "bindFramebuffer"
+            | "framebufferTexture2D"
+            | "framebufferRenderbuffer"
+            | "checkFramebufferStatus"
+            | "deleteFramebuffer"
+            | "isFramebuffer"
+            | "getFramebufferAttachmentParameter"
+            | "createRenderbuffer"
+            | "bindRenderbuffer"
+            | "renderbufferStorage"
+            | "deleteRenderbuffer"
+            | "isRenderbuffer"
+            | "getRenderbufferParameter"
+            | "captureTarget"
             | "activeTexture"
             | "createTexture"
             | "deleteTexture"
@@ -1136,6 +1195,7 @@ fn operation_supported(op: &str) -> bool {
             | "enableFloatTextures"
             | "enableFloatLinearTextures"
             | "enableElementIndexUint"
+            | "enableFramebufferMipmaps"
             | "enableBlendMinmax"
             | "viewport"
             | "scissor"
@@ -1143,6 +1203,12 @@ fn operation_supported(op: &str) -> bool {
             | "clearColor"
             | "clearDepth"
             | "clearStencil"
+            | "stencilMask"
+            | "stencilMaskSeparate"
+            | "stencilFunc"
+            | "stencilFuncSeparate"
+            | "stencilOp"
+            | "stencilOpSeparate"
             | "colorMask"
             | "depthMask"
             | "depthFunc"

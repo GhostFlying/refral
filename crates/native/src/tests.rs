@@ -24,6 +24,7 @@ enum Event {
         sampled_previous: bool,
         fragment: Vec<u8>,
         fragment_adjacent: bool,
+        target: RfTarget,
     },
     Resource {
         kind: u32,
@@ -31,24 +32,32 @@ enum Event {
         previous: RfTextureVersion,
         extent: [u32; 4],
         source_origin: [i32; 2],
+        source: RfTarget,
         data: Vec<u8>,
     },
     Repeat(Vec<u8>),
-    Clear([f32; 4]),
+    Clear([f32; 4], RfTarget, u32),
     Barrier(u32),
-    Read([u32; 4]),
+    Read([u32; 4], RfTarget),
 }
 #[derive(Default)]
 struct Recording {
     events: Vec<Event>,
     decline_repeat: bool,
     fail_draw: bool,
+    reject_draw: bool,
+    reject_clear: bool,
     fail_resource: bool,
+    fail_fence: bool,
+    fail_read: bool,
 }
 unsafe extern "C" fn draw(p: *mut c_void, d: *const RfDrawPlan) -> u32 {
     let (rec, d) = unsafe { (&mut *p.cast::<Recording>(), &*d) };
     if rec.fail_draw {
         return DEVICE_FAILED;
+    }
+    if rec.reject_draw {
+        return ALLOCATION_FAILED;
     }
     let attrs = unsafe { view(d.attributes, d.attribute_count) }.unwrap();
     let input = attrs
@@ -78,6 +87,7 @@ unsafe extern "C" fn draw(p: *mut c_void, d: *const RfDrawPlan) -> u32 {
         sampled_previous: d.sampled_previous != 0,
         fragment: unsafe { d.fragment.bytes().unwrap().to_vec() },
         fragment_adjacent: d.fragment_adjacent != 0,
+        target: d.target,
     });
     OK
 }
@@ -89,6 +99,7 @@ unsafe extern "C" fn resource(p: *mut c_void, r: *const RfResourceOp) -> u32 {
         previous: r.previous,
         extent: [r.x, r.y, r.width, r.height],
         source_origin: [r.source_x, r.source_y],
+        source: r.source,
         data: unsafe { r.data.bytes().unwrap().to_vec() },
     });
     if rec.fail_resource {
@@ -107,20 +118,29 @@ unsafe extern "C" fn repeat(p: *mut c_void, v: RfBytes) -> u32 {
     OK
 }
 unsafe extern "C" fn clear(p: *mut c_void, c: *const RfClearPlan) -> u32 {
-    unsafe { &mut *p.cast::<Recording>() }
-        .events
-        .push(Event::Clear(unsafe { (*c).color }));
+    let (rec, c) = unsafe { (&mut *p.cast::<Recording>(), &*c) };
+    if rec.reject_clear {
+        return ALLOCATION_FAILED;
+    }
+    rec.events.push(Event::Clear(c.color, c.target, c.stencil));
     OK
 }
 unsafe extern "C" fn barrier(p: *mut c_void, reason: u32) -> u32 {
-    unsafe { &mut *p.cast::<Recording>() }
-        .events
-        .push(Event::Barrier(reason));
-    OK
+    let rec = unsafe { &mut *p.cast::<Recording>() };
+    rec.events.push(Event::Barrier(reason));
+    if reason == FINISH && rec.fail_fence {
+        DEVICE_FAILED
+    } else {
+        OK
+    }
 }
 unsafe extern "C" fn read(p: *mut c_void, r: *const RfReadPlan, data: *mut u8, len: usize) -> u32 {
     let (rec, r) = unsafe { (&mut *p.cast::<Recording>(), &*r) };
-    rec.events.push(Event::Read([r.x, r.y, r.width, r.height]));
+    rec.events
+        .push(Event::Read([r.x, r.y, r.width, r.height], r.target));
+    if rec.fail_read {
+        return DEVICE_FAILED;
+    }
     for (j, pixel) in unsafe { slice::from_raw_parts_mut(data, len) }
         .chunks_exact_mut(4)
         .enumerate()
@@ -160,6 +180,7 @@ impl Harness {
                     texture_dimension: 1024,
                     float32_filterable: 0,
                     buffer_limit: 1024,
+                    stencil: 0,
                 },
                 &vtable,
             )
@@ -444,7 +465,7 @@ fn snapshots_uploads_uniform_rows_ranges_and_order() {
             input: changed,
             version: newer,
             ..
-        }, Event::Clear(color), Event::Barrier(FLUSH)] => {
+        }, Event::Clear(color, _, _), Event::Barrier(FLUSH)] => {
             assert_eq!(
                 [value(first), value(second), value(third), value(last)],
                 [0.25, 0.5, 0.5, 0.5]
@@ -539,6 +560,14 @@ const TEXTURE_2D: u32 = 0x0de1;
 const TEXTURE_CUBE: u32 = 0x8513;
 const CUBE_POSITIVE_X: u32 = 0x8515;
 const RGBA: u32 = 0x1908;
+const FRAMEBUFFER: u32 = 0x8d40;
+const RENDERBUFFER: u32 = 0x8d41;
+const COLOR_ATTACHMENT: u32 = 0x8ce0;
+const DEPTH_ATTACHMENT: u32 = 0x8d00;
+const DEPTH_STENCIL_ATTACHMENT: u32 = 0x821a;
+const DEPTH_STENCIL: u32 = 0x84f9;
+const DEPTH16: u32 = 0x81a5;
+const COMPLETE: u32 = 0x8cd5;
 const U8: u32 = 0x1401;
 const U16: u32 = 0x1403;
 const U32: u32 = 0x1405;
@@ -1025,7 +1054,7 @@ fn framebuffer_copies_publish_signed_source_and_exact_destination() {
         .iter()
         .filter(|e| !matches!(e, Event::Barrier(BREAK)))
         .collect();
-    let [Event::Clear(_), Event::Resource {
+    let [Event::Clear(_, _, _), Event::Resource {
         kind: COPY_TEXTURE,
         version: defined,
         previous: empty,
@@ -1062,15 +1091,397 @@ fn read_regions_are_borrowed_only_until_synchronous_return() {
         [2, 3, 0, 255, 2, 3, 0, 255, 2, 4, 0, 255, 2, 4, 0, 255, 13, 13, 13, 13]
     );
     assert_eq!(read_region(&mut data, 15), INVALID_ABI);
+    assert!(matches!(
+        h.rec.events.as_slice(),
+        [
+            Event::Barrier(BREAK),
+            Event::Read([2, 3, 2, 2], RfTarget { is_default: 1, .. })
+        ]
+    ));
+}
+
+impl Harness {
+    fn define(&self, image: u32, level: i32, width: i32, height: i32) {
+        assert_eq!(
+            unsafe {
+                rf_native_tex_image_2d(
+                    self.ctx,
+                    image,
+                    level,
+                    RGBA,
+                    width,
+                    height,
+                    0,
+                    RGBA,
+                    U8,
+                    RfValue::default(),
+                )
+            },
+            OK
+        );
+    }
+
+    fn bind_framebuffer(&self, fbo: RfValue) {
+        self.op("bindFramebuffer", &[RfValue::number(FRAMEBUFFER), fbo]);
+    }
+
+    fn attach_texture(&self, texture: RfValue, face: u32, level: u32) {
+        self.op(
+            "framebufferTexture2D",
+            &[
+                RfValue::number(FRAMEBUFFER),
+                RfValue::number(COLOR_ATTACHMENT),
+                RfValue::number(face),
+                texture,
+                RfValue::number(level),
+            ],
+        );
+    }
+
+    fn attach_renderbuffer(&self, point: u32, rb: RfValue) {
+        let mut args = numbers([FRAMEBUFFER, point, RENDERBUFFER, 0]);
+        args[3] = rb;
+        self.op("framebufferRenderbuffer", &args);
+    }
+
+    fn offscreen(&self, width: i32, height: i32) -> (RfValue, RfValue) {
+        let tex = self.op("createTexture", &[]);
+        self.op("bindTexture", &[RfValue::number(TEXTURE_2D), tex]);
+        self.define(TEXTURE_2D, 0, width, height);
+        let fbo = self.op("createFramebuffer", &[]);
+        self.bind_framebuffer(fbo);
+        self.attach_texture(tex, TEXTURE_2D, 0);
+        (fbo, tex)
+    }
+
+    fn target(&self) -> RfTarget {
+        let ctx = unsafe { &mut *self.ctx };
+        let Reply::Target(t) = ctx.core.render_invoke("captureTarget", &[]) else {
+            panic!("expected a complete framebuffer");
+        };
+        ctx.target(t)
+    }
+}
+
+#[test]
+fn cube_mip_writes_sample_copy_replace_and_retire_in_order() {
+    let h = Harness::new(1);
+    h.scalar_program(21);
+    h.vertices(&[0; 24]);
+    let cube = h.op("createTexture", &[]);
+    h.op("bindTexture", &[RfValue::number(TEXTURE_CUBE), cube]);
+    for face in CUBE_POSITIVE_X..CUBE_POSITIVE_X + 6 {
+        h.define(face, 0, 4, 4);
+    }
+    let face = CUBE_POSITIVE_X + 3;
+    h.op("enableFramebufferMipmaps", &[]);
+    h.define(face, 1, 2, 2);
+    let fbo = h.op("createFramebuffer", &[]);
+    h.bind_framebuffer(fbo);
+    h.attach_texture(cube, face, 1);
     assert_eq!(
-        h.rec.events,
-        [Event::Barrier(BREAK), Event::Read([2, 3, 2, 2])]
+        h.op("checkFramebufferStatus", &numbers([FRAMEBUFFER]))
+            .number,
+        COMPLETE.into()
     );
+    assert_eq!(
+        h.op(
+            "getFramebufferAttachmentParameter",
+            &numbers([FRAMEBUFFER, COLOR_ATTACHMENT, 0x8cd3])
+        )
+        .number,
+        face.into()
+    );
+    h.op("clearStencil", &[RfValue::number(-2)]);
+    h.op("clear", &numbers([0x4400]));
+    assert_eq!(h.array(0, 3), OK);
+    assert_eq!(h.array(0, 3), OK);
+
+    let copy = h.op("createTexture", &[]);
+    h.op("bindTexture", &[RfValue::number(TEXTURE_2D), copy]);
+    h.op("texParameteri", &numbers([TEXTURE_2D, MIN_FILTER, NEAREST]));
+    h.op(
+        "copyTexImage2D",
+        &numbers([TEXTURE_2D, 0, RGBA, 0, 0, 2, 2, 0]),
+    );
+    h.bind_framebuffer(RfValue::default());
+    h.sampler_program(0x8b5e);
+    assert_eq!(h.array(0, 3), OK);
+    h.define(face, 1, 2, 2);
+    h.op("deleteFramebuffer", &[fbo]);
+    h.op("deleteTexture", &[cube]);
+    assert_eq!(h.error(), NO_ERROR);
+
+    let events: Vec<_> = h
+        .rec
+        .events
+        .iter()
+        .filter(|e| !matches!(e, Event::Barrier(BREAK)))
+        .collect();
+    let [Event::Resource {
+        kind: DEFINE_TEXTURE,
+        version: initial,
+        ..
+    }, Event::Clear(_, clear, 254), Event::Resource {
+        kind: WRITE_TEXTURE,
+        previous: old_clear,
+        version: after_clear,
+        ..
+    }, Event::Draw { target: draw0, .. }, Event::Resource {
+        kind: WRITE_TEXTURE,
+        previous: old0,
+        version: after0,
+        ..
+    }, Event::Draw { target: draw1, .. }, Event::Resource {
+        kind: WRITE_TEXTURE,
+        previous: old1,
+        version: after1,
+        ..
+    }, Event::Resource {
+        kind: COPY_TEXTURE,
+        source,
+        version: copied,
+        ..
+    }, Event::Draw {
+        samples,
+        target: default,
+        ..
+    }, Event::Resource {
+        kind: DEFINE_TEXTURE,
+        version: replacement,
+        ..
+    }, retired @ ..] = &events[6..]
+    else {
+        panic!("{events:#?}");
+    };
+    assert_eq!(initial.image_target, face);
+    assert_eq!(initial.level, 1);
+    assert_eq!(&clear.color, initial);
+    assert_eq!(old_clear, initial);
+    assert_eq!(&draw0.color, after_clear);
+    assert_eq!(old0, after_clear);
+    assert_eq!(&draw1.color, after0);
+    assert_eq!(old1, after0);
+    assert_eq!(&source.color, after1);
+    assert_eq!(after1.storage_generation, initial.storage_generation);
+    assert_eq!(after1.content_version, initial.content_version + 3);
+    assert_eq!(default.is_default, 1);
+    assert_eq!(samples[0].images, [*copied]);
+    assert_eq!(
+        replacement.storage_generation,
+        after1.storage_generation + 1
+    );
+    assert_eq!(retired.len(), 7);
+    assert!(retired.iter().all(|event| matches!(
+        event,
+        Event::Resource {
+            kind: RETIRE_TEXTURE,
+            ..
+        }
+    )));
+    assert!(retired
+        .iter()
+        .any(|event| matches!(event, Event::Resource { version, .. } if version == replacement)));
+}
+
+#[test]
+fn deleted_attachments_survive_until_their_last_framebuffer_is_deleted() {
+    let mut h = Harness::new(1);
+    let (fbo, tex) = h.offscreen(3, 2);
+    let rb = h.op("createRenderbuffer", &[]);
+    assert_eq!(h.op("isRenderbuffer", &[rb]).number, 0.0);
+    h.op("bindRenderbuffer", &[RfValue::number(RENDERBUFFER), rb]);
+    h.op(
+        "renderbufferStorage",
+        &numbers([RENDERBUFFER, DEPTH_STENCIL, 3, 2]),
+    );
+    assert_eq!(
+        h.op("getRenderbufferParameter", &numbers([RENDERBUFFER, 0x8d55]))
+            .number,
+        8.0
+    );
+    h.attach_renderbuffer(DEPTH_STENCIL_ATTACHMENT, rb);
+    assert_eq!(h.op("isFramebuffer", &[fbo]).number, 1.0);
+    assert_eq!(h.op("isRenderbuffer", &[rb]).number, 1.0);
+    h.bind_framebuffer(RfValue::default());
+    h.rec.events.clear();
+    h.op("deleteTexture", &[tex]);
+    h.op("deleteRenderbuffer", &[rb]);
+    assert_eq!(h.op("isTexture", &[tex]).number, 0.0);
+    assert_eq!(h.op("isRenderbuffer", &[rb]).number, 0.0);
+    h.bind_framebuffer(fbo);
+    assert_eq!(
+        h.op("checkFramebufferStatus", &numbers([FRAMEBUFFER]))
+            .number,
+        COMPLETE.into()
+    );
+    assert_eq!(
+        h.op(
+            "getFramebufferAttachmentParameter",
+            &numbers([FRAMEBUFFER, COLOR_ATTACHMENT, 0x8cd1])
+        )
+        .handle,
+        tex.handle
+    );
+    h.op("clear", &numbers([0x4500]));
+    h.op("deleteFramebuffer", &[fbo]);
+    assert_eq!(h.op("isFramebuffer", &[fbo]).number, 0.0);
+    assert_eq!(h.target().is_default, 1);
+    assert_eq!(h.error(), NO_ERROR);
+    let events: Vec<_> = h
+        .rec
+        .events
+        .iter()
+        .filter(|e| !matches!(e, Event::Barrier(BREAK)))
+        .collect();
+    assert!(matches!(
+        events.as_slice(),
+        [Event::Clear(_, RfTarget { has_depth: 1, has_stencil: 1, .. }, 0),
+         Event::Resource { kind: WRITE_TEXTURE, version: written, .. },
+         Event::Resource { kind: RETIRE_TEXTURE, version: retired_tex, .. },
+         Event::Resource { kind: RETIRE_RENDERBUFFER, version: retired_rb, .. }]
+        if written == retired_tex && retired_tex.texture == tex.handle && retired_rb.texture == rb.handle
+    ));
+}
+
+#[test]
+fn offscreen_read_plan_clips_signed_rectangles_and_preserves_pack_stride() {
+    let h = Harness::new(1);
+    let (_, tex) = h.offscreen(3, 2);
+    h.op("pixelStorei", &numbers([0x0d05, 8]));
+    let read_plan = |rect: [i32; 4], len| {
+        unsafe extern "C" fn list(user: *mut c_void, v: *const RfValue) {
+            let v = unsafe { &*v };
+            if v.tag == READ_PLAN {
+                unsafe { &mut *user.cast::<Vec<f64>>() }.extend(
+                    unsafe { view::<RfValue>(v.data.cast(), v.len) }
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.number),
+                );
+            }
+        }
+        let name = "Uint8Array".encode_utf16().collect::<Vec<_>>();
+        let mut args = rect.map(RfValue::number).to_vec();
+        args.extend([
+            RfValue::number(RGBA),
+            RfValue::number(U8),
+            RfValue::range(UTF16, &name),
+            RfValue::number(len),
+        ]);
+        let mut plan = Vec::<f64>::new();
+        let status = unsafe {
+            rf_native_invoke(
+                h.ctx,
+                b"prepareReadPixels".as_slice().into(),
+                args.as_ptr(),
+                args.len(),
+                Some(list),
+                (&mut plan as *mut Vec<f64>).cast(),
+            )
+        };
+        assert_eq!(status, OK);
+        plan
+    };
+    assert!(read_plan([-1, -1, 3, 4], 59).is_empty());
+    assert_eq!(h.error(), INVALID_OPERATION);
+    assert_eq!(
+        read_plan([-1, -1, 3, 4], 60),
+        [0., 0., 2., 2., 20., 16., 60., 3., 2., 0.]
+    );
+    assert_eq!(
+        read_plan([2, 1, 3, 2], 28),
+        [2., 1., 1., 1., 0., 16., 28., 3., 2., 0.]
+    );
+    assert_eq!(
+        read_plan([9, 2, 3, 2], 28),
+        [0., 0., 0., 0., 0., 16., 28., 3., 2., 0.]
+    );
+    let mut packed = [231; 20];
+    assert_eq!(
+        unsafe { rf_native_read(h.ctx, 0, 0, 2, 2, packed.as_mut_ptr(), packed.len()) },
+        OK
+    );
+    assert_eq!(
+        packed,
+        [0, 0, 0, 255, 0, 0, 0, 255, 0, 1, 0, 255, 0, 1, 0, 255, 231, 231, 231, 231]
+    );
+    assert!(
+        matches!(h.rec.events.last(), Some(Event::Read([0, 0, 2, 2], target)) if target.color.texture == tex.handle)
+    );
+    assert_eq!(h.error(), NO_ERROR);
+}
+
+#[test]
+fn rejected_clear_and_draw_do_not_advance_storage_but_failed_publication_loses_context() {
+    let mut h = Harness::new(1);
+    h.scalar_program(1);
+    let (_, _) = h.offscreen(2, 2);
+    let initial = h.target().color;
+    h.rec.events.clear();
+    h.rec.reject_clear = true;
+    h.op("clear", &numbers([0x4000]));
+    assert_eq!(h.error(), OUT_OF_MEMORY);
+    assert_eq!(h.target().color, initial);
+    h.rec.reject_clear = false;
+    h.rec.reject_draw = true;
+    assert_eq!(h.array(0, 3), OK);
+    assert_eq!(h.error(), OUT_OF_MEMORY);
+    assert_eq!(h.target().color, initial);
+    assert!(h
+        .rec
+        .events
+        .iter()
+        .all(|e| matches!(e, Event::Barrier(BREAK))));
+
+    // The host accepts this draw but declines the after record. Continuing
+    // would expose pixels and a version that disagree, so mark the context lost.
+    h.rec.events.clear();
+    h.rec.reject_draw = false;
+    h.rec.fail_resource = true;
+    assert_eq!(h.array(0, 3), DEVICE_FAILED);
+    assert_eq!(h.error(), CONTEXT_LOST_WEBGL);
+    assert_eq!(h.error(), NO_ERROR);
+    assert!(matches!(&h.rec.events[..2], [
+        Event::Draw { target, .. },
+        Event::Resource { kind: WRITE_TEXTURE, previous, version, .. }
+    ] if target.color == initial && *previous == initial && version.content_version == initial.content_version + 1));
+}
+
+#[test]
+fn rejected_finish_fence_and_readback_loss_are_observable_once() {
+    let mut h = Harness::new(1);
+    let (_, _) = h.offscreen(2, 2);
+    let rb = h.op("createRenderbuffer", &[]);
+    h.op("bindRenderbuffer", &[RfValue::number(RENDERBUFFER), rb]);
+    h.op(
+        "renderbufferStorage",
+        &numbers([RENDERBUFFER, DEPTH16, 2, 2]),
+    );
+    h.attach_renderbuffer(DEPTH_ATTACHMENT, rb);
+    assert_eq!((h.target().has_depth, h.target().has_stencil), (1, 0));
+    h.op("clear", &numbers([0x4100]));
+    h.op("flush", &[]);
+    h.rec.fail_fence = true;
+    assert_eq!(h.render("finish", &[]).0, DEVICE_FAILED);
+    assert_eq!(h.error(), CONTEXT_LOST_WEBGL);
+    assert_eq!(h.error(), NO_ERROR);
+
+    let mut h = Harness::new(2);
+    h.rec.fail_read = true;
+    let mut data = [99; 4];
+    assert_eq!(
+        unsafe { rf_native_read(h.ctx, 0, 0, 1, 1, data.as_mut_ptr(), data.len()) },
+        DEVICE_FAILED
+    );
+    assert_eq!(data, [99; 4]);
+    assert_eq!(h.error(), CONTEXT_LOST_WEBGL);
+    assert_eq!(h.error(), NO_ERROR);
 }
 
 #[test]
 fn version_layout_negotiation_is_portable() {
-    assert_eq!(rf_native_abi_version(), 2);
+    assert_eq!(rf_native_abi_version(), 3);
     let count = unsafe { rf_native_layout(std::ptr::null_mut(), 0) };
     let mut layout = vec![0; count];
     assert_eq!(

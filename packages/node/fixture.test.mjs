@@ -1,7 +1,7 @@
 import { runInNewContext } from 'node:vm';
 import { expect, it, vi } from 'vitest';
 import { FixtureDocument, fixtureXMLHttpRequest } from './fixture-dom.mjs';
-import { assetPath, presentCanvas, sourceAsset } from './fixture.mjs';
+import { assetPath, cubemapRenderAssets, hash, lobbyImages, presentCanvas, sourceAsset } from './fixture.mjs';
 
 const url = new URL('http://fixture.test/upstream/samples/aquarium/aquarium.html?numFish=20000');
 
@@ -93,4 +93,12 @@ it('preserves top-left orientation and samples pixel centers in headless present
   expect(presentCanvas(pixels, 2, 2, 2, 2)).toBe(pixels);
   expect([...presentCanvas(pixels, 2, 2, 1, 2)]).toEqual([10, 0, 0, 255, 10, 40, 0, 255]);
   expect([...presentCanvas(pixels, 2, 2, 1, 1)]).toEqual([10, 20, 0, 255]);
+});
+
+it('requires all six independently hashed lobby faces and excludes incidental assets', () => {
+  const lobby = Object.fromEntries(lobbyImages.map(path => [path, hash(path)]));
+  expect(cubemapRenderAssets({ ...lobby, other: hash('other') })).toEqual(lobby);
+  const [face, adjacent] = lobbyImages;
+  expect(() => cubemapRenderAssets({ ...lobby, [face]: undefined })).toThrow('Missing lobby face');
+  expect(() => cubemapRenderAssets({ ...lobby, [face]: lobby[adjacent] })).toThrow('six distinct lobby JPEGs');
 });

@@ -228,9 +228,9 @@ export class FixtureDocument extends FixtureNode {
   readyState = 'loading';
   compatMode = 'CSS1Compat';
   #insertion;
-  constructor({ url, width, height, acquireContext, Image, runScript, loadResource, reportImageError, window }) {
+  constructor({ url, width, height, acquireContext, Image, runScript, loadResource, reportImageError, observeImage, window }) {
     super(null, 9, '#document');
-    Object.assign(this, { url, width, height, acquireContext, Image, runScript, loadResource, reportImageError, defaultView: window });
+    Object.assign(this, { url, width, height, acquireContext, Image, runScript, loadResource, reportImageError, observeImage, defaultView: window });
     this.documentElement = new FixtureElement(this, 'html');
     this.head = new FixtureElement(this, 'head');
     this.body = new FixtureElement(this, 'body');
@@ -244,6 +244,7 @@ export class FixtureDocument extends FixtureNode {
     if (tag === 'img' && this.Image) {
       const image = imageElement(new this.Image(), this);
       if (this.reportImageError) image.addEventListener('error', event => this.reportImageError(image, event));
+      this.observeImage?.(image);
       return image;
     }
     return new FixtureElement(this, tag);

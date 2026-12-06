@@ -35,6 +35,17 @@ Rust contexts automatically use the ABI7 batch v1 command buffer when present. J
 
 Use a single owner thread. Batch default and offscreen framebuffer work until the microtask checkpoint or an explicit `flush`. Native DOM consumers in the same call stack can observe an older or empty canvas bitmap before submission. GL-owned read paths submit their ordered copies when needed. Per-task staging and cache retirement still run at those checkpoints. Uniform and resource updates preserve the values observed by earlier draws. GPU work holds resource references through submission.
 
+## Node native execution
+
+The Node runtime reuses the public facade, compiler and Rust semantic core.
+Its private C ABI sends exact image and renderbuffer versions to a Dawn host
+without using Wasm. The host owns passes, sampled aggregates and GPU completion.
+Offscreen draws and later sampling can share an encoder. The Node readback
+adapter waits on a covering GPU copy and hands tightly packed bottom-left rows
+to the same facade packing logic used in the browser. See
+[ADR 017](adr/017-native-dawn-backend.md) and the
+[Node framebuffer verification](tasks/177-native-rtt-cubemap.md).
+
 ## Synchronous readback
 
 The selected core validates readPixels and returns an immutable plan containing the current target, clipped rectangle and destination layout. The facade converts WebIDL values and checks destination storage before calling the core. BrowserHost ends pending passes and synchronously captures only the intersecting region through a private WebGPU canvas and an opaque sRGB Canvas2D transfer. The facade copies completed RGBA8 rows into the caller view before returning, preserving padding and out-of-framebuffer bytes.

@@ -4,6 +4,7 @@ import { dirname, extname } from 'node:path';
 import { chromium } from '@playwright/test';
 import { createServer } from 'vite';
 import { PNG } from 'pngjs';
+import { describeFace, faceSize } from './cubemap-audit.mjs';
 import { assertOpaqueRgba, assetPath, epoch, hash, height, seed, source, sourceAsset, tickDuration, width } from './fixture.mjs';
 
 const [scene, route, mode, stem, w, n] = process.argv.slice(2);
@@ -23,7 +24,7 @@ let browser;
 try {
   browser = await chromium.launch({ channel: 'chrome', headless: true });
   const version = browser.version();
-  assert.equal(version, '158.0.8127.108', 'Task 176 requires a fresh exact Chrome reference');
+  assert.equal(version, '158.0.8127.108', 'Task 177 requires a fresh exact Chrome reference');
   const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
   const errors = [], messages = [], assets = {};
   page.on('pageerror', error => errors.push(String(error)));
@@ -52,17 +53,21 @@ try {
     }
   });
   await page.goto(url.href);
-  await page.evaluate(async ({ core, input, seed, epoch, tickDuration }) => {
+  await page.evaluate(async ({ core, input, seed, epoch, tickDuration, audit }) => {
     const api = await import('/packages/webgl/src/index.ts');
+    const cubeProbe = input.cubemap ? await import('/packages/node/cubemap-audit.mjs') : null;
     const factory = core === 'native' ? null : await api.prepareContextFactory({ core });
     const original = HTMLCanvasElement.prototype.getContext;
     const contexts = new Map();
+    let cube;
     HTMLCanvasElement.prototype.getContext = function(kind, attributes) {
       if (kind === 'webgl2') return null;
       if (kind !== 'webgl' && kind !== 'experimental-webgl') return original.call(this, kind, attributes);
       if (!contexts.has(this)) {
         const requested = { ...attributes, antialias: false };
-        contexts.set(this, factory ? factory(this, requested) : original.call(this, kind, requested));
+        const gl = factory ? factory(this, requested) : original.call(this, kind, requested);
+        contexts.set(this, gl);
+        if (gl && audit && cubeProbe) cube = cubeProbe.installCubeAudit(gl);
       }
       return contexts.get(this);
     };
@@ -90,11 +95,16 @@ try {
         groups: Object.keys(window.g_sceneGroups ?? {}).length, fish: window.g_numFish?.[window.g?.globals.fishSetting],
         depthTextureExtension: Boolean(gl?.tdl?.depthTexture) };
     }
-    window.nativeTask176 = {
+    window.nativeScene = {
       ready() {
         if (contexts.size !== 1 || !callbacks.size) return false;
+        const gl = contexts.values().next().value;
+        if (cubeProbe) {
+          const state = cubeProbe.cubeReadiness(gl, window);
+          return state.size === cubeProbe.faceSize && state.lobbyUrls.length === 6 && state.loadingImages === 0;
+        }
         if (!input.aquarium) return Boolean(window.b);
-        const s = aquariumReadiness(contexts.values().next().value);
+        const s = aquariumReadiness(gl);
         if (s.badScenes.length) throw new Error(`Failed assets: ${s.badScenes.join(', ')}`);
         return s.scenes === 28 && s.readyScenes === 28 && !s.loadingImages && s.groups > 0;
       },
@@ -126,19 +136,21 @@ try {
           if (!audit && f >= warmup) { cpu.push(flushed - start); completed.push(done - start); }
         }
         const result = { cpu, completed, width: gl.drawingBufferWidth, height: gl.drawingBufferHeight,
-          attributes: gl.getContextAttributes(), setup: input.aquarium ? aquariumReadiness(gl) : null, startup };
+          attributes: gl.getContextAttributes(), setup: cubeProbe ? cubeProbe.cubeReadiness(gl, window) :
+            input.aquarium ? aquariumReadiness(gl) : null, startup };
         if (audit) {
           const before = { ...hooks?.stats };
           let setters = 0;
           const ranges = [];
-          const method = input.aquarium ? 'drawElements' : 'drawArrays';
-          const otherMethod = input.aquarium ? 'drawArrays' : 'drawElements';
+          const method = input.indexed ? 'drawElements' : 'drawArrays';
+          const otherMethod = input.indexed ? 'drawArrays' : 'drawElements';
           let extraDraws = 0;
           const other = gl[otherMethod];
           gl[otherMethod] = function(...args) { extraDraws++; return other.apply(this, args); };
           const draw = gl[method], uniform = gl.uniform1f;
-          gl[method] = function(...args) { ranges.push(args); return draw.apply(this, args); };
+          gl[method] = function(...args) { ranges.push(args); cube?.draw(); return draw.apply(this, args); };
           gl.uniform1f = function(location, value) { setters++; return uniform.call(this, location, value); };
+          cube?.beginFrame();
           frame();
           const afterFlush = { ...hooks?.stats };
           const raw = new Uint8Array(result.width * result.height * 4);
@@ -146,20 +158,26 @@ try {
           await complete();
           Object.assign(result, { before, afterFlush, afterFence: { ...hooks?.stats }, setters, ranges, draws: ranges.length, extraDraws,
             tick, randomState: seed, raw: raw.toBase64() });
+          result.glError = gl.getError();
+          if (cube) {
+            result.cubeWork = cube.work();
+            result.cubeFaces = cube.readFaces().map(({ data, ...face }) => ({ ...face, raw: data.toBase64() }));
+          }
         }
         const debug = !hooks && gl.getExtension('WEBGL_debug_renderer_info');
         const start = performance.now();
         let next;
         do { next = performance.now(); } while (next === start);
-        return { ...result, timerStep: next - start, glError: gl.getError(), errors: hooks?.errors ?? [],
+        return { ...result, timerStep: next - start, glError: result.glError ?? gl.getError(), errors: hooks?.errors ?? [],
           adapter: hooks?.environment.adapter ?? gl.getParameter(debug?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER) };
       },
     };
-  }, { core, input: { canvasId: input.canvasId, aquarium: input.aquarium }, seed, epoch, tickDuration });
+  }, { core, input: { canvasId: input.canvasId, aquarium: input.aquarium, cubemap: input.cubemap,
+    indexed: input.indexed }, seed, epoch, tickDuration, audit });
   await page.evaluate(html => { document.open(); document.write(html); document.close(); }, input.html);
-  await page.waitForFunction(() => window.nativeTask176.ready(), undefined, { polling: 50, timeout: 45000 });
+  await page.waitForFunction(() => window.nativeScene.ready(), undefined, { polling: 50, timeout: 45000 });
   await page.waitForLoadState('networkidle');
-  const result = await page.evaluate(([w, n, a]) => window.nativeTask176.run(w, n, a), [warmup, samples, audit]);
+  const result = await page.evaluate(([w, n, a]) => window.nativeScene.run(w, n, a), [warmup, samples, audit]);
   Object.assign(result, { scene, route, mode, version, revision: input.revision, warmup, samples,
     html: hash(input.html), assets, messages, pageErrors: errors });
   const { rawWidth, rawHeight } = input;
@@ -173,17 +191,30 @@ try {
     await writeFile(stem + '-raw.png', PNG.sync.write({ width: rawWidth, height: rawHeight, data: raw }));
     result.rgba = { raw: hash(raw), presented: hash(image.data) };
     result.presentation = 'Chrome compositor canvas screenshot, including page overlays';
-    if (input.aquarium) {
+    if (input.indexed) {
       assertOpaqueRgba(raw);
       // Record an additional canvas-only screenshot without changing any scene
       // clocks or rendering inputs. Preserve the unmodified capture above.
-      await page.addStyleTag({ content: '#info, .fpsContainer, #uiContainer, #msgContainer { visibility: hidden !important }' });
+      await page.addStyleTag({ content: input.cubemap ? '#info, #fpsContainer { visibility: hidden !important }' :
+        '#info, .fpsContainer, #uiContainer, #msgContainer { visibility: hidden !important }' });
       const canvasOnly = PNG.sync.read(await canvas.screenshot({ path: stem + '-canvas-only.png' }));
       result.rgba.canvasOnly = hash(canvasOnly.data);
+      if (input.cubemap) {
+        const pixel = (27 * width + 35) * 4;
+        result.chromeAlternateProbe = { x: 35, y: 27, presented: [...image.data.subarray(pixel, pixel + 4)],
+          canvasOnly: [...canvasOnly.data.subarray(pixel, pixel + 4)] };
+      }
     }
     assert.equal(result.ranges.length, input.draws);
     assert.equal(result.extraDraws, 0);
-    if (!input.aquarium) assert.equal(result.setters, input.setters);
+    if (!input.indexed) assert.equal(result.setters, input.setters);
+    if (result.cubeFaces) {
+      result.cubeFaces = await Promise.all(result.cubeFaces.map(async ({ raw, ...face }) => {
+        const data = Buffer.from(raw, 'base64');
+        await writeFile(`${stem}-face-${face.name}.png`, PNG.sync.write({ width: faceSize, height: faceSize, data }));
+        return { ...face, ...describeFace(data), sha256: hash(data) };
+      }));
+    }
     assert(new Set(raw).size > 20, 'Blank or unexpectedly uniform Chrome raw scene');
   }
   await writeFile(stem + '.json', JSON.stringify(result, null, 2) + '\n');

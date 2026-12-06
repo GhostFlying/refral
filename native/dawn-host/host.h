@@ -10,7 +10,14 @@
 #include "refral_native.h"
 
 namespace refral {
-enum class RunPolicy { kAuto, kOrdinary, kPending, kRejected, kReady };
+enum class RunPolicy {
+  kAuto,
+  kOrdinary,
+  kPending,
+  kRejected,
+  kReady,
+  kTwoStage
+};
 
 struct SampledElement {
   uint32_t type, sampler_binding, texture_binding;
@@ -18,7 +25,9 @@ struct SampledElement {
 
 struct Executable {
   std::string vertex, fragment, vertex_entry, fragment_entry, run, run_entry;
+  std::string run_fragment, run_fragment_entry;
   uint32_t v_bytes = 0, f_bytes = 0, driver_bytes = 0, run_stride = 0;
+  uint32_t run_f_stride = 0, run_locations = 0, run_variables = 0;
   std::vector<SampledElement> sampled;
 };
 
@@ -30,6 +39,9 @@ struct Executable {
   X(run_pending)                              \
   X(run_rejected)                             \
   X(run_suppressed)                           \
+  X(run_derivative_denied)                    \
+  X(two_stage_rows)                           \
+  X(two_stage_fallback_rows)                  \
   X(run_promoted)                             \
   X(vertex_binds)                             \
   X(index_binds)                              \

@@ -15,7 +15,8 @@ export async function runNodeThree(scene, input, route, policy, audit, stem, war
   assert.equal(REVISION, '162');
   const rust = route === 'rust-dawn';
   const { rawWidth: width, rawHeight: height } = input;
-  const factory = rust ? await api.prepareNodeContextFactory({ runPolicy: policy, audit, autoFlush: false }) : null;
+  const addonPath = process.env.REFRAL_NODE_TEST_ADDON;
+  const factory = rust ? await api.prepareNodeContextFactory({ runPolicy: policy, audit, autoFlush: false, addonPath }) : null;
   const canvas = rust ? new api.NodeCanvas(factory, width, height) :
     Object.assign(new EventTarget(), { width, height });
   const started = performance.now();

@@ -17,7 +17,8 @@ export async function prepareNodeContextFactory(options) {
     try {
       runtime = await import('../../artifacts/node-dawn/refral-node.mjs');
     } catch (cause) {
-      throw new Error('Could not load the Node Refral runtime. Run pnpm native:build.', { cause });
+      const location = new URL('../../artifacts/node-dawn/refral-node.mjs', import.meta.url);
+      throw new Error(`Could not load the Node Refral runtime at ${location.href}. Run pnpm native:build in this worktree.`, { cause });
     }
   }
   return runtime.prepareNodeContextFactory({

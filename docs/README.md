@@ -36,6 +36,7 @@ Current direction is parallel JS/TypeScript and Rust/Wasm semantic cores sharing
 | [Native Dawn offscreen rendering and Dynamic Cubemap](tasks/177-native-rtt-cubemap.md) | Node framebuffer execution, regional readback, six-face comparison and hardware receipts |
 | [Native Dawn Three.js r162 scenes](tasks/178-native-three-scenes.md) | Native vertex inputs and primitives, all eight frozen scenes, differential pixels and hardware timings |
 | [Native WebGL1 parity and CTS](tasks/179-native-webgl1-parity-cts.md) | Node Rust/Dawn API, fourteen extension gates, original CTS and the three-route support matrix |
+| [Native three-backend release report](tasks/180-native-fast-bindings-release.md) | Aquarium pixel diagnosis, measured V8 bindings and V+F, and the eight-scene hardware scorecard |
 
 ADR 003 records the current [parallel-core direction](adr/003-parallel-cores.md). ADR 001 records the earlier [small-core experiment and initial JS implementation choice](adr/001-runtime-core.md). ADR 002 documents the [ANGLE Wasm compiler](adr/002-compiler.md).
 

@@ -295,7 +295,7 @@ error semantics, reentry, resource retention, and simulated and real Dawn
 loss/recovery. The 58 support entries and their portable validation are
 unchanged. The full native GPU correctness command ran as part of the scene
 campaign. Rust formatting, native unit tests (20), the stdlib-only C++/Rust
-ABI check, doctor, `pnpm check` (491 JS unit tests plus tooling and Rust),
+ABI check, doctor, `pnpm check` (492 JS unit tests plus tooling and Rust),
 `pnpm ci:check` and actual-Wasm adapter tests (109) passed. Doctor notes the
 optional pinned Emscripten checkout is absent in this worktree. No compiler
 rebuild was required.

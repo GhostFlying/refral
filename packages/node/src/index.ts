@@ -1,10 +1,12 @@
 import { flipRows } from './flip-rows.ts';
 import { createRequire } from 'node:module';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { COMPILER_LIMITS, createCompiler, createCompilerRegistry } from '@refral/compiler';
 import { GL, allocateContextId } from '@refral/core-api';
 import type {
-  BufferHandle, BufferSnapshot, Compiler, DrawingCore, LinkedProgram, LogicalHandle, PixelUpload, TargetSnapshot, VertexRunVariant,
+  BufferHandle, BufferSnapshot, Compiler, DrawingCore, LinkedProgram, LogicalHandle, PixelUpload,
+  TargetSnapshot, TwoStageRunVariant, VertexRunVariant,
 } from '@refral/core-api';
 import { createRuntimeContextFactory } from '@refral/webgl';
 import type { FacadeRuntimeHost } from '@refral/webgl';
@@ -14,7 +16,7 @@ import { inspectNodeImageData } from './image-data.ts';
 import type { PlatformImageSource } from '@refral/webgl';
 
 export const NODE_DAWN_ROUTE = 'node-rust-dawn';
-export type RunPolicy = 'auto' | 'ordinary' | 'pending' | 'rejected' | 'ready';
+export type RunPolicy = 'auto' | 'ordinary' | 'pending' | 'rejected' | 'ready' | 'two-stage';
 
 const normalizedOperations = [
   'activeTexture', 'bindTexture', 'texParameteri', 'generateMipmap', 'pixelStorei', 'enable', 'disable',
@@ -49,7 +51,7 @@ type TextureCall = (...args: [...TextureNumbers, data: Uint8Array | null, flags:
 export interface NativeContext extends Partial<Record<NormalizedOperation, (...args: unknown[]) => unknown>> {
   invoke(operation: string, args: readonly unknown[]): unknown;
   commit(link: boolean, handle: LogicalHandle, request: number, artifact: number, success: boolean,
-    log: string, program?: LinkedProgram, run?: VertexRunVariant | null): boolean;
+    log: string, program?: LinkedProgram, run?: VertexRunVariant | null, both?: TwoStageRunVariant | null): boolean;
   releaseArtifact(id: number): void;
   uniform1f(contextId: number, slot: number, generation: number, value: number): void;
   uniform1i(contextId: number, slot: number, generation: number, value: number): void;
@@ -100,16 +102,27 @@ function artifact(relative: string) {
 
 /** Preparation only. Merely importing this package does not resolve or load a native binary. */
 export async function prepareNodeContextFactory(options: NodeContextOptions = {}) {
-  const addonPath = options.addonPath ??
-    fileURLToPath(artifact('refral.node'));
+  const addonPath = options.addonPath === undefined ? fileURLToPath(artifact('refral.node')) : resolve(options.addonPath);
+  const current = `${process.version}, ABI ${process.versions.modules}, V8 ${process.versions.v8}, ${process.platform}/${process.arch}`;
+  if (process.platform !== 'darwin' || process.arch !== 'arm64' || process.version !== 'v24.14.0' ||
+      process.versions.modules !== '137' || process.versions.v8 !== '13.6.233.17-node.41')
+    throw new Error(`Node Dawn needs the locked arm64 macOS Node 24.14.0 runtime (ABI 137, V8 13.6.233.17-node.41). Found ${current}.`);
   let binding: NativeBinding;
   try {
     binding = createRequire(import.meta.url)(addonPath) as NativeBinding;
   } catch (cause) {
-    throw new Error(`Could not load the Node Dawn addon (${addonPath}). Run pnpm native:build.`, { cause });
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    const hint = (cause as NodeJS.ErrnoException)?.code === 'ERR_DLOPEN_FAILED'
+      ? 'Check that the pinned Chromium Dawn and Skia dylibs remain at the build rpath. Set CHROMIUM_SRC and rebuild with pnpm native:build.'
+      : 'Run pnpm native:build in this worktree or set addonPath to the built addon.';
+    throw new Error(`Could not load the Node Dawn addon at ${addonPath}. ${hint}\n${detail}`, { cause });
   }
-  const compiler = options.compiler ?? await createCompiler(options.compilerBaseURL ??
-    artifact('../compiler/').href);
+  const compilerURL = options.compilerBaseURL ?? artifact('../compiler/').href;
+  let compiler: Compiler;
+  try { compiler = options.compiler ?? await createCompiler(compilerURL); }
+  catch (cause) {
+    throw new Error(`Could not load the ANGLE Wasm compiler from ${compilerURL}. Run pnpm compiler:build or set compilerBaseURL.`, { cause });
+  }
   return prepareNodeRuntime(binding, compiler, options);
 }
 
@@ -139,7 +152,7 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
     [GL.MAX_RENDERBUFFER_SIZE, maxTextureDimension2D],
   ]);
   const policy = options.runPolicy ?? 'auto';
-  if (!['auto', 'ordinary', 'pending', 'rejected', 'ready'].includes(policy))
+  if (!['auto', 'ordinary', 'pending', 'rejected', 'ready', 'two-stage'].includes(policy))
     throw new RangeError('Invalid native draw-run policy.');
   let poll: ReturnType<typeof setInterval> | undefined;
   let replaceDevice = false;
@@ -228,8 +241,9 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
           } else {
             const { artifactId, result } = registry.link(vertex, fragment, new Map(bindings));
             const supported = result.success;
-            const run = supported ? result.buildVertexRunVariant?.(result) : null;
-            if (!native.commit(true, program, request, artifactId, supported, result.log, result, run) || !supported)
+            const both = supported && policy === 'two-stage' ? result.buildTwoStageRunVariant?.(result) : null;
+            const run = supported && policy !== 'two-stage' ? result.buildVertexRunVariant?.(result) : both?.vertex;
+            if (!native.commit(true, program, request, artifactId, supported, result.log, result, run, both) || !supported)
               registry.release([artifactId]);
           }
         }

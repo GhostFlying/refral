@@ -10,10 +10,11 @@ const extensions = ['EXT_blend_minmax', 'EXT_depth_clamp', 'EXT_frag_depth', 'EX
   'EXT_shader_texture_lod', 'EXT_sRGB', 'OES_element_index_uint', 'OES_fbo_render_mipmap',
   'OES_standard_derivatives', 'OES_texture_float', 'OES_texture_float_linear',
   'OES_vertex_array_object', 'WEBGL_debug_shaders', 'WEBGL_lose_context'];
-const factory = await prepareNodeContextFactory({ audit: true, autoFlush: false });
+const addonPath = process.env.REFRAL_NODE_TEST_ADDON ?? resolve('artifacts/node-dawn/refral.node');
+const factory = await prepareNodeContextFactory({ audit: true, autoFlush: false, addonPath });
 const canvas = new NodeCanvas(factory, 8, 8);
 const gl = canvas.getContext('webgl', { stencil: true });
-const isolatedFactory = await prepareNodeContextFactory({ audit: true, autoFlush: false });
+const isolatedFactory = await prepareNodeContextFactory({ audit: true, autoFlush: false, addonPath });
 const reference = new NodeCanvas(isolatedFactory, 8, 8);
 const other = reference.getContext('webgl');
 const hooks = getNodeTestingHooks(gl), monitor = getNodeTestingHooks(other);
@@ -218,7 +219,7 @@ try {
   const deviceLost = event(canvas, 'webglcontextlost');
   const otherLost = event(reference, 'webglcontextlost');
   const deviceRestored = event(canvas, 'webglcontextrestored');
-  createRequire(import.meta.url)(resolve('artifacts/node-dawn/refral.node')).forceDeviceLossForTesting();
+  createRequire(import.meta.url)(addonPath).forceDeviceLossForTesting();
   const real = await deviceLost;
   assert.match(real.statusMessage, /Refral loss probe/);
   await otherLost;

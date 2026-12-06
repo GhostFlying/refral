@@ -1,5 +1,8 @@
 #include <node.h>
 #include <v8.h>
+#ifdef REFRAL_V8_FAST_API
+#include <v8-fast-api-calls.h>
+#endif
 
 #include <array>
 #include <cstring>
@@ -17,6 +20,13 @@ namespace refral {
 namespace {
 using namespace v8;
 using Call = FunctionCallbackInfo<Value>;
+
+#ifdef REFRAL_V8_FAST_API
+enum HotSite { kOneF, kOneI, kThree, kFour, kMat3, kMat4, kArrays, kElements };
+constexpr std::array<const char*, 8> kHotNames = {
+    "uniform1f",        "uniform1i",        "uniform3fv", "uniform4fv",
+    "uniformMatrix3fv", "uniformMatrix4fv", "drawArrays", "drawElements"};
+#endif
 
 Local<String> Key(Isolate* isolate, const char* key) {
   return String::NewFromUtf8(isolate, key, NewStringType::kInternalized)
@@ -264,9 +274,20 @@ struct Context {
                                                              rf_native_drop};
   Global<Object> handle;
   bool disposed = false;
+#ifdef REFRAL_V8_FAST_API
+  bool audit_bindings;
+  std::array<std::array<uint64_t, 2>, kHotNames.size()> binding_calls{};
+#endif
 
   Context(Environment& e, const RfContextOptions& o, RunPolicy p, bool audit)
-      : env(e), device(e.device), host(std::make_unique<Host>(*device, p, audit)) {
+      : env(e),
+        device(e.device),
+        host(std::make_unique<Host>(*device, p, audit))
+#ifdef REFRAL_V8_FAST_API
+        ,
+        audit_bindings(audit)
+#endif
+  {
     auto executor = host->Executor();
     rust.reset(rf_native_create(&o, &executor));
     if (!rust)
@@ -354,6 +375,43 @@ void Check(uint32_t status, Context& c, std::string_view operation) {
                                ": native ABI rejected the operation");
   }
 }
+
+#ifdef REFRAL_V8_FAST_API
+void CountBinding(Context& c, HotSite site, bool fast) {
+  if (c.audit_bindings) ++c.binding_calls[site][fast];
+}
+
+// V8's signed FunctionTemplate checks the receiver before entering either
+// callback. Check the actual receiver field and the environment registry too.
+template <HotSite Site, class F>
+void FastFixed(Local<Object> receiver, FastApiCallbackOptions& options,
+               F perform) noexcept {
+  auto* i = options.isolate;
+  try {
+    if (receiver->InternalFieldCount() != 1)
+      throw std::invalid_argument("expected a native Refral context receiver");
+    auto* env = static_cast<Environment*>(options.data.As<External>()->Value());
+    auto* c =
+        static_cast<Context*>(receiver->GetAlignedPointerFromInternalField(0));
+    if (!c || !env->contexts.contains(c))
+      throw std::invalid_argument("invalid native Refral context");
+    CountBinding(*c, Site, true);
+    Check(perform(Live(*c)), *c, kHotNames[Site]);
+  } catch (const std::invalid_argument& e) {
+    HandleScope handles(i);
+    Throw(i, e.what(), true);
+  } catch (const std::exception& e) {
+    HandleScope handles(i);
+    Throw(i, e.what());
+  } catch (...) {
+    HandleScope handles(i);
+    Throw(i, "native Refral operation failed");
+  }
+}
+#define RF_COUNT_SLOW(c, site) CountBinding(c, site, false)
+#else
+#define RF_COUNT_SLOW(c, site)
+#endif
 void Invoke(const Call& args) {
   Guard(args, [&](Isolate* i) {
     auto& c = Receiver(args);
@@ -535,6 +593,7 @@ RF_EXTENDED_OPERATIONS(RF_EXTENDED_NAME)
 void Uniform1f(const Call& args) {
   GuardFixed(args, [&] {
     auto& c = Receiver(args);
+    RF_COUNT_SLOW(c, kOneF);
     const auto location = UniformHandle(args);
     const auto value = Num(args[3]);
     Check(rf_native_uniform1f(Live(c), location, value), c, "uniform1f");
@@ -543,6 +602,7 @@ void Uniform1f(const Call& args) {
 void Uniform1i(const Call& args) {
   GuardFixed(args, [&] {
     auto& context = Receiver(args);
+    RF_COUNT_SLOW(context, kOneI);
     Check(rf_native_uniform1i(Live(context), UniformHandle(args), Int(args[3])),
           context, "uniform1i");
   });
@@ -551,6 +611,7 @@ template <unsigned Matrix>
 void UniformSpan(const Call& args) {
   GuardFixed(args, [&] {
     auto& context = Receiver(args);
+    RF_COUNT_SLOW(context, Matrix == 3 ? kMat3 : Matrix == 4 ? kMat4 : kFour);
     const auto location = UniformHandle(args);
     const auto input = args[Matrix ? 4 : 3];
     if (!input->IsFloat32Array())
@@ -610,6 +671,7 @@ void TexturePixels(const Call& args) {
 void Uniform3fv(const Call& args) {
   GuardFixed(args, [&] {
     auto& c = Receiver(args);
+    RF_COUNT_SLOW(c, kThree);
     const auto location = UniformHandle(args);
     const auto data = ReadView(args[3]);
     if (!args[3]->IsFloat32Array() || data.bytes != 12)
@@ -623,6 +685,7 @@ void Uniform3fv(const Call& args) {
 void DrawArrays(const Call& args) {
   GuardFixed(args, [&] {
     auto& c = Receiver(args);
+    RF_COUNT_SLOW(c, kArrays);
     Check(rf_native_draw_arrays(Live(c), Uint(args[0]), Int(args[1]),
                                 Int(args[2])),
           c, "drawArrays");
@@ -631,11 +694,90 @@ void DrawArrays(const Call& args) {
 void DrawElements(const Call& args) {
   GuardFixed(args, [&] {
     auto& c = Receiver(args);
+    RF_COUNT_SLOW(c, kElements);
     Check(rf_native_draw_elements(Live(c), Uint(args[0]), Int(args[1]),
                                   Uint(args[2]), Num(args[3])),
           c, "drawElements");
   });
 }
+#ifdef REFRAL_V8_FAST_API
+RfHandle FastLocation(Local<Value> a, Local<Value> b, Local<Value> c) {
+  const auto owner = Uint(a), slot = Uint(b), generation = Uint(c);
+  return {owner || slot || generation ? 4u : 0u, owner, slot, generation};
+}
+void FastUniform1f(Local<Object> receiver, Local<Value> owner,
+                   Local<Value> slot, Local<Value> generation, double value,
+                   FastApiCallbackOptions& options) {
+  FastFixed<kOneF>(receiver, options, [&](RfContext* c) {
+    return rf_native_uniform1f(c, FastLocation(owner, slot, generation), value);
+  });
+}
+void FastUniform1i(Local<Object> receiver, Local<Value> owner,
+                   Local<Value> slot, Local<Value> generation,
+                   Local<Value> value, FastApiCallbackOptions& options) {
+  FastFixed<kOneI>(receiver, options, [&](RfContext* c) {
+    return rf_native_uniform1i(c, FastLocation(owner, slot, generation),
+                               Int(value));
+  });
+}
+template <HotSite Site>
+uint32_t FastSpan(RfContext* c, RfHandle location, bool transpose,
+                  Local<Value> value) {
+  if (!value->IsFloat32Array())
+    throw std::invalid_argument("expected normalized floats");
+  // v24.14.0 has no FastApiTypedArray. The normalized V8 value gives us
+  // the same fixed attached backing-store checks as the slow leaf.
+  const auto view = ReadView(value);
+  const auto* data = reinterpret_cast<const float*>(view.data);
+  const auto len = view.bytes / sizeof(float);
+  if constexpr (Site == kThree) {
+    if (len != 3)
+      throw std::invalid_argument(
+          "uniform3fv native leaf requires three floats");
+    return rf_native_uniform3fv(c, location, data);
+  } else if constexpr (Site == kFour) {
+    return rf_native_uniform4fv(c, location, data, len);
+  } else if constexpr (Site == kMat3) {
+    return rf_native_uniform_matrix3fv(c, location, transpose, data, len);
+  } else {
+    return rf_native_uniform_matrix4fv(c, location, transpose, data, len);
+  }
+}
+template <HotSite Site>
+void FastVector(Local<Object> receiver, Local<Value> owner, Local<Value> slot,
+                Local<Value> generation, Local<Value> data,
+                FastApiCallbackOptions& options) {
+  FastFixed<Site>(receiver, options, [&](RfContext* c) {
+    return FastSpan<Site>(c, FastLocation(owner, slot, generation), false,
+                          data);
+  });
+}
+template <HotSite Site>
+void FastMatrix(Local<Object> receiver, Local<Value> owner, Local<Value> slot,
+                Local<Value> generation, Local<Value> transpose,
+                Local<Value> data, FastApiCallbackOptions& options) {
+  FastFixed<Site>(receiver, options, [&](RfContext* c) {
+    return FastSpan<Site>(c, FastLocation(owner, slot, generation),
+                          Bool(transpose), data);
+  });
+}
+void FastDrawArrays(Local<Object> receiver, Local<Value> mode,
+                    Local<Value> first, Local<Value> count,
+                    FastApiCallbackOptions& options) {
+  FastFixed<kArrays>(receiver, options, [&](RfContext* c) {
+    return rf_native_draw_arrays(c, Uint(mode), Int(first), Int(count));
+  });
+}
+void FastDrawElements(Local<Object> receiver, Local<Value> mode,
+                      Local<Value> count, Local<Value> type, double offset,
+                      FastApiCallbackOptions& options) {
+  FastFixed<kElements>(receiver, options, [&](RfContext* c) {
+    return rf_native_draw_elements(c, Uint(mode), Int(count), Uint(type),
+                                   offset);
+  });
+}
+#endif
+#undef RF_COUNT_SLOW
 void Resize(const Call& args) {
   Guard(args, [&](Isolate*) {
     auto& c = Receiver(args);
@@ -740,6 +882,14 @@ void Commit(const Call& args) {
         exec.run_entry = Utf8(i, Get(i, args[7], "entryPoint"));
         exec.run_stride = Uint(Get(i, args[7], "stride"));
       }
+      if (!args[8]->IsNullOrUndefined()) {
+        const auto fragment = Get(i, args[8], "fragment");
+        exec.run_fragment = Utf8(i, Get(i, fragment, "wgsl"));
+        exec.run_fragment_entry = Utf8(i, Get(i, fragment, "entryPoint"));
+        exec.run_f_stride = Uint(Get(i, fragment, "stride"));
+        exec.run_locations = Uint(Get(i, args[8], "locationLimit"));
+        exec.run_variables = Uint(Get(i, args[8], "variables"));
+      }
     }
     Result reply{i, Null(i)};
     Check(rf_native_commit(Live(c), link, h, req, id, success, Bytes(log),
@@ -769,6 +919,14 @@ void StatsForTesting(const Call& args) {
 #define RF_STAT(name) Set(i, obj, #name, Number::New(i, stats.name));
     RF_COUNTERS(RF_STAT)
 #undef RF_STAT
+#ifdef REFRAL_V8_FAST_API
+    for (size_t site = 0; site < kHotNames.size(); ++site) {
+      for (bool fast : {false, true}) {
+        auto name = std::string(fast ? "fast_" : "slow_") + kHotNames[site];
+        Set(i, obj, name.c_str(), Number::New(i, c.binding_calls[site][fast]));
+      }
+    }
+#endif
     const auto memory = c.device->Memory();
     Set(i, obj, "live_dawn_buffers", Number::New(i, memory.buffers));
     Set(i, obj, "live_dawn_buffer_bytes", Number::New(i, memory.buffer_bytes));
@@ -887,11 +1045,12 @@ void Create(const Call& args) {
         config.buffer_limit > env.device->limits().maxBufferSize)
       throw std::invalid_argument("native context exceeds Dawn limits");
     auto p = Utf8(i, Get(i, o, "policy"));
-    const auto policy = p == "ordinary"   ? RunPolicy::kOrdinary
-                        : p == "pending"  ? RunPolicy::kPending
-                        : p == "rejected" ? RunPolicy::kRejected
-                        : p == "ready"    ? RunPolicy::kReady
-                                          : RunPolicy::kAuto;
+    const auto policy = p == "ordinary"    ? RunPolicy::kOrdinary
+                        : p == "two-stage" ? RunPolicy::kTwoStage
+                        : p == "pending"   ? RunPolicy::kPending
+                        : p == "rejected"  ? RunPolicy::kRejected
+                        : p == "ready"     ? RunPolicy::kReady
+                                           : RunPolicy::kAuto;
     auto c = std::make_unique<Context>(env, config, policy,
                                        Bool(Get(i, o, "audit")));
     Local<Object> object;
@@ -958,12 +1117,38 @@ NODE_MODULE_INIT() {
   method("invoke", Invoke);
   method("commit", Commit);
   method("releaseArtifact", Release);
+#ifdef REFRAL_V8_FAST_API
+  const auto hot_method = [&](const char* name, FunctionCallback callback,
+                              int length, const CFunction* fast, bool own) {
+    Local<Template> target = own ? Local<Template>(prototype)
+                                 : Local<Template>(type->PrototypeTemplate());
+    target->Set(Key(isolate, name),
+                FunctionTemplate::New(isolate, callback, data, signature,
+                                      length, ConstructorBehavior::kThrow,
+                                      SideEffectType::kHasSideEffect, fast));
+  };
+#define RF_HOT(name, slow, fast, length, own)                \
+  static const CFunction api_##name = CFunction::Make(fast); \
+  hot_method(#name, slow, length, &api_##name, own)
+  RF_HOT(uniform1f, Uniform1f, FastUniform1f, 4, true);
+  RF_HOT(uniform1i, Uniform1i, FastUniform1i, 4, false);
+  RF_HOT(uniform3fv, Uniform3fv, FastVector<kThree>, 4, true);
+  RF_HOT(uniform4fv, UniformSpan<0>, FastVector<kFour>, 4, false);
+  RF_HOT(uniformMatrix3fv, UniformSpan<3>, FastMatrix<kMat3>, 5, false);
+  RF_HOT(uniformMatrix4fv, UniformSpan<4>, FastMatrix<kMat4>, 5, false);
+  RF_HOT(drawArrays, DrawArrays, FastDrawArrays, 3, true);
+  RF_HOT(drawElements, DrawElements, FastDrawElements, 4, true);
+#undef RF_HOT
+#else
   method("uniform1f", Uniform1f);
   extended_method("uniform1i", Uniform1i);
   method("uniform3fv", Uniform3fv);
   extended_method("uniform4fv", UniformSpan<0>);
   extended_method("uniformMatrix3fv", UniformSpan<3>);
   extended_method("uniformMatrix4fv", UniformSpan<4>);
+  method("drawArrays", DrawArrays);
+  method("drawElements", DrawElements);
+#endif
   extended_method("bufferSubData", BufferSubData);
   extended_method("texImage2D", TexturePixels<false>);
   extended_method("texSubImage2D", TexturePixels<true>);
@@ -976,8 +1161,6 @@ NODE_MODULE_INIT() {
   RF_EXTENDED_OPERATIONS(RF_REGISTER_EXTENDED)
 #undef RF_REGISTER_EXTENDED
 #undef RF_EXTENDED_OPERATIONS
-  method("drawArrays", DrawArrays);
-  method("drawElements", DrawElements);
   method("resize", Resize);
   method("read", Read);
   method("stats", StatsForTesting);

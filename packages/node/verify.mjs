@@ -304,10 +304,10 @@ for (const scene of selected) {
           assert.equal(stats.physical_draws, scene === 'aquarium' ? 610 : 20_110);
           assert.equal(stats.fused_rows, 0);
         } else {
-          assert(stats.fused_rows >= 19_676, `Only ${stats.fused_rows} rows fused`);
-          const ordinaryRows = stats.logical_draws - stats.fused_rows;
-          assert(stats.physical_draws > ordinaryRows && stats.physical_draws <= ordinaryRows + 32,
-            `Encoded ${stats.physical_draws} physical draws for ${ordinaryRows} unfused rows`);
+          // The frozen Aquarium fragment programs sample with implicit LOD.
+          // Their physical draw boundaries are correctness-critical on Metal.
+          assert(stats.run_derivative_denied > 0);
+          assert.deepEqual([stats.logical_draws, stats.physical_draws, stats.fused_rows], [20_110, 20_110, 0]);
         }
       return true;
     });
@@ -354,6 +354,8 @@ for (const scene of selected) {
       const left = label(a), right = label(b);
       const row = { scene, kind, left, right, invalidCapture, ...compare(join(folder, `${left}-${kind}.png`),
         join(folder, `${right}-${kind}.png`), join(folder, 'diff', `${left}-${right}-${kind}.png`)) };
+      if (scene === 'aquarium-20k' && kind === 'raw' && left === 'rust-dawn-auto' && right === 'rust-dawn-ordinary')
+        attempt({ scene, route: left, mode: 'pixel-parity' }, () => assert(row.rgbaExact));
       row.nativeTolerance = nativeTolerance(row);
       picture.push({ ...row, status: mismatchStatus(row) });
     }

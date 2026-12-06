@@ -25,7 +25,8 @@ if (input.three) {
 async function runExternal() {
 const rust = route === 'rust-dawn';
 assert(rust || route === 'angle-dawn');
-const factory = rust ? await api.prepareNodeContextFactory({ runPolicy: policy, audit, autoFlush: false }) : null;
+const addonPath = process.env.REFRAL_NODE_TEST_ADDON;
+const factory = rust ? await api.prepareNodeContextFactory({ runPolicy: policy, audit, autoFlush: false, addonPath }) : null;
 const binding = rust ? null : createRequire(import.meta.url)(resolve('artifacts/node-dawn/angle.node'));
 const started = performance.now();
 const url = new URL(`http://refral.local/upstream/${input.file}${input.query}`);

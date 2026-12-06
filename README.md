@@ -154,3 +154,6 @@ the addon does not load Dawn or require a native binary.
 known gaps. It does not change any file's disposition. See
 [Task 179](docs/tasks/179-native-webgl1-parity-cts.md) for the environment,
 assertion counts, platform gaps, and verification commands.
+The [three-backend release report](docs/tasks/180-native-fast-bindings-release.md)
+records the fresh eight-scene hardware comparison and the status of the
+experimental V8 Fast API and two-stage draw-run paths.

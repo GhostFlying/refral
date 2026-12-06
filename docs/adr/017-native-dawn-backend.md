@@ -146,3 +146,25 @@ constructing a new device and a fresh semantic generation. Device generations
 remain individually observable by contexts from different Node factories.
 The public context wrapper survives restoration. Browser device-loss policy
 is unchanged.
+
+## Task 180 release decisions
+
+The public facade remains unchanged. An experimental build can install V8
+`CFunction` callbacks on the private, receiver-signed native methods. The
+estimated win is workload-specific and the build is opt-in. Node 24.14.0,
+ABI 137 and V8 `13.6.233.17-node.41` are pinned. The Fast API header pin and
+license are in [Third-party provenance](../../THIRD_PARTY.md). Neither Dawn nor
+V8 links into the portable Rust and C++ ABI checks.
+
+The native Metal policy preserves physical draw boundaries for fragment
+programs that may use implicit texture gradients. The V-only compiler proof
+does not cover these fragment operations. Task 180's Aquarium captures
+exclude uniform row addressing as the cause of the material pixel deltas.
+The fallback leaves the ordinary shader, GL state and thresholds unchanged.
+
+`runPolicy: 'two-stage'` selects the optional independent V+F executable
+certified by the shared compiler. The executor holds a bounded owned slab,
+validates the optional pipeline, and uses aligned V and F ranges in a shared
+storage page. Unencoded rows have both original uniform stages available
+for ordinary replay. Core semantics and the native ABI version are unchanged.
+Measurements and limitations are in the [Task 180 report](../tasks/180-native-fast-bindings-release.md).

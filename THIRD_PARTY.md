@@ -51,6 +51,15 @@ macOS. The PNG path uses the existing pinned pngjs package. None of the native
 components are needed by the package import or the Linux required checks.
 See [Task 176](docs/tasks/176-native-textures-aquarium.md) for decoder verification.
 
+The optional `REFRAL_V8_FAST_API=1` native build uses the BSD-licensed
+`deps/v8/include/v8-fast-api-calls.h` from the Node.js `v24.14.0` source
+distribution, with upstream V8 terms in `deps/v8/LICENSE`. The locked Node
+ABI is 137 and V8 is `13.6.233.17-node.41`. The header checksum is
+`c6c8b22ebf8014ef5b1cb04bec2af7549754cede52b745474aae1762e060b842`.
+The arm64 binary headers did not ship this file. The build verifies the
+checksum for either a supplied or fetched source header. The normal native
+build does not fetch it, and portable builds do not use it.
+
 ## Node CTS platform fixtures
 
 The Node CTS command uses pinned jsdom for HTML parsing, script/include

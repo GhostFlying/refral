@@ -1065,6 +1065,10 @@ pub unsafe extern "C" fn rf_native_invoke(
     if matches!(op, "drawArrays" | "drawElements") {
         return ctx.draw(op == "drawElements", std::array::from_fn(num));
     }
+    // These normalized setters cannot write a sampler or publish a resource
+    // operation. The host already owns the preceding V/F row, and the core's
+    // fragment version invalidates a V-only repeat when F changes.
+    let uniform_only = matches!(op, "uniform2f" | "uniform3f" | "uniform4f");
     if matches!(op, "texImage2D" | "texSubImage2D") {
         if args.len() != 9 {
             return INVALID_ABI;
@@ -1081,11 +1085,15 @@ pub unsafe extern "C" fn rf_native_invoke(
                 .upload_texture(op == "texSubImage2D", std::array::from_fn(num), source);
         return ctx.publish_reply(reply, out);
     }
-    let status = ctx.barrier(match op {
-        "flush" => FLUSH,
-        "finish" => FINISH,
-        _ => BREAK,
-    });
+    let status = if uniform_only {
+        OK
+    } else {
+        ctx.barrier(match op {
+            "flush" => FLUSH,
+            "finish" => FINISH,
+            _ => BREAK,
+        })
+    };
     if status != OK {
         return status;
     }

@@ -244,7 +244,8 @@ struct SampledLayout {
 };
 struct Program {
   Executable meta;
-  Shader vertex, fragment, run;
+  Shader vertex, fragment, run, run_fragment;
+  bool separate_fragment_draws = false;
   GroupLayout ordinary_group, run_group;
   std::map<uint32_t, SampledLayout> layouts;
   std::map<PipelineKeyWords, Pipeline> ordinary;
@@ -255,6 +256,7 @@ struct Program {
   };
   std::map<PipelineKeyWords, std::unique_ptr<Variant>> variants;
   std::map<BindKey, Group> ordinary_bindings, run_bindings;
+  std::map<std::pair<size_t, uint32_t>, Group> both_bindings;
 };
 struct DriverBinding {
   std::array<uint32_t, 6> key;
@@ -287,6 +289,10 @@ struct PreparedDraw {
 struct PendingRun {
   PreparedDraw draw;
   uint32_t stride = 0, rows = 0, capacity = 0;
+};
+struct PendingBoth {
+  PreparedDraw draw;
+  uint32_t rows = 0, capacity = 0;
 };
 
 // GL object identity and image content generations have independent lifetimes.
@@ -480,6 +486,8 @@ struct Host::State {
   uint32_t anchor_rows = 0, retry_run_at = 0;
   std::optional<PreparedDraw> ordinary_template;
   std::optional<PendingRun> pending;
+  std::optional<PendingBoth> pending_both;
+  bool both_disabled = false;
   std::unique_ptr<uint8_t[]> slab;
   std::vector<std::unique_ptr<Program::Variant>> retired_variants;
 
@@ -501,6 +509,7 @@ struct Host::State {
   ~State() {
     // Callback userdata is retained until its future has been serviced.
     pending.reset();
+    pending_both.reset();
     try {
       if (!broken && !gpu.Lost()) Flush();
       gpu.Finish();
@@ -1481,26 +1490,57 @@ struct Host::State {
   void Install(uint32_t id, Executable executable) {
     Program p;
     p.meta = std::move(executable);
+    // On Metal, merging draws can change a fragment's implicit gradients
+    // and mip selection. The V-only proof only certifies the *vertex*
+    // transform. Keep the ordinary draw boundary whenever WGSL can use
+    // implicit gradients, including calls in generated shader helpers.
+    // Scan the whole module conservatively (unused entries may veto fusion).
+    const std::string_view fragment = p.meta.fragment;
+    for (const auto builtin :
+         {"textureSample(", "textureSampleBias(", "textureSampleCompare(",
+          "dpdx", "dpdy", "fwidth"}) {
+      if (fragment.find(builtin) != std::string_view::npos) {
+        p.separate_fragment_draws = true;
+        break;
+      }
+    }
     if (p.meta.sampled.size() > 32)
       throw std::runtime_error("too many native sampled texture elements");
     p.vertex = MakeShader(p.meta.vertex);
     p.fragment = MakeShader(p.meta.fragment);
-    auto layout = [&](bool run) {
-      auto entries = std::array{
-          LayoutEntry(0, WGPUShaderStage_Vertex,
-                      run ? WGPUBufferBindingType_ReadOnlyStorage
-                          : WGPUBufferBindingType_Uniform,
-                      true, std::max(16u, p.meta.v_bytes)),
-          LayoutEntry(1, WGPUShaderStage_Fragment,
-                      WGPUBufferBindingType_Uniform, true, p.meta.f_bytes)};
+    auto layout = [&](bool run, bool both = false) {
+      auto entries =
+          std::array{LayoutEntry(0, WGPUShaderStage_Vertex,
+                                 run ? WGPUBufferBindingType_ReadOnlyStorage
+                                     : WGPUBufferBindingType_Uniform,
+                                 true, std::max(16u, p.meta.v_bytes)),
+                     LayoutEntry(1, WGPUShaderStage_Fragment,
+                                 both ? WGPUBufferBindingType_ReadOnlyStorage
+                                      : WGPUBufferBindingType_Uniform,
+                                 true, p.meta.f_bytes)};
       return Layout({entries.data(), p.meta.f_bytes ? 2u : 1u});
     };
     p.ordinary_group = layout(false);
-    if (!p.meta.run.empty() && p.meta.run_stride == p.meta.v_bytes &&
-        p.meta.run_stride >= 16 &&
-        p.meta.run_stride <= kPageBytes / kRunCutoff &&
-        policy != RunPolicy::kOrdinary && policy != RunPolicy::kRejected &&
-        policy != RunPolicy::kPending) {
+    const auto& limits = gpu.limits();
+    if (policy == RunPolicy::kTwoStage) {
+      if (!p.separate_fragment_draws && !p.meta.run.empty() &&
+          !p.meta.run_fragment.empty() && p.meta.run_stride == p.meta.v_bytes &&
+          p.meta.run_f_stride == p.meta.f_bytes && p.meta.run_stride >= 16 &&
+          p.meta.run_f_stride >= 16 && BothCapacity(p) >= kRunCutoff &&
+          limits.maxStorageBuffersPerShaderStage >= 1 &&
+          limits.maxDynamicStorageBuffersPerPipelineLayout >= 2 &&
+          p.meta.run_locations <= limits.maxInterStageShaderVariables &&
+          p.meta.run_variables <= limits.maxInterStageShaderVariables) {
+        p.run = MakeShader(p.meta.run);
+        p.run_fragment = MakeShader(p.meta.run_fragment);
+        p.run_group = layout(true, true);
+      }
+    } else if (!p.separate_fragment_draws && !p.meta.run.empty() &&
+               p.meta.run_stride == p.meta.v_bytes && p.meta.run_stride >= 16 &&
+               p.meta.run_stride <= kPageBytes / kRunCutoff &&
+               policy != RunPolicy::kOrdinary &&
+               policy != RunPolicy::kRejected &&
+               policy != RunPolicy::kPending) {
       p.run = MakeShader(p.meta.run);
       p.run_group = layout(true);
     }
@@ -1847,9 +1887,11 @@ struct Host::State {
       target.blend = &blend;
     }
     auto fragment = WGPU_FRAGMENT_STATE_INIT;
-    fragment.module = p.fragment.get();
-    fragment.entryPoint =
-        g.points ? Text("refralPointMain") : Text(p.meta.fragment_entry);
+    const bool both = run && p.run_fragment;
+    fragment.module = both ? p.run_fragment.get() : p.fragment.get();
+    fragment.entryPoint = g.points ? Text("refralPointMain")
+                                   : Text(both ? p.meta.run_fragment_entry
+                                               : p.meta.fragment_entry);
     fragment.targetCount = 1;
     fragment.targets = &target;
     auto dp = WGPU_DEPTH_STENCIL_STATE_INIT;
@@ -2186,6 +2228,126 @@ struct Host::State {
                                      gpu.limits().maxStorageBufferBindingSize) /
                       stride);
   }
+  uint32_t BothCapacity(const Program& p) const {
+    const size_t alignment = gpu.limits().minStorageBufferOffsetAlignment;
+    const size_t limit = gpu.limits().maxStorageBufferBindingSize;
+    if (!p.meta.run_stride || !p.meta.run_f_stride || alignment >= kPageBytes)
+      return 0;
+    return std::min({limit / p.meta.run_stride, limit / p.meta.run_f_stride,
+                     (kPageBytes - alignment + 1) /
+                         (size_t(p.meta.run_stride) + p.meta.run_f_stride)});
+  }
+  bool PopOptionalScope() {
+    bool ok = false;
+    auto cb = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
+    cb.mode = WGPUCallbackMode_WaitAnyOnly;
+    cb.userdata1 = &ok;
+    cb.callback = [](WGPUPopErrorScopeStatus status, WGPUErrorType type,
+                     WGPUStringView, void* out, void*) {
+      *static_cast<bool*>(out) = status == WGPUPopErrorScopeStatus_Success &&
+                                 type == WGPUErrorType_NoError;
+    };
+    return gpu.Wait(gpu.procs().devicePopErrorScope(gpu.device(), cb)) && ok;
+  }
+  WGPUBindGroup PrepareBothGroup(Program& p, size_t page, uint32_t rows) {
+    const auto key = std::pair{page, rows};
+    if (auto it = p.both_bindings.find(key); it != p.both_bindings.end())
+      return it->second.get();
+    const bool fresh = page == storage.pages.size();
+    gpu.procs().devicePushErrorScope(gpu.device(), WGPUErrorFilter_OutOfMemory);
+    gpu.procs().devicePushErrorScope(gpu.device(), WGPUErrorFilter_Validation);
+    Group group;
+    try {
+      if (fresh)
+        storage.pages.push_back(
+            {MakeBuffer(kPageBytes,
+                        WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst),
+             std::vector<uint8_t>(kPageBytes), 0, 0});
+      const auto buffer = storage.pages[page].gpu.get();
+      const auto entries =
+          std::array{GroupEntry(0, buffer, size_t(rows) * p.meta.run_stride),
+                     GroupEntry(1, buffer, size_t(rows) * p.meta.run_f_stride)};
+      group = MakeGroup(p.run_group.get(), entries);
+    } catch (const std::exception&) {
+      // Optional resources may fail. The untouched CPU slab is authoritative.
+    }
+    const bool valid = PopOptionalScope();
+    const bool memory = PopOptionalScope();
+    if (!group || !valid || !memory || gpu.Lost()) {
+      if (fresh && page < storage.pages.size()) storage.pages.pop_back();
+      return nullptr;
+    }
+    try {
+      return p.both_bindings.emplace(key, std::move(group)).first->second.get();
+    } catch (const std::bad_alloc&) {
+      if (fresh) storage.pages.pop_back();
+      return nullptr;
+    }
+  }
+  void DrainBoth() {
+    if (!pending_both || !pending_both->rows) return;
+    auto& run = *pending_both;
+    auto& p = *run.draw.program;
+    auto* v = slab.get();
+    auto* f = v + size_t(run.capacity) * p.meta.run_stride;
+    const size_t v_bytes = size_t(run.rows) * p.meta.run_stride;
+    const size_t f_bytes = size_t(run.rows) * p.meta.run_f_stride;
+    if (!both_disabled && run.rows >= kRunCutoff) {
+      const size_t align = gpu.limits().minStorageBufferOffsetAlignment;
+      size_t page = storage.index;
+      const size_t offset =
+          page < storage.pages.size() ? storage.pages[page].next : 0;
+      if (Align(Align(offset, align) + v_bytes, align) + f_bytes > kPageBytes)
+        ++page;
+      if (page < kMaxRunPages) {
+        if (auto group = PrepareBothGroup(p, page, run.rows)) {
+          storage.index = page;
+          const auto vs =
+              Stage(storage, WGPUBufferUsage_Storage, v, v_bytes, align);
+          const auto fs =
+              Stage(storage, WGPUBufferUsage_Storage, f, f_bytes, align);
+          Bind(run.draw, run.draw.variant, group, {vs.offset, fs.offset}, 2);
+          Emit(run.draw, run.rows);
+          RF_COUNT(fused_rows, run.rows);
+          RF_COUNT(two_stage_rows, run.rows);
+          run.rows = 0;
+          return;
+        }
+      }
+      both_disabled = true;
+    }
+    if (gpu.Lost())
+      throw std::runtime_error("device lost during two-stage draw");
+    RF_COUNT(two_stage_fallback_rows, run.rows);
+    run.draw.f_version = UINT64_MAX;  // Each replay gets its own saved F row.
+    for (uint32_t i = 0; i < run.rows; ++i) {
+      run.draw.fragment = {f + size_t(i) * p.meta.run_f_stride,
+                           p.meta.run_f_stride};
+      Encode(run.draw, {v + size_t(i) * p.meta.run_stride, p.meta.run_stride});
+    }
+    run.rows = 0;
+  }
+  void AppendBoth(RfBytes v, RfBytes f) {
+    auto& run = *pending_both;
+    if (run.rows == run.capacity) DrainBoth();
+    std::memcpy(slab.get() + size_t(run.rows) * v.len, v.data, v.len);
+    std::memcpy(
+        slab.get() + size_t(run.capacity) * v.len + size_t(run.rows) * f.len,
+        f.data, f.len);
+    ++run.rows;
+  }
+  static bool SameBothDraw(const PreparedDraw& a, const PreparedDraw& b) {
+    const auto& x = a.geometry;
+    const auto& y = b.geometry;
+    return a.program == b.program && a.pipeline == b.pipeline &&
+           a.sampled.get() == b.sampled.get() && a.driver == b.driver &&
+           a.first == b.first && a.count == b.count &&
+           Same(&a.raster, &b.raster, sizeof(a.raster)) && x.count == y.count &&
+           x.index == y.index && x.elements == y.elements &&
+           x.index_format == y.index_format &&
+           std::equal(x.buffers.begin(), x.buffers.begin() + x.count,
+                      y.buffers.begin());
+  }
   void DrainRows() {
     if (!pending || !pending->rows) return;
     auto& p = *pending;
@@ -2234,6 +2396,10 @@ struct Host::State {
     p.rows = 0;
   }
   void Break() {
+    if (pending_both) {
+      DrainBoth();
+      pending_both.reset();
+    }
     const auto* anchor = pending ? &pending->draw
                         : ordinary_template ? &*ordinary_template
                                             : nullptr;
@@ -2272,19 +2438,23 @@ struct Host::State {
   }
 
   uint32_t Draw(const RfDrawPlan& d) {
-    Break();
+    if (!pending_both || !d.target.is_default) Break();
     CaptureSamples(d);
     if ((d.mode == 6 && d.count < 3) || (d.mode == 2 && d.count < 2) ||
         (d.mode >= 4 && (d.raster.flags & RF_CULL) &&
-         d.raster.cull_face == 0x408))
+         d.raster.cull_face == 0x408)) {
+      Break();
       return RF_OK;
+    }
     const auto& r = d.raster;
     if (!d.target.width || !d.target.height || !r.viewport[2] ||
         !r.viewport[3] || r.viewport[0] >= int64_t(d.target.width) ||
         r.viewport[1] >= int64_t(d.target.height) ||
         int64_t(r.viewport[0]) + r.viewport[2] <= 0 ||
-        int64_t(r.viewport[1]) + r.viewport[3] <= 0)
+        int64_t(r.viewport[1]) + r.viewport[3] <= 0) {
+      Break();
       return RF_OK;
+    }
     if (r.depth_range[0] > r.depth_range[1])
       return RF_UNSUPPORTED;
     auto program = programs.find(d.artifact);
@@ -2317,10 +2487,39 @@ struct Host::State {
     plan.pipeline = GetPipeline(p, plan.geometry, r, false, sample_mask);
     plan.driver = Driver(r, p.meta.driver_bytes, plan.geometry.points);
     plan.sample_mask = sample_mask;
+    if (policy == RunPolicy::kTwoStage) {
+      const bool eligible = !both_disabled && d.target.is_default &&
+                            d.mode == 4 && p.run_fragment &&
+                            d.vertex.len == p.meta.run_stride &&
+                            plan.fragment.len == p.meta.run_f_stride;
+      if (pending_both && eligible && SameBothDraw(pending_both->draw, plan)) {
+        AppendBoth(d.vertex, plan.fragment);
+        ++frame_draws;
+        RF_COUNT(logical_draws, 1);
+        return RF_OK;
+      }
+      Break();
+      if (eligible && !both_disabled) {
+        plan.variant = GetPipeline(p, plan.geometry, r, true, sample_mask);
+        if (plan.variant) {
+          const auto f = plan.fragment;
+          const auto capacity = BothCapacity(p);
+          plan.fragment = {};
+          pending_both.emplace(PendingBoth{std::move(plan), 0, capacity});
+          AppendBoth(d.vertex, f);
+          ++frame_draws;
+          RF_COUNT(logical_draws, 1);
+          return RF_OK;
+        }
+      }
+    }
     const bool suppressed = backoff != 0;
     if (suppressed) --backoff;
     if (d.target.is_default && d.mode == 4 && d.vertex.len &&
         d.vertex.len == p.meta.run_stride && MaxRows(d.vertex.len) >= kRunCutoff) {
+      if (p.separate_fragment_draws && policy == RunPolicy::kAuto &&
+          prior_draws >= kRunWindow)
+        RF_COUNT(run_derivative_denied, 1);
       if (policy == RunPolicy::kRejected) RF_COUNT(run_rejected, 1);
       if (policy == RunPolicy::kPending) RF_COUNT(run_pending, 1);
       plan.run_candidate = p.run &&
@@ -2360,6 +2559,16 @@ struct Host::State {
     return RF_OK;
   }
   uint32_t Repeat(RfBytes vertex) {
+    if (pending_both) {
+      auto& p = *pending_both->draw.program;
+      if (vertex.len != p.meta.run_stride ||
+          fragment_payload.size() != p.meta.run_f_stride)
+        return RF_INVALID_ABI;
+      AppendBoth(vertex, {fragment_payload.data(), fragment_payload.size()});
+      ++frame_draws;
+      RF_COUNT(logical_draws, 1);
+      return RF_OK;
+    }
     if (!pending && !ordinary_template) return RF_UNSUPPORTED;
     ++frame_draws;
     ++anchor_rows;
@@ -2556,6 +2765,7 @@ struct Host::State {
   uint32_t Barrier(uint32_t reason) {
     if (reason == RF_DISCARD) {
       pending.reset();
+      pending_both.reset();
       ordinary_template.reset();
       ResetSampledResult();
       last_sampled.clear();

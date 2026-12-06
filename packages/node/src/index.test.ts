@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { GL } from '@refral/core-api';
 import type { Compiler, LogicalHandle } from '@refral/core-api';
 import { getRuntimeTestingHooks } from '@refral/webgl';
@@ -66,9 +66,17 @@ const compiler: Compiler = {
 };
 
 describe('portable Node facade runtime', () => {
-  it('reports a lazy addon resolution failure only on preparation', async () => {
-    await expect(prepareNodeContextFactory({ addonPath: '/refral-test-missing-addon.node', compiler }))
-      .rejects.toThrow(/pnpm native:build/);
+  it.each([
+    ['darwin', 'arm64', /refral-test-missing-addon\.node.*pnpm native:build/],
+    ['linux', 'x64', /locked arm64 macOS Node 24\.14\.0.*linux\/x64/],
+  ] as const)('reports lazy preparation diagnostics for %s/%s', async (platform, arch, expected) => {
+    vi.stubGlobal('process', Object.create(process, { platform: { value: platform }, arch: { value: arch } }));
+    try {
+      await expect(prepareNodeContextFactory({ addonPath: '/refral-test-missing-addon.node', compiler }))
+        .rejects.toThrow(expected);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('checks native ABI before construction', () => {

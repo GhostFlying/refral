@@ -101,6 +101,16 @@ pub struct RfAttribute {
     pub constant: [f32; 4],
 }
 #[repr(C)]
+pub struct RfStencilFace {
+    pub func: u32,
+    pub reference: i32,
+    pub compare_mask: u32,
+    pub write_mask: u32,
+    pub fail: u32,
+    pub depth_fail: u32,
+    pub pass: u32,
+}
+#[repr(C)]
 pub struct RfRaster {
     pub viewport: [i32; 4],
     pub scissor: [i32; 4],
@@ -119,15 +129,28 @@ pub struct RfRaster {
     pub blend_equation_alpha: u32,
     pub polygon_offset_factor: f32,
     pub polygon_offset_units: f32,
+    pub stencil_front: RfStencilFace,
+    pub stencil_back: RfStencilFace,
 }
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RfTarget {
     pub width: u32,
     pub height: u32,
     pub is_default: u32,
     pub has_depth: u32,
     pub opaque: u32,
+    pub has_stencil: u32,
+    pub color: RfTextureVersion,
+    pub color_renderbuffer: RfRenderbufferAttachment,
+    pub depth_stencil: RfRenderbufferAttachment,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RfRenderbufferAttachment {
+    pub renderbuffer: RfHandle,
+    pub storage_generation: u64,
+    pub format: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -201,6 +224,7 @@ pub struct RfClearPlan {
     pub mask: u32,
     pub color: [f32; 4],
     pub depth: f32,
+    pub stencil: u32,
 }
 #[repr(C)]
 pub struct RfReadPlan {
@@ -261,12 +285,14 @@ pub struct RfContextOptions {
     pub texture_dimension: u32,
     pub float32_filterable: u32,
     pub buffer_limit: u64,
+    pub stencil: u32,
 }
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(std::mem::size_of::<RfContextOptions>() == 40);
+    assert!(std::mem::size_of::<RfContextOptions>() == 48);
+    assert!(std::mem::size_of::<RfTarget>() == 128);
     assert!(std::mem::size_of::<RfTextureVersion>() == 40);
     assert!(std::mem::size_of::<RfSampledTexture>() == 40);
-    assert!(std::mem::offset_of!(RfResourceOp, data) == 152);
+    assert!(std::mem::offset_of!(RfResourceOp, data) == 256);
 };

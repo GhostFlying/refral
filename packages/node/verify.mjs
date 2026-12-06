@@ -4,12 +4,13 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { PNG } from 'pngjs';
-import { aquariumRenderAssets, hash, scenes } from './fixture.mjs';
+import { faceNames, faceSize } from './cubemap-audit.mjs';
+import { aquariumRenderAssets, cubemapRenderAssets, hash, scenes } from './fixture.mjs';
 
 const { values } = parseArgs({ options: {
   scenes: { type: 'string', default: scenes.join(',') },
   routes: { type: 'string', default: 'rust-dawn,angle-dawn' },
-  output: { type: 'string', default: 'artifacts/node-dawn/task-176' },
+  output: { type: 'string', default: 'artifacts/node-dawn/task-177/delivery' },
   measure: { type: 'boolean', default: false },
   rounds: { type: 'string', default: '3' },
   warmup: { type: 'string', default: '30' },
@@ -32,7 +33,7 @@ const binaries = ['artifacts/node-dawn/refral.node',
 const digests = Object.fromEntries(['artifacts/compiler/compiler.wasm', 'artifacts/core-wasm/refral_core.wasm',
   'artifacts/node-dawn/refral-node.mjs', ...binaries,
   'packages/node/fixture.mjs', 'packages/node/fixture-dom.mjs', 'packages/node/node-cell.mjs',
-  'packages/node/chrome-cell.mjs', 'benchmarks/browser-baseline-v1.json',
+  'packages/node/chrome-cell.mjs', 'packages/node/cubemap-audit.mjs', 'benchmarks/browser-baseline-v1.json',
   'benchmarks/external-page.mjs', 'tools/external-benchmarks.mjs']
   .map(path => [path, hash(readFileSync(path))]));
 const dylibs = Object.fromEntries(binaries.map(path => [path,
@@ -43,7 +44,7 @@ function write(path, value) {
   writeFileSync(path, JSON.stringify(value, null, 2) + '\n');
 }
 write(join(output, 'environment.json'), {
-  manifestVersion: 'native-dawn-task-176-v1',
+  manifestVersion: 'native-dawn-task-177-v1',
   head: git('rev-parse', 'HEAD'), dirty: git('status', '--short'),
   patchSha256: hash(execFileSync('git', ['diff', '--binary'], { maxBuffer: 32 * 1024 * 1024 })),
   chrome: '158.0.8127.108', node: process.version, v8: process.versions.v8, nodeAbi: process.versions.modules,
@@ -67,7 +68,8 @@ const cells = [...node, ...chrome.map(route => ({ route }))];
 const label = ({ route, policy }) => policy ? `${route}-${policy}` : route;
 function cell(scene, c, mode, stem) {
   const receipt = stem + '.json';
-  for (const suffix of ['.json', '-raw.png', '-presented.png', '-canvas-only.png']) rmSync(stem + suffix, { force: true });
+  for (const suffix of ['.json', '-raw.png', '-presented.png', '-canvas-only.png', ...faceNames.map(face => `-face-${face}.png`)])
+    rmSync(stem + suffix, { force: true });
   let runnerFailure;
   try {
     if (c.policy) run('node-cell.mjs', scene, c.route, c.policy, mode, stem, warmup, samples);
@@ -135,6 +137,7 @@ write(join(output, 'failures.json'), failures);
 if (routes.includes('rust-dawn') && !values['no-correctness'])
   attempt({ mode: 'correctness' }, () => run('correctness.mjs'));
 const picture = [];
+const facePicture = [];
 const auditRows = [];
 const repeatRows = [];
 const unavailable = new Set();
@@ -152,11 +155,55 @@ function mismatchStatus(row) {
     if (row.kind !== 'raw' && nodeVsChrome) return 'independent-presentation-delta';
     if (hasControl) return 'independent-renderer-delta';
   }
+  if (row.scene === 'cubemap') {
+    const alternates = [[38, 40, 39, 255], [45, 46, 45, 255]].map(v => v.join(','));
+    const p = row.firstDifference;
+    if (row.left.startsWith('chrome-refral-') && row.right.startsWith('chrome-refral-') &&
+        !row.kind.startsWith('face-') && row.width === 800 && row.height === 600 && row.pixels === 1 &&
+        p.x === 35 && p.y === 27 && alternates.includes(p.left.join(',')) && alternates.includes(p.right.join(',')))
+      return 'known-chrome-cubemap-alternate';
+    if (row.kind === 'presented' && nodeVsChrome) return 'independent-presentation-delta';
+    if (row.kind === 'canvas-only' && nodeVsChrome && row.alpha === 0 && Math.max(...row.max) <= 1)
+      return 'compositor-rounding';
+    if (hasControl && (row.kind === 'raw' || row.kind.startsWith('face-'))) return 'independent-renderer-delta';
+    if (hasControl && row.nativeTolerance?.passed) return 'within-existing-native-tolerance';
+  }
   return 'unexpected';
 }
+
+function cubeTolerance(row) {
+  if (row.scene !== 'cubemap' || row.invalidCapture || ![row.left, row.right].includes('chrome-webgl')) return null;
+  const bothChrome = [row.left, row.right].every(name => name.startsWith('chrome-'));
+  if (row.kind !== 'canvas-only' && !(bothChrome && row.kind === 'presented')) return null;
+  // Reuse the frozen browser baseline's native ratio. Keep RGBA exactness and
+  // the independent compositor deltas as separate, decoded observations.
+  return { rgbDeltaGreaterThan: 2, ratioMustBeBelow: 0.002, passed: row.over2Ratio < 0.002 };
+}
+
+function checkCube(audit) {
+  assert.deepEqual([audit.setup.size, audit.setup.lobbyUrls.length, audit.setup.loadingImages], [faceSize, 6, 0]);
+  const { draws, clears, statuses } = audit.cubeWork;
+  assert.deepEqual(Object.keys(draws), [...faceNames, 'default']);
+  assert.deepEqual(draws.default, { count: 26, viewports: [[0, 0, 1024, 1024]] });
+  for (const face of faceNames) assert.deepEqual(draws[face], { count: 25, viewports: [[0, 0, faceSize, faceSize]] });
+  assert.deepEqual(clears.map(({ face, mask, colorMask }) => [face, mask, colorMask]),
+    ['default', ...faceNames].map(face => [face, 0x4500, [true, true, true, true]])
+      .concat([['default', 0x4000, [false, false, false, true]]]));
+  assert.deepEqual(statuses, faceNames.map(face => ({ face, status: 0x8cd5 })));
+  assert.deepEqual(audit.cubeFaces.map(face => face.name), faceNames);
+  assert.equal(new Set(audit.cubeFaces.map(face => face.sha256)).size, 6);
+  for (const [i, face] of audit.cubeFaces.entries()) {
+    assert.deepEqual([face.target, face.level, face.status, face.glError], [0x8515 + i, 0, 0x8cd5, 0]);
+    assert.deepEqual(face.query, { objectMatches: true, face: 0x8515 + i, level: 0 });
+    assert.deepEqual(face.dimensions, [faceSize, faceSize]);
+    assert(face.distinctPixels > 20 && face.horizontalAsymmetry && face.verticalAsymmetry, `Blank or symmetric ${face.name}`);
+  }
+}
+
 for (const scene of selected) {
   const aquarium = scene.startsWith('aquarium');
-  const additional = routes.includes('rust-dawn') && !aquarium
+  const cubemap = scene === 'cubemap';
+  const additional = routes.includes('rust-dawn') && !aquarium && !cubemap
     ? ['pending', 'rejected', 'ready'].map(policy => ({ route: 'rust-dawn', policy })) : [];
   const work = [];
   let common;
@@ -166,11 +213,13 @@ for (const scene of selected) {
     const metadata = { scene, route: label(c), mode: 'audit' };
     const audit = attempt(metadata, () => cell(scene, c, 'audit', stem));
     if (!audit) { unavailable.add(scene + ':' + label(c)); continue; }
-    const invalidCapture = Boolean(audit.runnerFailure || audit.glError || audit.errors?.length || audit.pageErrors?.length);
+    const invalidCapture = Boolean(audit.runnerFailure || audit.glError || audit.startupGlError || audit.errors?.length || audit.pageErrors?.length);
     if (invalidCapture) {
       unavailable.add(scene + ':' + label(c));
-      fail(metadata, audit.errors?.[0] ?? audit.pageErrors?.[0] ?? audit.runnerFailure ?? `GL error ${audit.glError}`);
+      fail(metadata, audit.errors?.[0] ?? audit.pageErrors?.[0] ?? audit.executionFailure ?? audit.runnerFailure ??
+        `GL error ${audit.glError || audit.startupGlError}`);
     }
+    if (!invalidCapture && cubemap) attempt(metadata, () => checkCube(audit));
     if (!invalidCapture && c.route === 'rust-dawn') attempt(metadata, () => {
         const stats = audit.stats;
         if (scene === 'animometer') {
@@ -181,6 +230,17 @@ for (const scene of selected) {
           if (!fused) assert(stats.uniform_upload_bytes > 5_000_000 && stats.uniform_upload_bytes <= 5_120_000);
           if (c.policy === 'pending') assert(stats.run_pending > 0);
           if (c.policy === 'rejected') assert(stats.run_rejected > 0);
+        } else if (cubemap) {
+          assert.deepEqual([stats.logical_draws, stats.physical_draws, stats.fused_rows], [176, 176, 0]);
+          assert.equal(stats.offscreen_draws, 150);
+          assert.equal(stats.offscreen_passes, 6);
+          assert.equal(stats.clear_alpha_only, 1);
+          assert.equal(stats.clear_quad_draws, 0, 'Opaque default alpha-only clear must not encode a quad');
+          assert.equal(stats.clear_load_ops, 7);
+          assert.equal(stats.submissions, 1, 'Six offscreen faces and subsequent sampling share one submission');
+          assert(stats.offscreen_target_hits > 0);
+          assert.equal(audit.afterFence.retired_texture_bytes, 0);
+          assert.equal(audit.afterFence.retired_views, 0);
         } else if (!aquarium) {
           assert.deepEqual([stats.physical_draws, stats.fused_rows, stats.vertex_uniform_bytes, stats.slot0_binds, stats.vertex_binds],
             [256, 0, 16, 1, 7]);
@@ -195,7 +255,9 @@ for (const scene of selected) {
         }
       return true;
     });
-    const signature = [audit.tick, audit.randomState, audit.html, hash(JSON.stringify(audit.ranges)), audit.setters];
+    const workSignature = row => [row.tick, row.randomState, row.html, hash(JSON.stringify(row.ranges ?? [])), row.setters,
+      row.cubeWork?.draws, row.cubeWork?.clears];
+    const signature = workSignature(audit);
     if (common) {
       const sameWork = attempt({ scene, route: label(c), mode: 'work-signature' }, () => {
         assert.deepEqual(signature, common, `Different work in ${scene} ${label(c)}`);
@@ -203,9 +265,9 @@ for (const scene of selected) {
       });
       if (!sameWork) unavailable.add(scene + ':' + label(c));
     } else if (!invalidCapture) common = signature;
-    if (aquarium) {
+    if (aquarium || cubemap) {
       const comparableAssets = attempt({ scene, route: label(c), mode: 'assets' }, () => {
-        const payloads = aquariumRenderAssets(audit.assets);
+        const payloads = cubemap ? cubemapRenderAssets(audit.assets) : aquariumRenderAssets(audit.assets);
         if (assetSets.length) assert.deepEqual(payloads, assetSets[0], `Different rendering assets in ${scene} ${label(c)}`);
         assetSets.push(payloads);
         return true;
@@ -216,16 +278,18 @@ for (const scene of selected) {
       const duplicate = join(output, 'audit-repeated', scene, label(c));
       const second = cell(scene, c, 'audit', duplicate);
       assert(!second.runnerFailure && !second.glError && !second.errors?.length);
-      assert.deepEqual([second.tick, second.randomState, second.html, hash(JSON.stringify(second.ranges)), second.setters], signature);
+      assert.deepEqual(workSignature(second), signature);
       for (const kind of ['raw', 'presented']) repeatRows.push({ scene, route: label(c), kind,
         ...compare(stem + `-${kind}.png`, duplicate + `-${kind}.png`, duplicate + `-${kind}-diff.png`) });
       write(join(output, 'repeat-pixels.json'), repeatRows);
     });
-    if (audit.rgba?.raw && audit.rgba?.presented) work.push({ ...c, invalidCapture });
+    if (audit.rgba?.raw && audit.rgba?.presented) work.push({ ...c, invalidCapture, cubeFaces: audit.cubeFaces });
     auditRows.push({ scene, route: label(c), invalidCapture, attributes: audit.attributes, setup: audit.setup,
       readyMs: audit.readyMs, startup: audit.startup, stats: audit.stats, before: audit.before,
       afterFlush: audit.afterFlush, afterFence: audit.afterFence, adapter: audit.adapter, rgba: audit.rgba,
-      glError: audit.glError, errors: audit.errors, runnerFailure: audit.runnerFailure });
+      glError: audit.glError, startupGlError: audit.startupGlError, errors: audit.errors, runnerFailure: audit.runnerFailure,
+      chromeVersion: audit.version, chromeAlternateProbe: audit.chromeAlternateProbe,
+      cubeWork: audit.cubeWork, cubeFaces: audit.cubeFaces });
   }
   for (const [i, a] of work.entries()) for (const b of work.slice(i + 1)) {
     const invalidCapture = a.invalidCapture || b.invalidCapture;
@@ -234,23 +298,36 @@ for (const scene of selected) {
       const left = label(a), right = label(b);
       const row = { scene, kind, left, right, invalidCapture, ...compare(join(folder, `${left}-${kind}.png`),
         join(folder, `${right}-${kind}.png`), join(folder, 'diff', `${left}-${right}-${kind}.png`)) };
+      row.nativeTolerance = cubeTolerance(row);
       picture.push({ ...row, status: mismatchStatus(row) });
     }
-    if (aquarium && (!a.policy || !b.policy)) {
+    if ((aquarium || cubemap) && (!a.policy || !b.policy)) {
       const folder = join(output, 'audit', scene);
       const left = label(a), right = label(b), kind = 'canvas-only';
       const leftKind = a.policy ? 'presented' : kind, rightKind = b.policy ? 'presented' : kind;
       const row = { scene, kind, left, right, invalidCapture, ...compare(join(folder, `${left}-${leftKind}.png`),
         join(folder, `${right}-${rightKind}.png`), join(folder, 'diff', `${left}-${right}-${kind}.png`)) };
+      row.nativeTolerance = cubeTolerance(row);
       picture.push({ ...row, status: mismatchStatus(row) });
+    }
+    if (cubemap) for (const face of faceNames.filter(name =>
+      [a, b].every(c => c.cubeFaces?.some(face => face.name === name)))) {
+      const folder = join(output, 'audit', scene);
+      const left = label(a), right = label(b), kind = `face-${face}`;
+      const row = { scene, kind, left, right, invalidCapture, ...compare(join(folder, `${left}-${kind}.png`),
+        join(folder, `${right}-${kind}.png`), join(folder, 'diff', `${left}-${right}-${kind}.png`)) };
+      facePicture.push({ ...row, status: mismatchStatus(row) });
     }
   }
   write(join(output, 'pixels.json'), picture);
+  if (facePicture.length) write(join(output, 'face-pixels.json'), facePicture);
   write(join(output, 'audit.json'), auditRows);
 }
 const mismatch = picture.filter(r => !r.rgbaExact);
+const faceMismatch = facePicture.filter(r => !r.rgbaExact);
 console.log(`${picture.length - mismatch.length}/${picture.length} pairwise captures byte-exact`);
 for (const r of mismatch) console.log(r.scene, r.kind, r.left, r.right, r.pixels, 'different pixels', r.max, r.status);
+if (facePicture.length) console.log(`${facePicture.length - faceMismatch.length}/${facePicture.length} pairwise faces byte-exact`);
 
 const timing = [];
 const pooled = new Map();
@@ -293,6 +370,7 @@ if (values.measure) {
 }
 if (repeatRows.length)
   console.log(`${repeatRows.filter(row => row.rgbaExact).length}/${repeatRows.length} A/A captures byte-exact`);
-if (failures.length || (values['strict-pixels'] && mismatch.length) ||
-    mismatch.some(row => row.status === 'unexpected') || repeatRows.some(row => !row.rgbaExact))
+if (failures.length || (values['strict-pixels'] && (mismatch.length || faceMismatch.length)) ||
+    [...mismatch, ...faceMismatch].some(row => row.status === 'unexpected' || row.nativeTolerance?.passed === false) ||
+    repeatRows.some(row => !row.rgbaExact))
   process.exitCode = 1;

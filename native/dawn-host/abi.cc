@@ -13,6 +13,8 @@ namespace refral {
   static_assert(std::is_standard_layout_v<T>); \
   static_assert(std::is_trivially_copyable_v<T>)
 RF_TYPE(RfValue);
+RF_TYPE(RfRenderbufferAttachment);
+RF_TYPE(RfTarget);
 RF_TYPE(RfTextureVersion);
 RF_TYPE(RfSampledTexture);
 RF_TYPE(RfResourceOp);
@@ -22,8 +24,9 @@ static_assert(sizeof(RfBytes) == 16 && sizeof(RfHandle) == 16);
 static_assert(offsetof(RfDrawPlan, index_offset) % alignof(uint64_t) == 0);
 static_assert(offsetof(RfVariable, vertex_offset) % alignof(uint64_t) == 0);
 static_assert(sizeof(RfTextureVersion) == 40 && sizeof(RfSampledTexture) == 40);
-static_assert(offsetof(RfResourceOp, data) == 152);
-static_assert(sizeof(RfContextOptions) == 40);
+static_assert(sizeof(RfTarget) == 128);
+static_assert(offsetof(RfResourceOp, data) == 256);
+static_assert(sizeof(RfContextOptions) == 48);
 
 void CheckAbi() {
   constexpr uint32_t expected[] = {
@@ -57,6 +60,14 @@ void CheckAbi() {
       RF_OFFSET(RfAttribute, normalized),
       RF_OFFSET(RfAttribute, stride),
       RF_OFFSET(RfAttribute, constant),
+      RF_LAYOUT(RfStencilFace),
+      RF_OFFSET(RfStencilFace, func),
+      RF_OFFSET(RfStencilFace, reference),
+      RF_OFFSET(RfStencilFace, compare_mask),
+      RF_OFFSET(RfStencilFace, write_mask),
+      RF_OFFSET(RfStencilFace, fail),
+      RF_OFFSET(RfStencilFace, depth_fail),
+      RF_OFFSET(RfStencilFace, pass),
       RF_LAYOUT(RfRaster),
       RF_OFFSET(RfRaster, viewport),
       RF_OFFSET(RfRaster, scissor),
@@ -75,18 +86,28 @@ void CheckAbi() {
       RF_OFFSET(RfRaster, blend_equation_alpha),
       RF_OFFSET(RfRaster, polygon_offset_factor),
       RF_OFFSET(RfRaster, polygon_offset_units),
+      RF_OFFSET(RfRaster, stencil_front),
+      RF_OFFSET(RfRaster, stencil_back),
       RF_LAYOUT(RfTarget),
       RF_OFFSET(RfTarget, width),
       RF_OFFSET(RfTarget, height),
       RF_OFFSET(RfTarget, is_default),
       RF_OFFSET(RfTarget, has_depth),
       RF_OFFSET(RfTarget, opaque),
+      RF_OFFSET(RfTarget, has_stencil),
+      RF_OFFSET(RfTarget, color),
+      RF_OFFSET(RfTarget, color_renderbuffer),
+      RF_OFFSET(RfTarget, depth_stencil),
       RF_LAYOUT(RfTextureVersion),
       RF_OFFSET(RfTextureVersion, texture),
       RF_OFFSET(RfTextureVersion, storage_generation),
       RF_OFFSET(RfTextureVersion, content_version),
       RF_OFFSET(RfTextureVersion, image_target),
       RF_OFFSET(RfTextureVersion, level),
+      RF_LAYOUT(RfRenderbufferAttachment),
+      RF_OFFSET(RfRenderbufferAttachment, renderbuffer),
+      RF_OFFSET(RfRenderbufferAttachment, storage_generation),
+      RF_OFFSET(RfRenderbufferAttachment, format),
       RF_LAYOUT(RfSampledTexture),
       RF_OFFSET(RfSampledTexture, images),
       RF_OFFSET(RfSampledTexture, image_count),
@@ -141,6 +162,7 @@ void CheckAbi() {
       RF_OFFSET(RfClearPlan, mask),
       RF_OFFSET(RfClearPlan, color),
       RF_OFFSET(RfClearPlan, depth),
+      RF_OFFSET(RfClearPlan, stencil),
       RF_LAYOUT(RfReadPlan),
       RF_OFFSET(RfReadPlan, target),
       RF_OFFSET(RfReadPlan, x),
@@ -188,9 +210,10 @@ void CheckAbi() {
       RF_OFFSET(RfContextOptions, texture_dimension),
       RF_OFFSET(RfContextOptions, float32_filterable),
       RF_OFFSET(RfContextOptions, buffer_limit),
+      RF_OFFSET(RfContextOptions, stencil),
   };
   std::array<uint32_t, std::size(expected)> actual{};
-  if (rf_native_abi_version() != 2 ||
+  if (rf_native_abi_version() != 3 ||
       rf_native_layout(actual.data(), actual.size()) != actual.size() ||
       !std::equal(actual.begin(), actual.end(), std::begin(expected)))
     throw std::runtime_error(

@@ -6,8 +6,9 @@ import { runInThisContext } from 'node:vm';
 import { setTimeout as delay } from 'node:timers/promises';
 import { PNG } from 'pngjs';
 import * as api from './index.mjs';
+import { cubeReadiness, describeFace, faceSize, installCubeAudit } from './cubemap-audit.mjs';
 import { FixtureDocument, fixtureComputedStyle, fixtureXMLHttpRequest } from './fixture-dom.mjs';
-import { assertOpaqueRgba, assetPath, epoch, hash, height, presentCanvas, seed as initialSeed, source,
+import { assertOpaqueRgba, assetPath, epoch, hash, height, lobbyImages, presentCanvas, seed as initialSeed, source,
   sourceAsset, tickDuration, width } from './fixture.mjs';
 
 const [scene, route, policy, mode, stem, w, n] = process.argv.slice(2);
@@ -30,29 +31,36 @@ function loadResource(src) {
   return bytes;
 }
 
-let gl, hooks, angle;
+let gl, hooks, angle, cube;
 let contextFailure, imageFailure;
 let attributes;
 const win = new EventTarget();
-const Image = input.aquarium ? api.makeNodeImageClass(url, loadResource) : undefined;
+const Image = input.indexed ? api.makeNodeImageClass(url, loadResource) : undefined;
+const images = [];
 const document = new FixtureDocument({ url, width, height, Image, window: globalThis, loadResource,
+  observeImage: input.cubemap ? image => images.push(image) : undefined,
   reportImageError(image, event) { imageFailure ??= new Error(`Could not load ${image.src}`, { cause: event.error }); },
   runScript: (code, filename) => runInThisContext(code, { filename }),
   acquireContext(canvas, requested) {
     assert.equal(canvas.id, input.canvasId, 'Unexpected fixture GL context');
     assert(!gl, 'Fixture acquired more than one GL context');
     try {
-      if (rust) return (gl = factory(canvas, requested));
+      if (rust) {
+        gl = factory(canvas, requested);
+        if (input.cubemap && audit) cube = installCubeAudit(gl);
+        return gl;
+      }
       attributes = { alpha: requested.alpha ?? true, depth: requested.depth ?? true, antialias: false,
         stencil: false, preserveDrawingBuffer: requested.preserveDrawingBuffer ?? false };
       angle = binding.create(canvas.width, canvas.height, audit, attributes.alpha, attributes.depth);
       Object.assign(angle, api.GL);
-      if (input.aquarium) api.adaptAngleTextureUploads(angle);
+      if (input.indexed) api.adaptAngleTextureUploads(angle);
       for (const key of ['width', 'height']) {
         const name = key === 'width' ? 'drawingBufferWidth' : 'drawingBufferHeight';
         if (!(name in angle)) Object.defineProperty(angle, name, { get: () => canvas[key] });
       }
       if (!('canvas' in angle)) Object.defineProperty(angle, 'canvas', { value: canvas });
+      if (input.cubemap && audit) cube = installCubeAudit(angle);
       return (gl = angle);
     } catch (error) {
       contextFailure = error; // TDL's context negotiation catches the exception.
@@ -129,32 +137,42 @@ async function ready() {
     if (contextFailure) throw contextFailure;
     if (imageFailure) throw imageFailure;
     if (gl && callbacks.size > 0) {
-      if (!input.aquarium) {
+      if (input.cubemap) {
+        const state = cubeReadiness(gl, globalThis);
+        const decoded = Object.fromEntries(images.filter(image => image.complete && image.naturalWidth > 0)
+          .map(image => [assetPath(image.currentSrc, url), [image.naturalWidth, image.naturalHeight]]));
+        if (state.size === faceSize && !state.loadingImages && lobbyImages.every(path => assets[path] && decoded[path]))
+          return { ...state, decoded };
+      } else if (!input.aquarium) {
         assert.equal(globalThis.b.complexity(), input.draws);
         return null;
+      } else {
+        const state = aquariumReadiness();
+        if (state.badScenes.length) throw new Error(`Failed ${scene} assets: ${state.badScenes.join(', ')}`);
+        if (state.scenes === 28 && state.readyScenes === 28 && state.loadingImages === 0 && state.groups > 0)
+          return state;
       }
-      const state = aquariumReadiness();
-      if (state.badScenes.length) throw new Error(`Failed ${scene} assets: ${state.badScenes.join(', ')}`);
-      if (state.scenes === 28 && state.readyScenes === 28 && state.loadingImages === 0 && state.groups > 0)
-        return state;
     }
     await delay(5);
   }
-  throw new Error(`Timed out loading ${scene}: ${JSON.stringify(aquariumReadiness())}`);
+  throw new Error(`Timed out loading ${scene}: ${JSON.stringify(input.cubemap ? cubeReadiness(gl, globalThis) : aquariumReadiness())}`);
 }
 
+let wroteReceipt = false;
+let startupGlError = 0;
 try {
   document.parse(input.html);
   document.readyState = 'interactive';
   document.dispatchEvent(new Event('DOMContentLoaded'));
   win.dispatchEvent(new Event('DOMContentLoaded'));
   const setup = await ready();
-  if (setup) assert.equal(setup.fish, input.fish);
+  if (input.aquarium) assert.equal(setup.fish, input.fish);
   document.readyState = 'complete';
   win.dispatchEvent(new Event('load'));
   hooks = rust ? api.getNodeTestingHooks(gl) : null;
   assert.deepEqual([gl.drawingBufferWidth, gl.drawingBufferHeight], [rawWidth, rawHeight]);
-  assert.equal(gl.getError(), 0);
+  startupGlError = gl.getError();
+  if (!input.cubemap) assert.equal(startupGlError, 0);
   gl.flush();
   gl.finish();
   const startup = audit ? statistics() : null;
@@ -179,50 +197,76 @@ try {
     adapter: hooks?.environment.adapter ?? angle.renderer(), warmup, samples, cpu, completed,
     dimensions: [rawWidth, rawHeight], attributes: gl.getContextAttributes?.() ?? attributes,
   };
+  let variedPixels = false;
   if (audit) {
     const before = statistics();
     let setters = 0;
     const ranges = [];
-    const method = input.aquarium ? 'drawElements' : 'drawArrays';
+    const method = input.indexed ? 'drawElements' : 'drawArrays';
     const submit = gl[method];
     const setter = gl.uniform1f;
     gl[method] = function(...args) {
       ranges.push(args);
+      cube?.draw();
       return submit.apply(this, args);
     };
     gl.uniform1f = function(location, value) {
       setters++;
       return setter.call(this, location, value);
     };
+    cube?.beginFrame();
     frame();
     const afterFlush = statistics();
     gl.finish();
     const afterFence = statistics();
     const raw = actualRaw();
-    if (input.aquarium) assertOpaqueRgba(raw);
+    variedPixels = new Set(raw).size > 20;
     const topLeft = rust ? (await hooks.capture()).data : api.flipRows(raw, rawWidth, rawHeight);
     const presented = presentCanvas(topLeft, rawWidth, rawHeight);
     const stats = Object.fromEntries(Object.keys(afterFlush).map(k => [k, afterFlush[k] - before[k]]));
-    assert.equal(stats.logical_draws, input.draws);
-    assert.equal(ranges.length, input.draws);
-    if (!input.aquarium) {
+    if (!input.indexed) {
       assert.equal(setters, input.setters);
       assert.equal(new Set(ranges.map(range => range.join('/'))).size, input.draws === 256 ? 256 : 1);
       assert.deepEqual(presented, api.flipRows(raw, width, height));
     }
-    assert(new Set(raw).size > 20, 'Blank or unexpectedly uniform scene');
     Object.assign(result, { before, afterFlush, afterFence, stats, setters, ranges, tick, randomState: seed,
-      presentation: input.aquarium ? 'opaque headless canvas, pixel-center bilinear CSS sizing, without DOM overlays' : 'offscreen canvas, top-left',
+      presentation: input.indexed ? 'opaque headless canvas, pixel-center bilinear CSS sizing, without DOM overlays' : 'offscreen canvas, top-left',
       rgba: { raw: hash(raw), presented: hash(presented) } });
     png(stem + '-raw.png', raw, rawWidth, rawHeight);
     png(stem + '-presented.png', presented, width, height);
+    result.glError = gl.getError();
+    if (cube) {
+      result.cubeWork = cube.work();
+      result.cubeFaces = cube.readFaces().map(({ data, ...face }) => {
+        png(`${stem}-face-${face.name}.png`, data, faceSize, faceSize);
+        return { ...face, ...describeFace(data), sha256: hash(data) };
+      });
+    }
+    if (input.indexed && !result.glError && !(rust ? hooks.errors : angle.diagnostics()).length) assertOpaqueRgba(raw);
   }
-  result.glError = gl.getError();
+  result.glError ??= gl.getError();
+  result.startupGlError = startupGlError;
   result.errors = rust ? hooks.errors : angle.diagnostics();
   writeFileSync(stem + '.json', JSON.stringify(result, null, 2) + '\n');
+  wroteReceipt = true;
+  assert.equal(result.startupGlError, 0);
   assert.equal(result.glError, 0);
   assert.equal(result.errors.length, 0, `Backend diagnostics (${result.errors.length}), first: ${result.errors[0]}`);
+  if (audit) {
+    assert.equal(result.stats.logical_draws, input.draws);
+    assert.equal(result.ranges.length, input.draws);
+    assert(variedPixels, 'Blank or unexpectedly uniform scene');
+  }
   console.log(scene, result.route, policy, mode, result.rgba?.raw ?? `${samples} samples`, result.stats ?? '');
+} catch (error) {
+  if (input.cubemap && !wroteReceipt) {
+    let glError;
+    try { glError = gl?.getError(); } catch { /* Preserve the original failure. */ }
+    writeFileSync(stem + '.json', JSON.stringify({ scene, route, policy, mode, revision: input.revision,
+      assets, startupGlError, glError, errors: hooks?.errors ?? angle?.diagnostics() ?? [],
+      cubeWork: cube?.work(), executionFailure: String(error) }, null, 2) + '\n');
+  }
+  throw error;
 } finally {
   if (factory) await factory.dispose();
   else angle?.dispose();

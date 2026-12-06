@@ -33,6 +33,7 @@ Current direction is parallel JS/TypeScript and Rust/Wasm semantic cores sharing
 | [Fragment no-write uniform offsets](tasks/148-fragment-no-write.md) | Measured host upload reuse without byte scans; frozen browser suite and same-build controls |
 | [Mini performance candidate archive](tasks/153-mini-candidate-archive.md) | Merged changes, promotion queue, held and dropped candidates, and Mini evidence locations |
 | [Native Dawn textures and Aquarium](tasks/176-native-textures-aquarium.md) | Node image/texture execution, frozen scene parity, and Apple M6 measurements |
+| [Native Dawn offscreen rendering and Dynamic Cubemap](tasks/177-native-rtt-cubemap.md) | Node framebuffer execution, regional readback, six-face comparison and hardware receipts |
 
 ADR 003 records the current [parallel-core direction](adr/003-parallel-cores.md). ADR 001 records the earlier [small-core experiment and initial JS implementation choice](adr/001-runtime-core.md). ADR 002 documents the [ANGLE Wasm compiler](adr/002-compiler.md).
 

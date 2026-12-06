@@ -37,6 +37,25 @@ struct Executable {
   X(slot1_binds)                              \
   X(driver_binds)                             \
   X(passes)                                   \
+  X(offscreen_passes)                         \
+  X(offscreen_draws)                          \
+  X(offscreen_cube_face_draws)                \
+  X(offscreen_writes)                         \
+  X(offscreen_target_hits)                    \
+  X(offscreen_target_allocations)             \
+  X(offscreen_target_evictions)               \
+  X(attachment_view_hits)                    \
+  X(attachment_view_allocations)             \
+  X(attachment_view_evictions)               \
+  X(renderbuffer_allocations)                 \
+  X(renderbuffer_retirements)                \
+  X(clear_load_ops)                           \
+  X(clear_quad_draws)                         \
+  X(clear_color_writes)                       \
+  X(clear_depth_writes)                       \
+  X(clear_stencil_writes)                     \
+  X(clear_alpha_only)                         \
+  X(clear_scissored)                          \
   X(vertex_uniform_bytes)                     \
   X(fragment_uniform_bytes)                   \
   X(vertex_uniform_reuses)                    \
@@ -58,15 +77,24 @@ struct Executable {
   X(texture_views)                             \
   X(sampled_2d_views)                          \
   X(sampled_cube_views)                        \
+  X(sampled_chain_hits)                       \
+  X(sampled_chain_allocations)                \
+  X(sampled_chain_evictions)                  \
+  X(sampled_chain_invalidations)              \
+  X(sampled_chain_refreshes)                  \
   X(sampler_allocations)                       \
   X(sampled_group_allocations)                 \
   X(sampled_group_last_hits)                   \
   X(sampled_group_lru_hits)                    \
   X(sampled_group_evictions)                   \
+  X(sampled_group_invalidations)              \
+  X(sampled_group_refreshes)                  \
   X(groups)                                   \
   X(pipelines)                                \
   X(copies)                                   \
+  X(framebuffer_copy_ops)                     \
   X(fences)                                   \
+  X(retired_views)                            \
   X(retired_bytes)                            \
   X(peak_retired_bytes)
 // clang-format on

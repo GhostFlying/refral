@@ -18,6 +18,12 @@ const normalizedOperations = [
   'blendFunc', 'blendFuncSeparate', 'blendEquation', 'blendEquationSeparate', 'blendColor',
   'depthFunc', 'depthMask', 'depthRange', 'cullFace', 'frontFace', 'colorMask', 'viewport',
   'getParameter', 'getActiveAttrib', 'getActiveUniform',
+  'createFramebuffer', 'bindFramebuffer', 'framebufferTexture2D', 'framebufferRenderbuffer',
+  'checkFramebufferStatus', 'deleteFramebuffer', 'isFramebuffer', 'getFramebufferAttachmentParameter',
+  'createRenderbuffer', 'bindRenderbuffer', 'renderbufferStorage', 'deleteRenderbuffer', 'isRenderbuffer',
+  'getRenderbufferParameter', 'copyTexImage2D', 'copyTexSubImage2D',
+  'clear', 'clearColor', 'clearDepth', 'clearStencil', 'scissor', 'isEnabled',
+  'stencilMask', 'stencilMaskSeparate', 'stencilFunc', 'stencilFuncSeparate', 'stencilOp', 'stencilOpSeparate',
 ] as const;
 type NormalizedOperation = typeof normalizedOperations[number];
 const normalized = new Set<string>(normalizedOperations);
@@ -49,7 +55,7 @@ export interface NativeContext extends Partial<Record<NormalizedOperation, (...a
 export interface NativeBinding {
   prepare(): { abi: number; adapter: string; maxBufferSize: number; maxTextureDimension2D: number; float32Filterable: boolean };
   create(options: {
-    width: number; height: number; alpha: boolean; depth: boolean; contextId: number;
+    width: number; height: number; alpha: boolean; depth: boolean; stencil: boolean; contextId: number;
     attributeLimit: number; maxBufferSize: number; policy: RunPolicy; audit: boolean;
   }): NativeContext;
 }
@@ -89,13 +95,14 @@ export async function prepareNodeContextFactory(options: NodeContextOptions = {}
 
 type Compile = [number, LogicalHandle, number, string, number];
 type Link = [number, LogicalHandle, number | null, number | null, [string, number][]];
-type ReadPlan = [number, number, number, number, number, number, number];
+type TargetInfo = [width: number, height: number, isDefault: boolean];
+type ReadPlan = [number, number, number, number, number, number, number, ...TargetInfo];
 type Inspect = [BufferHandle, number, number, number, number, Uint8Array];
 
 /** Internal dependency-injection entry used by portable tests and the package factory. */
 export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, options: NodeContextOptions = {}) {
   const limits = binding.prepare();
-  if (limits.abi !== 2) throw new Error('The Node Dawn addon requires native ABI 2. Rebuild with pnpm native:build.');
+  if (limits.abi !== 3) throw new Error('The Node Dawn addon requires native ABI 3. Rebuild with pnpm native:build.');
   const maxBufferSize = Math.min(limits.maxBufferSize, Number.MAX_SAFE_INTEGER);
   const { maxTextureDimension2D } = limits;
   const capabilities = new Map<number, unknown>([
@@ -123,11 +130,10 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
           throw new RangeError('Invalid native drawing buffer dimension.');
         return n;
       };
-      if (attributes.stencil) throw new DOMException('Node Dawn does not yet support stencil attachments.', 'NotSupportedError');
       const contextId = allocateContextId();
       const alpha = attributes.alpha ?? true, depth = attributes.depth ?? true;
       let width = dimension(canvas.width), height = dimension(canvas.height);
-      const native = binding.create({ width, height, alpha, depth, contextId,
+      const native = binding.create({ width, height, alpha, depth, stencil: attributes.stencil ?? false, contextId,
         attributeLimit: COMPILER_LIMITS.vertexAttributes, maxBufferSize, policy, audit: options.audit ?? false });
       const registry = createCompilerRegistry(compiler);
       let disposed = false, scheduled = false;
@@ -149,10 +155,11 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
           }
         });
       }
-      function target(): TargetSnapshot {
-        syncSurface();
-        return { width, height, isDefault: true, color: null, depth: null,
-          depthGeneration: 0, colorOpaque: !alpha };
+      function target(w: number, h: number, isDefault: boolean): TargetSnapshot {
+        // Only the Rust/Dawn boundary uses the concrete image identity. This
+        // facade target carries metadata for the synchronous capture adapter.
+        return { width: w, height: h, isDefault, color: null, depth: null,
+          depthGeneration: 0, colorOpaque: isDefault && !alpha };
       }
       function release() {
         const ids = native.invoke('takeReleases', []) as number[];
@@ -218,12 +225,15 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
           native.drawElements(mode, count, type, offset);
           schedule();
         },
-        captureTarget: target,
+        captureTarget() {
+          syncSurface();
+          return target(...native.invoke('captureTarget', []) as TargetInfo);
+        },
         prepareReadPixels(r) {
-          const current = target();
+          syncSurface();
           const p = native.invoke('prepareReadPixels',
             [r.x, r.y, r.width, r.height, r.format, r.type, r.viewType, r.byteLength]) as ReadPlan | null;
-          return p && { target: current, sourceX: p[0], sourceY: p[1], copyWidth: p[2], copyHeight: p[3],
+          return p && { target: target(p[7], p[8], p[9]), sourceX: p[0], sourceY: p[1], copyWidth: p[2], copyHeight: p[3],
             destinationOffset: p[4], destinationStride: p[5], requiredBytes: p[6] };
         },
         prepareDomTextureUpload(r) {
@@ -256,10 +266,11 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
             if (p === GL.COMPRESSED_TEXTURE_FORMATS) return new Uint32Array(0);
             if (capabilities.has(p)) return capabilities.get(p);
           }
-          if (op === 'clear') syncSurface();
+          const colorWrite = op === 'clear' || op === 'copyTexImage2D' || op === 'copyTexSubImage2D';
+          if (colorWrite) syncSurface();
           const fixed = normalized.has(op) ? native[op as NormalizedOperation] : undefined;
           const value = fixed ? fixed.apply(native, args) : native.invoke(op, args);
-          if (op === 'clear') schedule();
+          if (colorWrite) schedule();
           if (op === 'useProgram' || op === 'deleteProgram' || op === 'deleteShader' || op === 'detachShader') release();
           if (op === 'getShaderPrecisionFormat' && value !== null)
             return value ? { rangeMin: 127, rangeMax: 127, precision: 23 } : { rangeMin: 31, rangeMax: 30, precision: 0 };

@@ -378,12 +378,12 @@ RfHandle UniformHandle(const Call& args) {
              generation = Uint(args[2]);
   return {owner || slot || generation ? 4u : 0u, owner, slot, generation};
 }
-template <const char* Op>
+template <const char* Op, size_t Capacity = 4>
 void InvokeNormalized(const Call& args) {
   Guard(args, [&](Isolate* i) {
     auto& context = Receiver(args);
-    std::array<Argument, 4> owning;
-    std::array<RfValue, 4> values{};
+    std::array<Argument, Capacity> owning;
+    std::array<RfValue, Capacity> values{};
     const auto length = static_cast<size_t>(args.Length());
     if (length > values.size())
       throw std::invalid_argument("too many normalized arguments");
@@ -422,9 +422,43 @@ void InvokeNormalized(const Call& args) {
   X(viewport)                       \
   X(getParameter)                   \
   X(getActiveAttrib)                \
-  X(getActiveUniform)
+  X(getActiveUniform)               \
+  X(clear)                          \
+  X(clearColor)                     \
+  X(scissor)                        \
+  X(isEnabled)
+
+#define RF_FRAMEBUFFER_OPERATIONS(X)      \
+  X(createFramebuffer, 0)                 \
+  X(bindFramebuffer, 2)                   \
+  X(framebufferTexture2D, 5)               \
+  X(framebufferRenderbuffer, 4)            \
+  X(checkFramebufferStatus, 1)            \
+  X(deleteFramebuffer, 1)                 \
+  X(isFramebuffer, 1)                     \
+  X(getFramebufferAttachmentParameter, 3) \
+  X(createRenderbuffer, 0)                \
+  X(bindRenderbuffer, 2)                  \
+  X(renderbufferStorage, 4)               \
+  X(deleteRenderbuffer, 1)                 \
+  X(isRenderbuffer, 1)                    \
+  X(getRenderbufferParameter, 2)          \
+  X(clearDepth, 1)                        \
+  X(clearStencil, 1)                      \
+  X(stencilFunc, 3)                       \
+  X(stencilFuncSeparate, 4)               \
+  X(stencilMask, 1)                       \
+  X(stencilMaskSeparate, 2)               \
+  X(stencilOp, 3)                         \
+  X(stencilOpSeparate, 4)                 \
+  X(copyTexImage2D, 8)                    \
+  X(copyTexSubImage2D, 8)
+
 #define RF_OPERATION_NAME(name) constexpr char kOp_##name[] = #name;
 RF_NORMALIZED_OPERATIONS(RF_OPERATION_NAME)
+#define RF_FRAMEBUFFER_NAME(name, capacity) RF_OPERATION_NAME(name)
+RF_FRAMEBUFFER_OPERATIONS(RF_FRAMEBUFFER_NAME)
+#undef RF_FRAMEBUFFER_NAME
 #undef RF_OPERATION_NAME
 
 void Uniform1f(const Call& args) {
@@ -724,7 +758,8 @@ void Create(const Call& args) {
         .attribute_limit = Uint(Get(i, o, "attributeLimit")),
         .texture_dimension = env.device->limits().maxTextureDimension2D,
         .float32_filterable = env.device->float32_filterable(),
-        .buffer_limit = uint64_t(Num(Get(i, o, "maxBufferSize")))};
+        .buffer_limit = uint64_t(Num(Get(i, o, "maxBufferSize"))),
+        .stencil = Get(i, o, "stencil")->IsTrue()};
     if (config.width > env.device->limits().maxTextureDimension2D ||
         config.height > env.device->limits().maxTextureDimension2D ||
         config.buffer_limit > env.device->limits().maxBufferSize)
@@ -813,6 +848,11 @@ NODE_MODULE_INIT() {
   RF_NORMALIZED_OPERATIONS(RF_REGISTER_OP)
 #undef RF_REGISTER_OP
 #undef RF_NORMALIZED_OPERATIONS
+#define RF_REGISTER_FRAMEBUFFER(name, capacity) \
+  extended_method(#name, InvokeNormalized<kOp_##name, capacity>);
+  RF_FRAMEBUFFER_OPERATIONS(RF_REGISTER_FRAMEBUFFER)
+#undef RF_REGISTER_FRAMEBUFFER
+#undef RF_FRAMEBUFFER_OPERATIONS
   method("drawArrays", DrawArrays);
   method("drawElements", DrawElements);
   method("resize", Resize);

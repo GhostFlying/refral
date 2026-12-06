@@ -85,3 +85,23 @@ Native Rust recording tests validate the ordered contract without a GPU.
 Required CI additionally links a standard-library-only C++ ABI checker
 against the Rust static library. It compares version, size, alignment, and
 field offsets without loading Node's addon or linking Dawn.
+
+## Ordered offscreen targets
+
+[Task 177](../tasks/177-native-rtt-cubemap.md) advances the private boundary to
+ABI 3. A draw, clear, copy or read identifies its target by exact texture
+image or color renderbuffer generation, with a separate depth/stencil storage
+generation. The host resolves lazily allocated renderbuffers and attachment
+views, keeping each cube face and mip level a canonical image under ADR 009.
+A write advances that image in place. Copies and sampled-chain updates are
+encoded after the source pass on the same encoder. Texture replacement, cache
+invalidation, and final attachment release keep prior GPU references alive
+through a covering fence.
+
+Each successful clear or ordinary draw publishes its ordered writes after
+host acceptance. A rejected clear rolls back the core's speculative write,
+and a rejected draw never advances the version. Failure publishing committed
+resource changes loses the context. A read plan carries clipped bounds and
+the destination layout. Dawn synchronously returns the compact rectangle,
+and the shared facade scatters rows without overwriting padding or clipped
+pixels. The browser resource and readback protocols are unchanged.

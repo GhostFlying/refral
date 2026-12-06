@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 
-export const scenes = ['animometer', 'animometer-attrib-256', 'aquarium', 'aquarium-20k'];
+export const scenes = ['animometer', 'animometer-attrib-256', 'aquarium', 'aquarium-20k', 'cubemap'];
 const animometerRevision = '86355610e801bceb0b4f4da465c29699690b5b6f';
 const samplesRevision = '6d56695888ec72b1ef2674498e307f1ab4310226';
 export const width = 800, height = 600;
@@ -15,23 +15,26 @@ export const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 export function source(scene) {
   assert(scenes.includes(scene), `Unknown scene ${scene}`);
   const aquarium = scene.startsWith('aquarium');
+  const cubemap = scene === 'cubemap';
+  const indexed = aquarium || cubemap;
   const attrib = scene === 'animometer-attrib-256';
-  const repo = aquarium ? 'samples' : 'animometer';
-  const revision = aquarium ? samplesRevision : animometerRevision;
-  const file = aquarium ? 'samples/aquarium/aquarium.html' : 'animometer/Animometer/tests/3d/webgl.html';
+  const repo = indexed ? 'samples' : 'animometer';
+  const revision = indexed ? samplesRevision : animometerRevision;
+  const file = cubemap ? 'samples/dynamic-cubemap/dynamic-cubemap.html' :
+    aquarium ? 'samples/aquarium/aquarium.html' : 'animometer/Animometer/tests/3d/webgl.html';
   const git = (...args) => execFileSync('git', args, { cwd: resolve(base, repo), encoding: 'utf8' }).trim();
   assert.equal(git('rev-parse', 'HEAD'), revision);
   assert.equal(git('status', '--porcelain'), '', `Modified pinned ${repo} sources`);
   const original = sourceAsset(file, repo).toString();
   if (attrib) assert(original.includes('b.tune(20000)'));
   return {
-    aquarium, revision, repo, file,
-    canvasId: aquarium ? 'canvas' : 'stage', fish: aquarium ? scene === 'aquarium-20k' ? 20_000 : 500 : null,
-    rawWidth: aquarium ? 1024 : width, rawHeight: aquarium ? 1024 : height,
+    aquarium, cubemap, indexed, revision, repo, file,
+    canvasId: indexed ? 'canvas' : 'stage', fish: aquarium ? scene === 'aquarium-20k' ? 20_000 : 500 : null,
+    rawWidth: indexed ? 1024 : width, rawHeight: indexed ? 1024 : height,
     html: attrib ? original.replace('b.tune(20000)', 'b.tune(256)') : original,
     query: attrib ? '?use_attributes=1' : scene === 'aquarium-20k' ? '?numFish=20000' : '',
-    draws: aquarium ? scene === 'aquarium-20k' ? 20_110 : 610 : attrib ? 256 : 20_000,
-    setters: aquarium ? null : attrib ? 1 : 120_000,
+    draws: cubemap ? 176 : aquarium ? scene === 'aquarium-20k' ? 20_110 : 610 : attrib ? 256 : 20_000,
+    setters: indexed ? null : attrib ? 1 : 120_000,
   };
 }
 export function sourceAsset(path, repo) {
@@ -63,6 +66,18 @@ export function aquariumRenderAssets(assets) {
   for (const file of ['GlobeInner_NM.png', 'PropPlacement.js']) assert(paths.includes('samples/aquarium/assets/' + file));
   for (const axis of ['x', 'y', 'z']) for (const side of ['negative', 'positive'])
     assert(paths.includes(`samples/aquarium/assets/GlobeOuter_EM_${side}_${axis}.jpg`));
+  return payloads;
+}
+
+export const lobbyImages = ['right', 'left', 'up', 'down', 'front', 'back'].map(name =>
+  `samples/fishtank/assets/lobby/${name}.jpg`);
+
+export function cubemapRenderAssets(assets) {
+  const payloads = Object.fromEntries(lobbyImages.map(path => {
+    assert.match(assets[path] ?? '', /^[0-9a-f]{64}$/, `Missing lobby face ${path}`);
+    return [path, assets[path]];
+  }));
+  assert.equal(new Set(Object.values(payloads)).size, 6, 'Expected six distinct lobby JPEGs');
   return payloads;
 }
 

@@ -8,11 +8,12 @@ import type { NativeBinding, NativeContext } from './index.js';
 function recordingBinding() {
   const contexts: { contextId: number; calls: unknown[][]; disposed: boolean }[] = [];
   const binding: NativeBinding = {
-    prepare: () => ({ abi: 2, adapter: 'recording-only', maxBufferSize: 4096, maxTextureDimension2D: 128, float32Filterable: false }),
+    prepare: () => ({ abi: 3, adapter: 'recording-only', maxBufferSize: 4096, maxTextureDimension2D: 128, float32Filterable: false }),
     create(opts) {
       const record = { contextId: opts.contextId, calls: [] as unknown[][], disposed: false };
       contexts.push(record);
       let nextSlot = 1;
+      let framebuffer: LogicalHandle | null = null;
       const handle = (kind: LogicalHandle['kind']) =>
         ({ kind, contextId: opts.contextId, slot: nextSlot++, generation: 1 });
       const native: NativeContext = {
@@ -22,8 +23,12 @@ function recordingBinding() {
           if (op === 'takeReleases') return [];
           if (op === 'createBuffer') return handle('buffer');
           if (op === 'createProgram') return handle('program');
+          if (op === 'createFramebuffer') return handle('framebuffer');
+          if (op === 'bindFramebuffer') framebuffer = args[1] as LogicalHandle | null;
+          if (op === 'getParameter' && args[0] === GL.FRAMEBUFFER_BINDING) return framebuffer;
           if (op === 'getUniformLocation') return handle('uniform-location');
-          if (op === 'prepareReadPixels') return [0, 1, 1, 1, 4, 8, 8];
+          if (op === 'prepareReadPixels') return [0, 1, 1, 1, 4, 8, 8, opts.width, opts.height, true];
+          if (op === 'captureTarget') return framebuffer ? [1, 1, false] : [opts.width, opts.height, true];
           if (op === 'prepareDomTextureUpload' && args[10]) return Int32Array.of(1, 1, GL.BROWSER_DEFAULT_WEBGL);
           if (op === 'getParameter' && args[0] === GL.UNPACK_COLORSPACE_CONVERSION_WEBGL) return GL.BROWSER_DEFAULT_WEBGL;
           return null;
@@ -69,7 +74,7 @@ describe('portable Node facade runtime', () => {
     const { binding } = recordingBinding();
     const old = binding.prepare();
     binding.prepare = () => ({ ...old, abi: 0 });
-    expect(() => prepareNodeRuntime(binding, compiler)).toThrow(/ABI 2/);
+    expect(() => prepareNodeRuntime(binding, compiler)).toThrow(/ABI 3/);
   });
 
   it('reuses facade identity, conversion, binding scope, and generation disposal', async () => {
@@ -149,6 +154,22 @@ describe('portable Node facade runtime', () => {
       words.fill(0xffff);
       expect(contexts[0]!.calls.at(-1)).toEqual(['subimage', GL.TEXTURE_2D, 0, 0, 0,
         1, 1, GL.RGBA, GL.UNSIGNED_SHORT_4_4_4_4, bytes, 1]);
+    } finally { await factory.dispose(); }
+  });
+
+  it('passes the framebuffer wrapper and captures the bound target rather than the canvas extent', async () => {
+    const { binding, contexts } = recordingBinding();
+    const factory = prepareNodeRuntime(binding, compiler, { autoFlush: false });
+    try {
+      const gl = new NodeCanvas(factory, 8, 6).getContext('webgl', { stencil: true })!;
+      const fbo = gl.createFramebuffer();
+      gl.bindFramebuffer(GL.FRAMEBUFFER, fbo);
+      expect(gl.getParameter(GL.FRAMEBUFFER_BINDING)).toBe(fbo);
+      expect(gl.getContextAttributes()?.stencil).toBe(true);
+      expect(await getRuntimeTestingHooks(gl)!.capture()).toMatchObject({
+        width: 1, height: 1, data: new Uint8Array([200, 100, 50, 255]),
+      });
+      expect(contexts[0]!.calls.slice(-2)).toEqual([['captureTarget'], ['read', 0, 0, 1, 1]]);
     } finally { await factory.dispose(); }
   });
 });

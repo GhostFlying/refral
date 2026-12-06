@@ -174,17 +174,26 @@ impl RfContext {
                 // The semantic operation is already committed. If the host
                 // declines or partially publishes it, no future draw may
                 // observe inconsistent logical and concrete storage.
-                return self.status(DEVICE_FAILED);
+                return DEVICE_FAILED;
             }
         }
         OK
+    }
+
+    pub(super) fn publish_writes(&mut self, operations: &[ResourceOperation]) -> u32 {
+        let status = self.publish_resources(operations);
+        if status != OK {
+            self.core.rollback_resource_writes(operations);
+        }
+        status
     }
 
     pub(super) fn publish_reply(&mut self, reply: Reply, out: Output) -> u32 {
         let (before, after) = self.core.take_resource_operations();
         let status = self.publish_resources(&before);
         if status != OK {
-            return status;
+            self.core.rollback_resource_writes(&after);
+            return self.status(status);
         }
         if let Reply::Clear(plan) = reply {
             self.invalidate_adjacency();
@@ -199,7 +208,8 @@ impl RfContext {
                 return status;
             }
         }
-        self.publish_resources(&after)
+        let status = self.publish_writes(&after);
+        self.status(status)
     }
 }
 

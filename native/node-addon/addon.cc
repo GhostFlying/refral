@@ -1,0 +1,661 @@
+#include <node.h>
+#include <v8.h>
+
+#include <array>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+#include "host.h"
+
+namespace refral {
+namespace {
+using namespace v8;
+using Call = FunctionCallbackInfo<Value>;
+
+Local<String> Key(Isolate* isolate, const char* key) {
+  return String::NewFromUtf8(isolate, key, NewStringType::kInternalized)
+      .ToLocalChecked();
+}
+Local<String> Strings(Isolate* isolate, const char* text, size_t size) {
+  if (!size) return String::Empty(isolate);
+  if (size > INT32_MAX)
+    throw std::length_error("native string exceeds V8 limits");
+  Local<String> out;
+  if (!String::NewFromUtf8(isolate, text, NewStringType::kNormal, size)
+           .ToLocal(&out))
+    throw std::runtime_error("could not create native string");
+  return out;
+}
+void Set(Isolate* i, Local<Object> o, const char* name, Local<Value> v) {
+  if (!o->CreateDataProperty(i->GetCurrentContext(), Key(i, name), v)
+           .FromMaybe(false))
+    throw std::runtime_error("could not write native result");
+}
+Local<Value> Get(Isolate* i, Local<Value> o, const char* name) {
+  Local<Value> value;
+  if (!o->IsObject() || !o.As<Object>()
+                             ->Get(i->GetCurrentContext(), Key(i, name))
+                             .ToLocal(&value))
+    throw std::invalid_argument("invalid native argument object");
+  return value;
+}
+std::string Utf8(Isolate* i, Local<Value> value) {
+  if (!value->IsString())
+    throw std::invalid_argument("expected a native string");
+  String::Utf8Value bytes(i, value);
+  return std::string(*bytes ? *bytes : "", bytes.length());
+}
+uint32_t Uint(Local<Value> value) {
+  if (!value->IsUint32())
+    throw std::invalid_argument("expected a normalized u32");
+  return value.As<Uint32>()->Value();
+}
+int32_t Int(Local<Value> value) {
+  if (!value->IsInt32())
+    throw std::invalid_argument("expected a normalized i32");
+  return value.As<Int32>()->Value();
+}
+double Num(Local<Value> value) {
+  if (!value->IsNumber())
+    throw std::invalid_argument("expected a normalized number");
+  return value.As<Number>()->Value();
+}
+bool Bool(Local<Value> value) {
+  if (!value->IsBoolean())
+    throw std::invalid_argument("expected a normalized boolean");
+  return value.As<Boolean>()->Value();
+}
+RfBytes Bytes(const std::string& s) {
+  return {reinterpret_cast<const uint8_t*>(s.data()), s.size()};
+}
+const char* Kind(uint32_t tag) {
+  constexpr const char* names[] = {"",
+                                   "buffer",
+                                   "shader",
+                                   "program",
+                                   "uniform-location",
+                                   "texture",
+                                   "renderbuffer",
+                                   "framebuffer",
+                                   "vertex-array"};
+  if (tag >= std::size(names))
+    throw std::invalid_argument("invalid native handle kind");
+  return names[tag];
+}
+RfHandle ReadHandle(Isolate* i, Local<Value> v) {
+  if (v->IsNullOrUndefined()) return {};
+  const auto kind = Get(i, v, "kind");
+  for (uint32_t tag = 1; tag <= 8; ++tag) {
+    if (kind->StrictEquals(Key(i, Kind(tag))))
+      return {tag, Uint(Get(i, v, "contextId")), Uint(Get(i, v, "slot")),
+              Uint(Get(i, v, "generation"))};
+  }
+  throw std::invalid_argument("invalid native handle");
+}
+Local<Value> WriteHandle(Isolate* i, RfHandle h) {
+  if (!h.kind) return Null(i);
+  auto object = Object::New(i);
+  Set(i, object, "kind", Key(i, Kind(h.kind)));
+  Set(i, object, "contextId", Integer::NewFromUnsigned(i, h.context_id));
+  Set(i, object, "slot", Integer::NewFromUnsigned(i, h.slot));
+  Set(i, object, "generation", Integer::NewFromUnsigned(i, h.generation));
+  return object;
+}
+Local<Value> Binary(Isolate* i, const void* data, size_t count, uint32_t tag) {
+  const size_t bytes = count * (tag == RF_BYTES ? 1 : 4);
+  auto ab = ArrayBuffer::New(i, bytes);
+  if (bytes) std::memcpy(ab->GetBackingStore()->Data(), data, bytes);
+  if (tag == RF_BYTES) return Uint8Array::New(ab, 0, count);
+  if (tag == RF_F32) return Float32Array::New(ab, 0, count);
+  return Int32Array::New(ab, 0, count);
+}
+Local<Value> Decode(Isolate* i, const RfValue& v) {
+  switch (v.tag) {
+    case RF_NULL:
+      return Null(i);
+    case RF_BOOL:
+    case RF_PRECISION:
+      return Boolean::New(i, v.number != 0);
+    case RF_NUMBER:
+      return Number::New(i, v.number);
+    case RF_HANDLE:
+      return WriteHandle(i, v.handle);
+    case RF_UTF16: {
+      if (!v.len) return String::Empty(i);
+      Local<String> out;
+      if (v.len > INT32_MAX ||
+          !String::NewFromTwoByte(i, static_cast<const uint16_t*>(v.data),
+                                  NewStringType::kNormal, v.len)
+               .ToLocal(&out))
+        throw std::runtime_error("could not create UTF-16 result");
+      return out;
+    }
+    case RF_UTF8:
+      return Strings(i, static_cast<const char*>(v.data), v.len);
+    case RF_BYTES:
+    case RF_F32:
+    case RF_I32:
+      return Binary(i, v.data, v.len, v.tag);
+    case RF_ACTIVE: {
+      const auto* values = static_cast<const RfValue*>(v.data);
+      auto obj = Object::New(i);
+      Set(i, obj, "name", Decode(i, values[0]));
+      Set(i, obj, "size", Decode(i, values[1]));
+      Set(i, obj, "type", Decode(i, values[2]));
+      return obj;
+    }
+    case RF_LIST:
+    case RF_BOOL_LIST:
+    case RF_COMPILE:
+    case RF_LINK:
+    case RF_READ_PLAN:
+    case RF_BUFFER_SNAPSHOT: {
+      if (v.len > INT32_MAX)
+        throw std::length_error("native list exceeds V8 limits");
+      auto a = Array::New(i, static_cast<int>(v.len));
+      const auto* values = static_cast<const RfValue*>(v.data);
+      for (size_t j = 0; j < v.len; ++j) {
+        if (!a->CreateDataProperty(i->GetCurrentContext(), j,
+                                   Decode(i, values[j]))
+                 .FromMaybe(false))
+          throw std::runtime_error("could not write native result element");
+      }
+      return a;
+    }
+    default:
+      throw std::runtime_error("unknown Rust native result");
+  }
+}
+struct Result {
+  Isolate* isolate;
+  Local<Value> value;
+  bool error = false;
+  static void Receive(void* raw, const RfValue* value) noexcept {
+    auto& r = *static_cast<Result*>(raw);
+    try {
+      r.value = Decode(r.isolate, *value);
+    } catch (...) {
+      r.error = true;
+    }
+  }
+};
+struct ViewData {
+  std::shared_ptr<BackingStore> backing;
+  const uint8_t* data = nullptr;
+  size_t bytes = 0;
+};
+ViewData ReadView(Local<Value> value) {
+  if (!value->IsArrayBufferView())
+    throw std::invalid_argument("expected a native typed array");
+  auto view = value.As<ArrayBufferView>();
+  auto storage = view->Buffer();
+  auto backing = storage->GetBackingStore();
+  if (backing->IsShared() || backing->IsResizableByUserJavaScript() ||
+      storage->WasDetached())
+    throw std::invalid_argument(
+        "native calls require attached, fixed, non-shared storage");
+  auto* data = static_cast<const uint8_t*>(backing->Data());
+  return {std::move(backing), data ? data + view->ByteOffset() : nullptr,
+          view->ByteLength()};
+}
+struct Argument {
+  ViewData view;
+  std::vector<uint16_t> text;
+  void Convert(Isolate* i, Local<Value> v, RfValue& out) {
+    if (v->IsNullOrUndefined()) return;
+    if (v->IsNumber()) {
+      out.tag = RF_NUMBER;
+      out.number = Num(v);
+      return;
+    }
+    if (v->IsBoolean()) {
+      out.tag = RF_BOOL;
+      out.number = Bool(v);
+      return;
+    }
+    if (v->IsString()) {
+      auto s = v.As<String>();
+      text.resize(s->Length());
+      if (!text.empty()) s->WriteV2(i, 0, text.size(), text.data());
+      out.tag = RF_UTF16;
+      out.data = text.data();
+      out.len = text.size();
+      return;
+    }
+    if (v->IsArrayBufferView()) {
+      view = ReadView(v);
+      out.data = view.data;
+      if (v->IsFloat32Array() || v->IsInt32Array()) {
+        out.tag = v->IsFloat32Array() ? RF_F32 : RF_I32;
+        out.len = view.bytes / 4;
+      } else {
+        out.tag = RF_BYTES;
+        out.len = view.bytes;
+      }
+      return;
+    }
+    out.tag = RF_HANDLE;
+    out.handle = ReadHandle(i, v);
+  }
+};
+
+struct Context;
+struct Environment {
+  explicit Environment(Isolate* i) : isolate(i) {}
+  Isolate* isolate;
+  Global<FunctionTemplate> type;
+  std::unique_ptr<Device> device;
+  std::unordered_set<Context*> contexts;
+  static void Cleanup(void*);
+};
+struct Context {
+  Environment& env;
+  std::unique_ptr<Host> host;
+  std::unique_ptr<RfContext, decltype(&rf_native_drop)> rust{nullptr,
+                                                             rf_native_drop};
+  Global<Object> handle;
+  bool disposed = false;
+
+  Context(Environment& e, const RfContextOptions& o, RunPolicy p, bool audit)
+      : env(e), host(std::make_unique<Host>(*e.device, p, audit)) {
+    auto executor = host->Executor();
+    rust.reset(rf_native_create(&o, &executor));
+    if (!rust)
+      throw std::invalid_argument("native context configuration rejected");
+  }
+  ~Context() {
+    handle.Reset();
+    env.contexts.erase(this);
+  }
+  static void Collect(const WeakCallbackInfo<Context>& weak) {
+    delete weak.GetParameter();
+  }
+};
+void Environment::Cleanup(void* raw) {
+  auto* e = static_cast<Environment*>(raw);
+  while (!e->contexts.empty()) delete *e->contexts.begin();
+  e->type.Reset();
+  delete e;
+}
+
+void Throw(Isolate* i, const char* what, bool type = false) {
+  auto message = String::NewFromUtf8(i, what).ToLocalChecked();
+  i->ThrowException(type ? Exception::TypeError(message)
+                         : Exception::Error(message));
+}
+template <class F>
+void Guard(const Call& args, F f) noexcept {
+  auto* i = args.GetIsolate();
+  TryCatch caught(i);
+  try {
+    f(i);
+  } catch (const std::invalid_argument& e) {
+    if (!caught.HasCaught()) Throw(i, e.what(), true);
+  } catch (const std::exception& e) {
+    if (!caught.HasCaught()) Throw(i, e.what());
+  } catch (...) {
+    if (!caught.HasCaught()) Throw(i, "native Refral operation failed");
+  }
+  if (caught.HasCaught()) caught.ReThrow();
+}
+// Fixed entry points accept only numbers or a validated typed array. No
+// property gets, coercion, or other observable V8 work can run inside them.
+template <class F>
+void GuardFixed(const Call& args, F f) noexcept {
+  auto* i = args.GetIsolate();
+  try {
+    f();
+  } catch (const std::invalid_argument& e) {
+    Throw(i, e.what(), true);
+  } catch (const std::exception& e) {
+    Throw(i, e.what());
+  } catch (...) {
+    Throw(i, "native Refral operation failed");
+  }
+}
+Context& Receiver(const Call& args) {
+  auto* env = static_cast<Environment*>(args.Data().As<External>()->Value());
+  if (!env->type.Get(args.GetIsolate())->HasInstance(args.This()))
+    throw std::invalid_argument("expected a native Refral context receiver");
+  auto* ctx =
+      static_cast<Context*>(args.This()->GetAlignedPointerFromInternalField(0));
+  if (!ctx || !env->contexts.contains(ctx))
+    throw std::invalid_argument("invalid native Refral context");
+  return *ctx;
+}
+RfContext* Live(Context& c) {
+  if (c.disposed || !c.rust)
+    throw std::invalid_argument("native Refral context is disposed");
+  return c.rust.get();
+}
+void Check(uint32_t status, Context& c, std::string_view operation) {
+  switch (status) {
+    case RF_OK:
+      return;
+    case RF_UNSUPPORTED:
+      throw std::runtime_error(std::string(operation) +
+                               " is outside the native WebGL1 profile");
+    case RF_DEVICE_FAILED:
+      throw std::runtime_error(std::string(operation) +
+                               ": Dawn execution failed: " + c.host->error());
+    default:
+      throw std::runtime_error(std::string(operation) +
+                               ": native ABI rejected the operation");
+  }
+}
+void Invoke(const Call& args) {
+  Guard(args, [&](Isolate* i) {
+    auto& c = Receiver(args);
+    auto op = Utf8(i, args[0]);
+    if (!args[1]->IsArray())
+      throw std::invalid_argument("expected native argument vector");
+    auto a = args[1].As<Array>();
+    constexpr size_t max = 16;
+    const auto length = a->Length();
+    if (length > max) throw std::invalid_argument("too many native arguments");
+    std::array<Argument, max> owning;
+    std::array<RfValue, max> values{};
+    for (uint32_t j = 0; j < length; ++j) {
+      Local<Value> value;
+      if (!a->Get(i->GetCurrentContext(), j).ToLocal(&value)) return;
+      owning[j].Convert(i, value, values[j]);
+    }
+    Result r{i, Null(i)};
+    Check(rf_native_invoke(Live(c), Bytes(op), values.data(), length,
+                           Result::Receive, &r),
+          c, op);
+    if (r.error) throw std::runtime_error("could not convert native reply");
+    args.GetReturnValue().Set(r.value);
+  });
+}
+RfHandle UniformHandle(const Call& args) {
+  const auto owner = Uint(args[0]), slot = Uint(args[1]),
+             generation = Uint(args[2]);
+  return {owner || slot || generation ? 4u : 0u, owner, slot, generation};
+}
+void Uniform1f(const Call& args) {
+  GuardFixed(args, [&] {
+    auto& c = Receiver(args);
+    const auto location = UniformHandle(args);
+    const auto value = Num(args[3]);
+    Check(rf_native_uniform1f(Live(c), location, value), c, "uniform1f");
+  });
+}
+void Uniform3fv(const Call& args) {
+  GuardFixed(args, [&] {
+    auto& c = Receiver(args);
+    const auto location = UniformHandle(args);
+    const auto data = ReadView(args[3]);
+    if (!args[3]->IsFloat32Array() || data.bytes != 12)
+      throw std::invalid_argument(
+          "uniform3fv native leaf requires three floats");
+    Check(rf_native_uniform3fv(Live(c), location,
+                               reinterpret_cast<const float*>(data.data)),
+          c, "uniform3fv");
+  });
+}
+void DrawArrays(const Call& args) {
+  GuardFixed(args, [&] {
+    auto& c = Receiver(args);
+    Check(rf_native_draw_arrays(Live(c), Uint(args[0]), Int(args[1]),
+                                Int(args[2])),
+          c, "drawArrays");
+  });
+}
+void DrawElements(const Call& args) {
+  GuardFixed(args, [&] {
+    auto& c = Receiver(args);
+    Check(rf_native_draw_elements(Live(c), Uint(args[0]), Int(args[1]),
+                                  Uint(args[2]), Num(args[3])),
+          c, "drawElements");
+  });
+}
+void Resize(const Call& args) {
+  Guard(args, [&](Isolate*) {
+    auto& c = Receiver(args);
+    Check(rf_native_resize(Live(c), Uint(args[0]), Uint(args[1])), c, "resize");
+  });
+}
+void Read(const Call& args) {
+  Guard(args, [&](Isolate* i) {
+    auto& c = Receiver(args);
+    const size_t w = Uint(args[2]), h = Uint(args[3]);
+    if (w > c.env.device->limits().maxTextureDimension2D ||
+        h > c.env.device->limits().maxTextureDimension2D)
+      throw std::invalid_argument("invalid native readback size");
+    const size_t len = w * h * 4;
+    auto ab = ArrayBuffer::New(i, len);
+    auto backing = ab->GetBackingStore();
+    Check(rf_native_read(Live(c), Uint(args[0]), Uint(args[1]), w, h,
+                         static_cast<uint8_t*>(backing->Data()), len),
+          c, "readPixels");
+    args.GetReturnValue().Set(Uint8Array::New(ab, 0, len));
+  });
+}
+struct Variables {
+  std::vector<RfVariable> rows;
+  std::vector<std::string> names;
+  void Load(Isolate* i, Local<Value> input, bool attributes) {
+    if (!input->IsArray())
+      throw std::invalid_argument("expected reflected layout array");
+    auto a = input.As<Array>();
+    const auto length = a->Length();
+    if (length > 4096)
+      throw std::invalid_argument("reflected layout too large");
+    names.reserve(length);
+    rows.reserve(length);
+    for (uint32_t j = 0; j < length; ++j) {
+      Local<Value> row;
+      if (!a->Get(i->GetCurrentContext(), j).ToLocal(&row))
+        throw std::invalid_argument("invalid layout entry");
+      names.push_back(Utf8(i, Get(i, row, "name")));
+      RfVariable v{};
+      v.name = Bytes(names.back());
+      v.type = Uint(Get(i, row, "type"));
+      v.size = Uint(Get(i, row, "size"));
+      if (attributes) {
+        v.location = Uint(Get(i, row, "location"));
+      } else {
+        auto offset = [&](const char* k) -> uint64_t {
+          auto o = Get(i, row, k);
+          return o->IsNullOrUndefined() ? UINT64_MAX : Uint(o);
+        };
+        v.vertex_offset = offset("vertexOffset");
+        v.fragment_offset = offset("fragmentOffset");
+        v.array_stride = Uint(Get(i, row, "arrayStride"));
+        v.matrix_stride = Uint(Get(i, row, "matrixStride"));
+      }
+      rows.push_back(v);
+    }
+  }
+};
+void Commit(const Call& args) {
+  Guard(args, [&](Isolate* i) {
+    auto& c = Receiver(args);
+    const bool link = Bool(args[0]);
+    const auto h = ReadHandle(i, args[1]);
+    const auto req = Uint(args[2]);
+    const auto id = Uint(args[3]);
+    const bool success = Bool(args[4]);
+    const auto log = Utf8(i, args[5]);
+    Variables attributes, uniforms;
+    RfLayout layout{};
+    Executable exec;
+    if (link && success) {
+      const auto p = args[6];
+      attributes.Load(i, Get(i, p, "attributes"), true);
+      uniforms.Load(i, Get(i, p, "uniforms"), false);
+      exec.vertex = Utf8(i, Get(i, p, "vertexWGSL"));
+      exec.fragment = Utf8(i, Get(i, p, "fragmentWGSL"));
+      exec.vertex_entry = Utf8(i, Get(i, p, "vertexEntryPoint"));
+      exec.fragment_entry = Utf8(i, Get(i, p, "fragmentEntryPoint"));
+      exec.v_bytes = Uint(Get(i, p, "vertexUniformBufferSize"));
+      exec.f_bytes = Uint(Get(i, p, "fragmentUniformBufferSize"));
+      exec.driver_bytes = Uint(Get(i, p, "driverUniformBufferSize"));
+      layout = {attributes.rows.data(), uniforms.rows.data(),
+                attributes.rows.size(), uniforms.rows.size(),
+                exec.v_bytes,           exec.f_bytes};
+      if (!args[7]->IsNullOrUndefined()) {
+        exec.run = Utf8(i, Get(i, args[7], "wgsl"));
+        exec.run_entry = Utf8(i, Get(i, args[7], "entryPoint"));
+        exec.run_stride = Uint(Get(i, args[7], "stride"));
+      }
+    }
+    Result reply{i, Null(i)};
+    Check(rf_native_commit(Live(c), link, h, req, id, success, Bytes(log),
+                           &layout, Result::Receive, &reply),
+          c, link ? "linkProgram" : "compileShader");
+    if (reply.error)
+      throw std::runtime_error("could not convert native commit result");
+    if (link && success && reply.value->IsTrue())
+      c.host->Install(id, std::move(exec));
+    args.GetReturnValue().Set(reply.value);
+  });
+}
+void Release(const Call& args) {
+  Guard(args, [&](Isolate*) {
+    auto& c = Receiver(args);
+    Live(c);
+    c.host->Release(Uint(args[0]));
+  });
+}
+void StatsForTesting(const Call& args) {
+  Guard(args, [&](Isolate* i) {
+    auto& c = Receiver(args);
+    Live(c);
+    const auto& stats = c.host->stats();
+    auto obj = Object::New(i);
+#define RF_STAT(name) Set(i, obj, #name, Number::New(i, stats.name));
+    RF_COUNTERS(RF_STAT)
+#undef RF_STAT
+    const auto memory = c.env.device->Memory();
+    Set(i, obj, "live_dawn_buffers", Number::New(i, memory.buffers));
+    Set(i, obj, "live_dawn_buffer_bytes", Number::New(i, memory.buffer_bytes));
+    Set(i, obj, "live_dawn_textures", Number::New(i, memory.textures));
+    Set(i, obj, "live_dawn_texture_bytes",
+        Number::New(i, memory.texture_bytes));
+    args.GetReturnValue().Set(obj);
+  });
+}
+void Diagnostics(const Call& args) {
+  Guard(args, [&](Isolate* i) {
+    auto& c = Receiver(args);
+    Live(c);
+    auto errors = c.env.device->Errors();
+    if (!c.host->error().empty()) errors.push_back(c.host->error());
+    auto values = Array::New(i, errors.size());
+    for (uint32_t j = 0; j < errors.size(); ++j)
+      if (!values
+               ->CreateDataProperty(
+                   i->GetCurrentContext(), j,
+                   Strings(i, errors[j].data(), errors[j].size()))
+               .FromMaybe(false))
+        throw std::runtime_error("could not write Dawn diagnostics");
+    args.GetReturnValue().Set(values);
+  });
+}
+void Dispose(const Call& args) {
+  Guard(args, [&](Isolate*) {
+    auto& c = Receiver(args);
+    c.rust.reset();
+    c.host.reset();
+    c.disposed = true;
+  });
+}
+void Prepare(const Call& args) {
+  Guard(args, [&](Isolate* i) {
+    auto& env = *static_cast<Environment*>(args.Data().As<External>()->Value());
+    if (!env.device) {
+      CheckAbi();
+      env.device = std::make_unique<Device>();
+    }
+    auto o = Object::New(i);
+    Set(i, o, "adapter",
+        Strings(i, env.device->name().data(), env.device->name().size()));
+    Set(i, o, "maxBufferSize",
+        Number::New(i, env.device->limits().maxBufferSize));
+    Set(i, o, "maxTextureDimension2D",
+        Integer::NewFromUnsigned(i,
+                                 env.device->limits().maxTextureDimension2D));
+    Set(i, o, "abi", Integer::NewFromUnsigned(i, rf_native_abi_version()));
+    args.GetReturnValue().Set(o);
+  });
+}
+void Create(const Call& args) {
+  Guard(args, [&](Isolate* i) {
+    auto& env = *static_cast<Environment*>(args.Data().As<External>()->Value());
+    if (!env.device)
+      throw std::invalid_argument("prepare the Dawn device first");
+    auto o = args[0];
+    RfContextOptions config{Uint(Get(i, o, "contextId")),
+                            Uint(Get(i, o, "width")),
+                            Uint(Get(i, o, "height")),
+                            Bool(Get(i, o, "alpha")),
+                            Bool(Get(i, o, "depth")),
+                            Uint(Get(i, o, "attributeLimit")),
+                            uint64_t(Num(Get(i, o, "maxBufferSize")))};
+    if (config.width > env.device->limits().maxTextureDimension2D ||
+        config.height > env.device->limits().maxTextureDimension2D ||
+        config.buffer_limit > env.device->limits().maxBufferSize)
+      throw std::invalid_argument("native context exceeds Dawn limits");
+    auto p = Utf8(i, Get(i, o, "policy"));
+    const auto policy = p == "ordinary"   ? RunPolicy::kOrdinary
+                        : p == "pending"  ? RunPolicy::kPending
+                        : p == "rejected" ? RunPolicy::kRejected
+                        : p == "ready"    ? RunPolicy::kReady
+                                          : RunPolicy::kAuto;
+    auto c = std::make_unique<Context>(env, config, policy,
+                                       Bool(Get(i, o, "audit")));
+    Local<Object> object;
+    if (!env.type.Get(i)
+             ->InstanceTemplate()
+             ->NewInstance(i->GetCurrentContext())
+             .ToLocal(&object))
+      return;
+    object->SetAlignedPointerInInternalField(0, c.get());
+    c->handle.Reset(i, object);
+    c->handle.SetWeak(c.get(), Context::Collect, WeakCallbackType::kParameter);
+    env.contexts.insert(c.get());
+    c.release();
+    args.GetReturnValue().Set(object);
+  });
+}
+}  // namespace
+
+NODE_MODULE_INIT() {
+  auto* isolate = context->GetIsolate();
+  auto* env = new Environment(isolate);
+  node::AddEnvironmentCleanupHook(isolate, Environment::Cleanup, env);
+  auto data = External::New(isolate, env);
+  auto type = FunctionTemplate::New(isolate);
+  type->SetClassName(Key(isolate, "RefralNativeDrawingCore"));
+  auto prototype = type->InstanceTemplate();
+  prototype->SetInternalFieldCount(1);
+  auto signature = Signature::New(isolate, type);
+  auto method = [&](const char* name, FunctionCallback callback) {
+    prototype->Set(Key(isolate, name),
+                   FunctionTemplate::New(isolate, callback, data, signature));
+  };
+  method("invoke", Invoke);
+  method("commit", Commit);
+  method("releaseArtifact", Release);
+  method("uniform1f", Uniform1f);
+  method("uniform3fv", Uniform3fv);
+  method("drawArrays", DrawArrays);
+  method("drawElements", DrawElements);
+  method("resize", Resize);
+  method("read", Read);
+  method("stats", StatsForTesting);
+  method("diagnostics", Diagnostics);
+  method("dispose", Dispose);
+  env->type.Reset(isolate, type);
+  Set(isolate, exports, "prepare",
+      Function::New(context, Prepare, data).ToLocalChecked());
+  Set(isolate, exports, "create",
+      Function::New(context, Create, data).ToLocalChecked());
+}
+}  // namespace refral

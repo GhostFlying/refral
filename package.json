@@ -50,7 +50,9 @@
     "bench:investigate": "python3 tools/perf-investigation.py",
     "bench:external:report": "node tools/external-benchmark-report.mjs",
     "check": "pnpm typecheck && pnpm test:unit && pnpm test:tools && pnpm rust:check && pnpm rust:test && node tools/check-support.mjs",
-    "bench:dom": "playwright test -c benchmarks/dom-upload.config.ts"
+    "bench:dom": "playwright test -c benchmarks/dom-upload.config.ts",
+    "native:build": "bash native/build.sh",
+    "native:verify": "python3 tools/native-gpu-lock.py packages/node/verify.mjs"
   },
   "devDependencies": {
     "@playwright/test": "1.65.0",

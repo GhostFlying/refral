@@ -1,0 +1,23 @@
+// Raw Node entry. A worktree can import this module without any native or
+// generated files present. The explicit build bundles the shared TS facade.
+export { NodeCanvas } from './src/canvas.ts';
+export { flipRows } from './src/flip-rows.ts';
+export { GL } from '../core-api/src/gl.ts';
+export const NODE_DAWN_ROUTE = 'node-rust-dawn';
+
+let runtime;
+export async function prepareNodeContextFactory(options) {
+  if (!runtime) {
+    try {
+      runtime = await import('../../artifacts/node-dawn/refral-node.mjs');
+    } catch (cause) {
+      throw new Error('Could not load the Node Refral runtime. Run pnpm native:build.', { cause });
+    }
+  }
+  return runtime.prepareNodeContextFactory(options);
+}
+
+export function getNodeTestingHooks(context) {
+  if (!runtime) throw new TypeError('Expected a prepared Node Refral context.');
+  return runtime.getNodeTestingHooks(context);
+}

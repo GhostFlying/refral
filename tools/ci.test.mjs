@@ -15,6 +15,7 @@ test('JS and native Rust changes select their own checks', () => {
 
 test('shared contracts, Wasm bindings and CI infrastructure verify both cores', () => {
   for (const path of ['packages/core-api/src/index.ts', 'packages/core-wasm/src/index.ts',
+    'native/include/refral_native.h', 'native/dawn-host/host.cc', 'native/node-addon/addon.cc',
     'tools/rust.mjs', 'tools/ci.mjs', 'tools/ci.test.mjs', '.github/workflows/ci.yml']) {
     assert.deepEqual(selectChecks([path]), { js: true, rust: true }, path);
   }

@@ -647,6 +647,16 @@ impl ContextCore {
             && buffer.data.len() == byte_length)
             .then_some(buffer.data.as_slice())
     }
+    /// Native execution compares logical versions as integers, independent of the Wasm number ABI.
+    pub fn draw_buffer_bytes_exact(&self, metadata: BufferMetadata) -> Option<&[u8]> {
+        let buffer = self.slots[self.storage_index(metadata.handle)?]
+            .buffer
+            .as_ref()?;
+        (buffer.storage_generation == metadata.storage_generation
+            && buffer.content_version == metadata.content_version
+            && buffer.data.len() == metadata.byte_length)
+            .then_some(buffer.data.as_slice())
+    }
 }
 
 fn copy_bytes(source: &[u8]) -> Option<Vec<u8>> {
@@ -666,6 +676,18 @@ mod tests {
         assert!(!core.is_buffer(Some(handle)));
         core.bind_buffer(ARRAY_BUFFER, Some(handle));
         (core, handle)
+    }
+
+    #[test]
+    fn native_buffer_versions_do_not_alias_at_f64_precision() {
+        let (mut core, handle) = bound_core();
+        let index = core.storage_index(handle).unwrap();
+        let buffer = core.slots[index].buffer.as_mut().unwrap();
+        buffer.content_version = (1 << 53) + 1;
+        let mut metadata = buffer.metadata(handle);
+        assert!(core.draw_buffer_bytes_exact(metadata).is_some());
+        metadata.content_version -= 1;
+        assert!(core.draw_buffer_bytes_exact(metadata).is_none());
     }
 
     #[test]

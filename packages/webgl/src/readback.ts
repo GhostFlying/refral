@@ -6,7 +6,7 @@ const typedArray = Object.getPrototypeOf(Uint8Array.prototype);
 const viewName = Object.getOwnPropertyDescriptor(typedArray, Symbol.toStringTag)!.get!;
 
 /** Convert the public WebIDL arguments before semantic validation in the selected core. */
-export function readPixels(core: DrawingCore, host: BrowserHost, args: readonly unknown[]): void {
+export function readPixels(core: DrawingCore, host: Pick<BrowserHost, 'captureCanvas'>, args: readonly unknown[]): void {
   requireArguments('readPixels', args, 7);
   const x = +(args[0] as number) | 0;
   const y = +(args[1] as number) | 0;

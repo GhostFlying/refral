@@ -37,7 +37,13 @@ enum {
   RF_READ_PLAN,
   RF_BOOL_LIST,
   RF_PRECISION,
-  RF_BUFFER_SNAPSHOT
+  RF_BUFFER_SNAPSHOT,
+  RF_PIXELS
+};
+/* RF_PIXELS: data/len is a byte span, including zero-length typed views. */
+enum {
+  RF_PIXEL_U8, RF_PIXEL_U16, RF_PIXEL_F32, RF_PIXEL_OTHER,
+  RF_PIXEL_DOM = 4, RF_PIXEL_DOM_CONVERTED = 8
 };
 enum { RF_BREAK, RF_FLUSH, RF_FINISH, RF_DISCARD };
 enum {
@@ -90,6 +96,38 @@ typedef struct {
   uint32_t width, height, is_default, has_depth, opaque;
 } RfTarget;
 typedef struct {
+  RfHandle texture;
+  uint64_t storage_generation, content_version;
+  uint32_t image_target, level;
+} RfTextureVersion;
+typedef struct {
+  /* Missing/incomplete images use an empty span and keep their sampler kind. */
+  const RfTextureVersion* images;
+  size_t image_count;
+  uint32_t cube, levels, min_filter, mag_filter, wrap_s, wrap_t;
+} RfSampledTexture;
+enum {
+  RF_DEFINE_TEXTURE,
+  RF_UPDATE_TEXTURE,
+  RF_GENERATE_TEXTURE_MIP,
+  RF_COPY_TEXTURE,
+  RF_WRITE_TEXTURE,
+  RF_RETIRE_TEXTURE,
+  RF_RETIRE_RENDERBUFFER
+};
+enum { RF_UNORM8, RF_FLOAT32, RF_SRGB8 };
+typedef struct {
+  uint32_t kind, texel_format;
+  /* Mip generation uses previous as its source image. A copy without
+   * previous storage uses a zero handle. Renderbuffer retirement uses
+   * version.texture as its renderbuffer handle and the storage generation. */
+  RfTextureVersion version, previous;
+  RfTarget source;
+  int32_t source_x, source_y;
+  uint32_t x, y, width, height, texture_width, texture_height, format, type;
+  RfBytes data;
+} RfResourceOp;
+typedef struct {
   RfRaster raster;
   RfTarget target;
   RfHandle program;
@@ -100,6 +138,12 @@ typedef struct {
   const RfAttribute* attributes;
   size_t attribute_count;
   RfBytes vertex, fragment;
+  const RfSampledTexture* sampled;
+  size_t sampled_count;
+  /* Reuse the preceding accepted plan's resolved sampled group when
+   * sampled_previous is set. In that case the sampled span is empty.
+   * fragment_adjacent is a reuse hint; both uniform slices remain valid. */
+  uint32_t sampled_previous, fragment_adjacent;
 } RfDrawPlan;
 typedef struct {
   RfRaster raster;
@@ -121,6 +165,8 @@ typedef struct {
   const RfVariable *attributes, *uniforms;
   size_t attribute_count, uniform_count;
   size_t vertex_bytes, fragment_bytes;
+  const RfVariable* samplers;
+  size_t sampler_count;
 } RfLayout;
 
 typedef struct {
@@ -133,9 +179,11 @@ typedef struct {
   RfStatus (*accept_clear)(void*, const RfClearPlan*);
   RfStatus (*barrier)(void*, uint32_t);
   RfStatus (*read)(void*, const RfReadPlan*, uint8_t*, size_t);
+  RfStatus (*publish_resource)(void*, const RfResourceOp*);
 } RfExecutorV1;
 typedef struct {
   uint32_t context_id, width, height, alpha, depth, attribute_limit;
+  uint32_t texture_dimension, float32_filterable;
   uint64_t buffer_limit;
 } RfContextOptions;
 
@@ -150,7 +198,21 @@ RfStatus rf_native_commit(RfContext*, uint32_t link, RfHandle, uint32_t request,
                           uint32_t artifact, uint32_t success, RfBytes log,
                           const RfLayout*, RfReplyFn, void*);
 RfStatus rf_native_uniform1f(RfContext*, RfHandle, double);
+RfStatus rf_native_uniform1i(RfContext*, RfHandle, int32_t);
 RfStatus rf_native_uniform3fv(RfContext*, RfHandle, const float*);
+RfStatus rf_native_uniform4fv(RfContext*, RfHandle, const float*, size_t);
+RfStatus rf_native_uniform_matrix4fv(RfContext*, RfHandle, uint32_t transpose,
+                                     const float*, size_t);
+RfStatus rf_native_buffer_sub_data(RfContext*, uint32_t target, double offset,
+                                  RfBytes);
+RfStatus rf_native_tex_image_2d(RfContext*, uint32_t target, int32_t level,
+                               uint32_t internal_format, int32_t width,
+                               int32_t height, int32_t border, uint32_t format,
+                               uint32_t type, RfValue pixels);
+RfStatus rf_native_tex_sub_image_2d(RfContext*, uint32_t target, int32_t level,
+                                   int32_t x, int32_t y, int32_t width,
+                                   int32_t height, uint32_t format,
+                                   uint32_t type, RfValue pixels);
 RfStatus rf_native_draw_arrays(RfContext*, uint32_t, int32_t, int32_t);
 RfStatus rf_native_draw_elements(RfContext*, uint32_t, int32_t, uint32_t,
                                  double);

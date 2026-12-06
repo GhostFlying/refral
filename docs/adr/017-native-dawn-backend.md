@@ -18,10 +18,10 @@ versions, executable selection and draw order. The native bridge holds an opaque
 context and publishes borrowed, explicit C records through a versioned executor
 vtable. Neither the Wasm command FIFO nor a serialized JavaScript object crosses
 this path. Native uses the same Rust ContextCore and compares buffer versions
-as exact u64 values. For this slice, buffer uploads change owned Rust storage and
+as exact u64 values. Buffer uploads change owned Rust storage and
 the executor resolves the exact borrowed bytes on the first use of each packed
-geometry version. Image and offscreen resource publication are subsequent ABI
-extensions. The bridge can be built and tested without Dawn, Node or Chromium.
+geometry version. The bridge can be built and tested without Dawn, Node or
+Chromium.
 
 The C++ executor owns concrete Dawn handles, render targets, encoding, GPU
 upload staging, submission and completion. It must consume each borrowed plan
@@ -48,3 +48,40 @@ Task 175 starts with the default framebuffer and shader/program, buffer,
 uniform, draw, clear and readback paths required for the two frozen Animometer
 scenes. Unsupported valid features remain explicit. The task report distinguishes
 verified behavior, unavailable evidence, and later compatibility work.
+
+## Textured execution boundary
+
+[Task 176](../tasks/176-native-textures-aquarium.md) extends the private
+executor to ABI version 2. Draws carry split vertex and fragment uniform
+spans, exact index metadata, raster state, and an ordered list of sampled
+images and sampler parameters. Each image is identified by its context-owned
+handle, face, level, storage generation and content version. An empty image
+list identifies an incomplete 2D or cube sampler. The bridge can omit repeated
+sampled descriptors only while the same core signature and preceding accepted
+plan remain valid. Fragment adjacency is a reuse hint and does not revoke the
+availability of the borrowed fragment bytes.
+
+A platform image adapter can supply decoded, straight RGBA8 rows to the
+shared facade. Node's PNG and JPEG sources are top-left and retain their
+platform brand and origin checks. The Rust core consumes pixel spans within
+the upload call and produces owned normalized pixels. In particular, it
+applies WebGL unpack flags once, uses typed-view alignment only where required,
+and does not borrow a live JavaScript view for GPU submission. Browser DOM
+extraction remains on its own platform path.
+
+The executor synchronously receives typed resource records for definitions,
+subupdates, mip reads and writes, copies, and retirement. Their borrowed spans
+exist only during publication. Earlier accepted work observes the previous
+concrete image or geometry version, retained through its covering fence.
+Preceding records publish before their draw or clear. Subsequent resource
+versions publish after successful acceptance. A failure during already
+committed resource publication loses the context instead of allowing logical
+and concrete storage to diverge. WebGPU limits and float32 filterability enter
+through context options and capability checks. Renderbuffer retirement and
+texture write records provide the boundary for the subsequent offscreen pass
+task. This task does not expose user framebuffer attachments on Node.
+
+Native Rust recording tests validate the ordered contract without a GPU.
+Required CI additionally links a standard-library-only C++ ABI checker
+against the Rust static library. It compares version, size, alignment, and
+field offsets without loading Node's addon or linking Dawn.

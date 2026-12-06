@@ -1,8 +1,9 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFile, mkdir, copyFile, writeFile } from 'node:fs/promises';
+import { readFile, mkdir, copyFile, writeFile, mkdtemp, rm } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { resolve, dirname } from 'node:path';
+import { tmpdir } from 'node:os';
 import { findTool } from './environment.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -28,6 +29,31 @@ if (operation === 'check') {
   cargo(['clippy', '--workspace', '--all-targets', '--locked', '--', '-D', 'warnings']);
 } else if (operation === 'test') {
   cargo(['test', '--workspace', '--locked']);
+} else if (operation === 'abi') {
+  const target = await mkdtemp(resolve(tmpdir(), 'refral-native-abi-'));
+  try {
+    const run = (command, args, capture = false) => {
+      const result = spawnSync(command, args, {
+        cwd: root, encoding: 'utf8', stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
+      });
+      if (result.error) throw result.error;
+      if (capture && result.stderr) process.stderr.write(result.stderr);
+      if (result.status !== 0) throw new Error(`${command} failed with status ${result.status}`);
+      return result.stderr;
+    };
+    // Ask the active Rust toolchain for platform-specific staticlib dependencies.
+    const log = run(rustup, ['run', channel, 'cargo', 'rustc', '--locked', '-p', 'refral-native',
+      '--lib', '--target-dir', target, '--', '--print=native-static-libs'], true);
+    const nativeLibs = log.match(/^note: native-static-libs: +(.+)$/m)?.[1]?.trim().split(/\s+/);
+    if (!nativeLibs) throw new Error('Could not determine the Rust static library linker arguments.');
+    const output = resolve(target, 'check-abi');
+    run(process.env.CXX || 'c++', ['-std=c++20', '-Inative/include', 'native/dawn-host/abi.cc',
+      'native/dawn-host/abi-test.cc', resolve(target, 'debug/librefral_native.a'), ...nativeLibs, '-o', output]);
+    run(output, []);
+    console.log('Native C++/Rust ABI sizes, alignments, and offsets agree.');
+  } finally {
+    await rm(target, { force: true, recursive: true });
+  }
 } else if (operation === 'build') {
   const flags = [process.env.RUSTFLAGS ?? '', '-C link-arg=--export-memory'].filter(Boolean).join(' ');
   cargo(['build', '--release', '--target', 'wasm32-unknown-unknown', '-p', 'refral-wasm', '--locked'], { RUSTFLAGS: flags });
@@ -69,5 +95,5 @@ if (operation === 'check') {
   }, null, 2) + '\n');
   console.log(`Built formal semantic core Wasm (${bytes} bytes).`);
 } else {
-  throw new Error('Use node tools/rust.mjs check, test, or build.');
+  throw new Error('Use node tools/rust.mjs check, test, abi, or build.');
 }

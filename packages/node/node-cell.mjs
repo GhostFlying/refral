@@ -3,63 +3,85 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { runInThisContext } from 'node:vm';
+import { setTimeout as delay } from 'node:timers/promises';
 import { PNG } from 'pngjs';
-import { GL, NodeCanvas, flipRows, getNodeTestingHooks, prepareNodeContextFactory } from './index.mjs';
-import { base, file, hash, height, revision, source, sourceAsset, width } from './fixture.mjs';
+import * as api from './index.mjs';
+import { FixtureDocument, fixtureComputedStyle, fixtureXMLHttpRequest } from './fixture-dom.mjs';
+import { assertOpaqueRgba, assetPath, epoch, hash, height, presentCanvas, seed as initialSeed, source,
+  sourceAsset, tickDuration, width } from './fixture.mjs';
 
 const [scene, route, policy, mode, stem, w, n] = process.argv.slice(2);
 const warmup = Number(w), samples = Number(n);
 const audit = mode === 'audit';
 const input = source(scene);
+const { rawWidth, rawHeight } = input;
 mkdirSync(dirname(stem), { recursive: true });
 const rust = route === 'rust-dawn';
-const factory = rust ? await prepareNodeContextFactory({ runPolicy: policy, audit, autoFlush: false }) : null;
-let gl, hooks, angle;
-const canvas = rust ? new NodeCanvas(factory, width, height) : { width, height };
-if (!rust) {
-  assert.equal(route, 'angle-dawn');
-  const binding = createRequire(import.meta.url)(resolve('artifacts/node-dawn/angle.node'));
-  canvas.getContext = kind => {
-    if (kind === 'webgl2') return null;
-    assert.equal(kind, 'webgl');
-    if (!angle) {
-      angle = binding.create(canvas.width, canvas.height, audit);
-      Object.assign(angle, GL);
-    }
-    return angle;
-  };
+assert(rust || route === 'angle-dawn');
+const factory = rust ? await api.prepareNodeContextFactory({ runPolicy: policy, audit, autoFlush: false }) : null;
+const binding = rust ? null : createRequire(import.meta.url)(resolve('artifacts/node-dawn/angle.node'));
+const started = performance.now();
+const url = new URL(`http://refral.local/upstream/${input.file}${input.query}`);
+const assets = {};
+function loadResource(src) {
+  const path = assetPath(src, url);
+  const bytes = sourceAsset(path, input.repo);
+  assets[path] ??= hash(bytes);
+  return bytes;
 }
-Object.assign(canvas, {
-  clientWidth: width, clientHeight: height,
-  getBoundingClientRect: () => ({ width, height, x: 0, y: 0, left: 0, top: 0, right: width, bottom: height }),
-  setAttribute(key, value) {
-    assert(key === 'width' || key === 'height', `Unsupported canvas attribute ${key}`);
-    this[key] = Number(value);
+
+let gl, hooks, angle;
+let contextFailure, imageFailure;
+let attributes;
+const win = new EventTarget();
+const Image = input.aquarium ? api.makeNodeImageClass(url, loadResource) : undefined;
+const document = new FixtureDocument({ url, width, height, Image, window: globalThis, loadResource,
+  reportImageError(image, event) { imageFailure ??= new Error(`Could not load ${image.src}`, { cause: event.error }); },
+  runScript: (code, filename) => runInThisContext(code, { filename }),
+  acquireContext(canvas, requested) {
+    assert.equal(canvas.id, input.canvasId, 'Unexpected fixture GL context');
+    assert(!gl, 'Fixture acquired more than one GL context');
+    try {
+      if (rust) return (gl = factory(canvas, requested));
+      attributes = { alpha: requested.alpha ?? true, depth: requested.depth ?? true, antialias: false,
+        stencil: false, preserveDrawingBuffer: requested.preserveDrawingBuffer ?? false };
+      angle = binding.create(canvas.width, canvas.height, audit, attributes.alpha, attributes.depth);
+      Object.assign(angle, api.GL);
+      if (input.aquarium) api.adaptAngleTextureUploads(angle);
+      for (const key of ['width', 'height']) {
+        const name = key === 'width' ? 'drawingBufferWidth' : 'drawingBufferHeight';
+        if (!(name in angle)) Object.defineProperty(angle, name, { get: () => canvas[key] });
+      }
+      if (!('canvas' in angle)) Object.defineProperty(angle, 'canvas', { value: canvas });
+      return (gl = angle);
+    } catch (error) {
+      contextFailure = error; // TDL's context negotiation catches the exception.
+      throw error;
+    }
   },
 });
-const scripts = [...input.html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)];
-const shaderText = new Map(scripts.flatMap(([, attrs, code]) => {
-  const id = attrs.match(/\bid="([^"]+)"/)?.[1];
-  return id ? [[id, { text: code }]] : [];
-}));
+
 globalThis.window = globalThis;
 globalThis.self = globalThis;
-globalThis.location = new URL(`http://refral.local/${file}${input.query}`);
-globalThis.getComputedStyle = element => {
-  assert.equal(element, canvas);
-  return { 'background-color': 'rgb(241, 241, 241)' };
-};
-globalThis.document = {
-  body: { offsetWidth: width, offsetHeight: height },
-  getElementById(id) {
-    if (id === 'stage') return canvas;
-    assert(shaderText.has(id), `Unknown Animometer DOM id ${id}`);
-    return shaderText.get(id);
-  },
-};
+globalThis.location = url;
+globalThis.document = document;
+globalThis.getComputedStyle = fixtureComputedStyle;
+globalThis.addEventListener = win.addEventListener.bind(win);
+globalThis.removeEventListener = win.removeEventListener.bind(win);
+globalThis.dispatchEvent = win.dispatchEvent.bind(win);
+globalThis.devicePixelRatio = 1;
+globalThis.innerWidth = width;
+globalThis.innerHeight = height;
+globalThis.Image = Image;
+globalThis.HTMLImageElement = Image;
+globalThis.XMLHttpRequest = fixtureXMLHttpRequest(loadResource);
+Object.defineProperty(globalThis, 'navigator', { configurable: true, value: {
+  userAgent: 'Mozilla/5.0 (Macintosh; Apple Silicon Mac OS X) AppleWebKit/537.36 Chrome/158.0.8127.108 Safari/537.36',
+  platform: 'MacIntel', language: 'en-US',
+} });
 const callbacks = new Map();
-let tick = 0, sequence = 0, seed = 123456;
-const frameTime = () => 100000 + tick * (1000 / 60);
+let tick = 0, sequence = 0, seed = initialSeed;
+const frameTime = () => epoch + tick * tickDuration;
 const OriginalDate = Date;
 globalThis.Date = class extends OriginalDate {
   constructor(...args) { super(...(args.length ? args : [frameTime()])); }
@@ -74,7 +96,7 @@ globalThis.cancelAnimationFrame = id => callbacks.delete(id);
 
 function frame() {
   const scheduled = [...callbacks.values()];
-  if (!scheduled.length) throw new Error(`Animometer stopped at tick ${tick}`);
+  if (!scheduled.length) throw new Error(`${scene} stopped at tick ${tick}`);
   callbacks.clear();
   ++tick;
   const timestamp = frameTime();
@@ -83,33 +105,60 @@ function frame() {
 }
 function statistics() { return hooks ? { ...hooks.stats } : { logical_draws: angle.drawCount(), ...angle.memory() }; }
 function actualRaw() {
-  if (!rust) return angle.read(0, 0, width, height);
-  const raw = new Uint8Array(width * height * 4);
-  gl.readPixels(0, 0, width, height, GL.RGBA, GL.UNSIGNED_BYTE, raw);
+  if (!rust) return angle.read(0, 0, rawWidth, rawHeight);
+  const raw = new Uint8Array(rawWidth * rawHeight * 4);
+  gl.readPixels(0, 0, rawWidth, rawHeight, api.GL.RGBA, api.GL.UNSIGNED_BYTE, raw);
   return raw;
 }
-function png(path, pixels) {
-  writeFileSync(path, PNG.sync.write({ width, height, data: Buffer.from(pixels) }));
+function png(path, pixels, w, h) {
+  writeFileSync(path, PNG.sync.write({ width: w, height: h, data: Buffer.from(pixels) }));
+}
+function aquariumReadiness() {
+  const scenes = Object.values(globalThis.g_scenes ?? {});
+  const readyScenes = scenes.filter(scene => scene.loaded && !scene.bad).length;
+  const badScenes = scenes.filter(scene => scene.bad).map(scene => scene.url);
+  const loadingImages = gl?.tdl?.textures?.loadingImages?.length ?? 0;
+  return { scenes: scenes.length, readyScenes, badScenes, loadingImages,
+    groups: Object.keys(globalThis.g_sceneGroups ?? {}).length,
+    fish: globalThis.g_numFish?.[globalThis.g?.globals.fishSetting],
+    depthTextureExtension: Boolean(gl?.tdl?.depthTexture) };
+}
+async function ready() {
+  const started = performance.now();
+  while (performance.now() - started < 45_000) {
+    if (contextFailure) throw contextFailure;
+    if (imageFailure) throw imageFailure;
+    if (gl && callbacks.size > 0) {
+      if (!input.aquarium) {
+        assert.equal(globalThis.b.complexity(), input.draws);
+        return null;
+      }
+      const state = aquariumReadiness();
+      if (state.badScenes.length) throw new Error(`Failed ${scene} assets: ${state.badScenes.join(', ')}`);
+      if (state.scenes === 28 && state.readyScenes === 28 && state.loadingImages === 0 && state.groups > 0)
+        return state;
+    }
+    await delay(5);
+  }
+  throw new Error(`Timed out loading ${scene}: ${JSON.stringify(aquariumReadiness())}`);
 }
 
 try {
-  const assets = {};
-  for (const [, attrs, code] of scripts) {
-    if (/\bid=/.test(attrs)) continue;
-    const src = attrs.match(/\bsrc="([^"]+)"/)?.[1];
-    if (src) {
-      const path = resolve(base, dirname(file), src).slice(base.length + 1);
-      const bytes = sourceAsset(path);
-      assets[path] = hash(bytes);
-      runInThisContext(bytes.toString(), { filename: path });
-    } else runInThisContext(code, { filename: `${scene}/bootstrap` });
-  }
-  gl = canvas.getContext('webgl');
-  hooks = rust ? getNodeTestingHooks(gl) : null;
-  assert.equal(globalThis.b.complexity(), input.draws);
+  document.parse(input.html);
+  document.readyState = 'interactive';
+  document.dispatchEvent(new Event('DOMContentLoaded'));
+  win.dispatchEvent(new Event('DOMContentLoaded'));
+  const setup = await ready();
+  if (setup) assert.equal(setup.fish, input.fish);
+  document.readyState = 'complete';
+  win.dispatchEvent(new Event('load'));
+  hooks = rust ? api.getNodeTestingHooks(gl) : null;
+  assert.deepEqual([gl.drawingBufferWidth, gl.drawingBufferHeight], [rawWidth, rawHeight]);
   assert.equal(gl.getError(), 0);
   gl.flush();
   gl.finish();
+  const startup = audit ? statistics() : null;
+  const readyMs = performance.now() - started;
 
   const cpu = [], completed = [];
   for (let f = 0; f < warmup + samples; f++) {
@@ -124,20 +173,22 @@ try {
   let timerNext;
   do { timerNext = performance.now(); } while (timerNext === timerStart);
   const result = {
-    timerStep: timerNext - timerStart, scene, route: rust ? 'node-rust-dawn' : 'node-angle-dawn', policy, mode, revision, assets,
+    timerStep: timerNext - timerStart, scene, route: rust ? 'node-rust-dawn' : 'node-angle-dawn', policy, mode,
+    revision: input.revision, assets, html: hash(input.html), setup, startup, readyMs,
     node: process.version, v8: process.versions.v8, nodeAbi: process.versions.modules,
     adapter: hooks?.environment.adapter ?? angle.renderer(), warmup, samples, cpu, completed,
-    dimensions: [width, height], attributes: rust ? gl.getContextAttributes() : { alpha: true, depth: true, antialias: false },
+    dimensions: [rawWidth, rawHeight], attributes: gl.getContextAttributes?.() ?? attributes,
   };
   if (audit) {
     const before = statistics();
     let setters = 0;
     const ranges = [];
-    const submit = gl.drawArrays;
+    const method = input.aquarium ? 'drawElements' : 'drawArrays';
+    const submit = gl[method];
     const setter = gl.uniform1f;
-    gl.drawArrays = function(mode, first, count) {
-      ranges.push([mode, first, count]);
-      return submit.call(this, mode, first, count);
+    gl[method] = function(...args) {
+      ranges.push(args);
+      return submit.apply(this, args);
     };
     gl.uniform1f = function(location, value) {
       setters++;
@@ -148,23 +199,29 @@ try {
     gl.finish();
     const afterFence = statistics();
     const raw = actualRaw();
-    const presented = rust ? (await hooks.capture()).data : flipRows(angle.read(0, 0, width, height), width, height);
+    if (input.aquarium) assertOpaqueRgba(raw);
+    const topLeft = rust ? (await hooks.capture()).data : api.flipRows(raw, rawWidth, rawHeight);
+    const presented = presentCanvas(topLeft, rawWidth, rawHeight);
     const stats = Object.fromEntries(Object.keys(afterFlush).map(k => [k, afterFlush[k] - before[k]]));
     assert.equal(stats.logical_draws, input.draws);
-    assert.equal(setters, input.setters);
-    assert.equal(new Set(ranges.map(range => range.join('/'))).size, input.draws === 256 ? 256 : 1);
+    assert.equal(ranges.length, input.draws);
+    if (!input.aquarium) {
+      assert.equal(setters, input.setters);
+      assert.equal(new Set(ranges.map(range => range.join('/'))).size, input.draws === 256 ? 256 : 1);
+      assert.deepEqual(presented, api.flipRows(raw, width, height));
+    }
     assert(new Set(raw).size > 20, 'Blank or unexpectedly uniform scene');
-    assert.deepEqual(presented, flipRows(raw, width, height));
     Object.assign(result, { before, afterFlush, afterFence, stats, setters, ranges, tick, randomState: seed,
-      html: hash(input.html), rgba: { raw: hash(raw), presented: hash(presented) } });
-    png(stem + '-raw.png', raw);
-    png(stem + '-presented.png', presented);
+      presentation: input.aquarium ? 'opaque headless canvas, pixel-center bilinear CSS sizing, without DOM overlays' : 'offscreen canvas, top-left',
+      rgba: { raw: hash(raw), presented: hash(presented) } });
+    png(stem + '-raw.png', raw, rawWidth, rawHeight);
+    png(stem + '-presented.png', presented, width, height);
   }
   result.glError = gl.getError();
   result.errors = rust ? hooks.errors : angle.diagnostics();
   writeFileSync(stem + '.json', JSON.stringify(result, null, 2) + '\n');
   assert.equal(result.glError, 0);
-  assert.deepEqual(result.errors, []);
+  assert.equal(result.errors.length, 0, `Backend diagnostics (${result.errors.length}), first: ${result.errors[0]}`);
   console.log(scene, result.route, policy, mode, result.rgba?.raw ?? `${samples} samples`, result.stats ?? '');
 } finally {
   if (factory) await factory.dispose();

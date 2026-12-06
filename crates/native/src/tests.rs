@@ -1,6 +1,13 @@
 use super::*;
 
 #[derive(Debug, Clone, PartialEq)]
+struct Sample {
+    cube: bool,
+    min_filter: u32,
+    images: Vec<RfTextureVersion>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 enum Event {
     Draw {
         artifact: u32,
@@ -10,6 +17,21 @@ enum Event {
         version: u64,
         input: Vec<u8>,
         vertex: Vec<u8>,
+        index: Vec<u8>,
+        index_type: u32,
+        index_versions: (u64, u64),
+        samples: Vec<Sample>,
+        sampled_previous: bool,
+        fragment: Vec<u8>,
+        fragment_adjacent: bool,
+    },
+    Resource {
+        kind: u32,
+        version: RfTextureVersion,
+        previous: RfTextureVersion,
+        extent: [u32; 4],
+        source_origin: [i32; 2],
+        data: Vec<u8>,
     },
     Repeat(Vec<u8>),
     Clear([f32; 4]),
@@ -21,6 +43,7 @@ struct Recording {
     events: Vec<Event>,
     decline_repeat: bool,
     fail_draw: bool,
+    fail_resource: bool,
 }
 unsafe extern "C" fn draw(p: *mut c_void, d: *const RfDrawPlan) -> u32 {
     let (rec, d) = unsafe { (&mut *p.cast::<Recording>(), &*d) };
@@ -40,8 +63,39 @@ unsafe extern "C" fn draw(p: *mut c_void, d: *const RfDrawPlan) -> u32 {
         version: attrs.first().map_or(0, |a| a.buffer.content_version),
         input,
         vertex: unsafe { d.vertex.bytes().unwrap().to_vec() },
+        index: unsafe { d.index.bytes.bytes().unwrap().to_vec() },
+        index_type: d.index_type,
+        index_versions: (d.index.storage_generation, d.index.content_version),
+        samples: unsafe { view(d.sampled, d.sampled_count) }
+            .unwrap()
+            .iter()
+            .map(|s| Sample {
+                cube: s.cube != 0,
+                min_filter: s.min_filter,
+                images: unsafe { view(s.images, s.image_count) }.unwrap().to_vec(),
+            })
+            .collect(),
+        sampled_previous: d.sampled_previous != 0,
+        fragment: unsafe { d.fragment.bytes().unwrap().to_vec() },
+        fragment_adjacent: d.fragment_adjacent != 0,
     });
     OK
+}
+unsafe extern "C" fn resource(p: *mut c_void, r: *const RfResourceOp) -> u32 {
+    let (rec, r) = unsafe { (&mut *p.cast::<Recording>(), &*r) };
+    rec.events.push(Event::Resource {
+        kind: r.kind,
+        version: r.version,
+        previous: r.previous,
+        extent: [r.x, r.y, r.width, r.height],
+        source_origin: [r.source_x, r.source_y],
+        data: unsafe { r.data.bytes().unwrap().to_vec() },
+    });
+    if rec.fail_resource {
+        ALLOCATION_FAILED
+    } else {
+        OK
+    }
 }
 unsafe extern "C" fn repeat(p: *mut c_void, v: RfBytes) -> u32 {
     let rec = unsafe { &mut *p.cast::<Recording>() };
@@ -84,7 +138,7 @@ impl Harness {
     fn new(id: u32) -> Self {
         let mut rec = Box::<Recording>::default();
         let vtable = RfExecutorV1 {
-            abi_version: 1,
+            abi_version: VERSION,
             struct_bytes: mem::size_of::<RfExecutorV1>() as u32,
             host: (&mut *rec as *mut Recording).cast(),
             accept_draw: Some(draw),
@@ -92,6 +146,7 @@ impl Harness {
             accept_clear: Some(clear),
             barrier: Some(barrier),
             read: Some(read),
+            publish_resource: Some(resource),
         };
         let ctx = unsafe {
             rf_native_create(
@@ -102,6 +157,8 @@ impl Harness {
                     alpha: 1,
                     depth: 1,
                     attribute_limit: 16,
+                    texture_dimension: 1024,
+                    float32_filterable: 0,
                     buffer_limit: 1024,
                 },
                 &vtable,
@@ -161,12 +218,6 @@ impl Harness {
         (program, location)
     }
     fn commit_program(&self, program: RfValue, artifact: u32, ok: bool) {
-        // A recording compiler commits known reflection, independently of
-        // native GPU and compiler services.
-        let core = unsafe { &mut (*self.ctx).core };
-        let Reply::Link(req) = core.prepare_link(program.handle.object()) else {
-            panic!()
-        };
         let attr = RfVariable {
             name: b"position".as_slice().into(),
             ty: FLOAT_VEC2,
@@ -194,6 +245,17 @@ impl Harness {
             uniform_count: 1,
             vertex_bytes: 16,
             fragment_bytes: 0,
+            samplers: std::ptr::null(),
+            sampler_count: 0,
+        };
+        self.commit_program_layout(program, artifact, ok, &layout);
+    }
+    fn commit_program_layout(&self, program: RfValue, artifact: u32, ok: bool, layout: &RfLayout) {
+        // A recording compiler commits known reflection, independently of
+        // native GPU and compiler services.
+        let core = unsafe { &mut (*self.ctx).core };
+        let Reply::Link(req) = core.prepare_link(program.handle.object()) else {
+            panic!()
         };
         unsafe extern "C" fn committed(p: *mut c_void, v: *const RfValue) {
             unsafe { *p.cast::<bool>() = (*v).tag == BOOL && (*v).number == 1.0 };
@@ -208,7 +270,7 @@ impl Harness {
                 artifact,
                 ok.into(),
                 b"recorded link".as_slice().into(),
-                &layout,
+                layout,
                 Some(committed),
                 (accepted as *mut bool).cast(),
             )
@@ -217,6 +279,76 @@ impl Harness {
         assert!(accepted);
         assert_eq!(send(&mut accepted), OK);
         assert!(!accepted, "a request id is accepted exactly once");
+    }
+    fn sampler_program(&self, sampler_type: u32) -> (RfValue, RfValue, RfValue) {
+        let attr = RfVariable {
+            name: b"position".as_slice().into(),
+            ty: FLOAT_VEC2,
+            size: 1,
+            location: 0,
+            vertex_offset: u64::MAX,
+            fragment_offset: u64::MAX,
+            array_stride: 0,
+            matrix_stride: 0,
+        };
+        let uniform = RfVariable {
+            name: b"color".as_slice().into(),
+            ty: FLOAT_VEC4,
+            size: 1,
+            location: 0,
+            vertex_offset: u64::MAX,
+            fragment_offset: 0,
+            array_stride: 0,
+            matrix_stride: 0,
+        };
+        let vertex = RfVariable {
+            name: b"scale".as_slice().into(),
+            ty: FLOAT,
+            size: 1,
+            location: 0,
+            vertex_offset: 0,
+            fragment_offset: u64::MAX,
+            array_stride: 0,
+            matrix_stride: 0,
+        };
+        let uniforms = [uniform, vertex];
+        let sampler = RfVariable {
+            name: b"tex".as_slice().into(),
+            ty: sampler_type,
+            size: 1,
+            location: 0,
+            vertex_offset: u64::MAX,
+            fragment_offset: u64::MAX,
+            array_stride: 0,
+            matrix_stride: 0,
+        };
+        let program = self.op("createProgram", &[]);
+        self.commit_program_layout(
+            program,
+            31,
+            true,
+            &RfLayout {
+                attributes: &attr,
+                uniforms: uniforms.as_ptr(),
+                attribute_count: 1,
+                uniform_count: uniforms.len(),
+                vertex_bytes: 16,
+                fragment_bytes: 16,
+                samplers: &sampler,
+                sampler_count: 1,
+            },
+        );
+        self.op("useProgram", &[program]);
+        let location = |name: &str| {
+            let name: Vec<_> = name.encode_utf16().collect();
+            let location = self.op(
+                "getUniformLocation",
+                &[program, RfValue::range(UTF16, &name)],
+            );
+            assert_eq!(location.tag, HANDLE);
+            location
+        };
+        (location("tex"), location("color"), location("scale"))
     }
     fn vertices(&self, bytes: &[u8]) -> RfValue {
         let b = self.op("createBuffer", &[]);
@@ -403,6 +535,520 @@ fn index_validation_and_optional_repeat_decline_fall_back() {
     );
 }
 
+const TEXTURE_2D: u32 = 0x0de1;
+const TEXTURE_CUBE: u32 = 0x8513;
+const CUBE_POSITIVE_X: u32 = 0x8515;
+const RGBA: u32 = 0x1908;
+const U8: u32 = 0x1401;
+const U16: u32 = 0x1403;
+const U32: u32 = 0x1405;
+const MIN_FILTER: u32 = 0x2801;
+const NEAREST: u32 = 0x2600;
+
+fn numbers<const N: usize>(values: [u32; N]) -> [RfValue; N] {
+    values.map(RfValue::number)
+}
+
+fn pixels(bytes: &[u8], aux: u32) -> RfValue {
+    RfValue {
+        aux,
+        ..RfValue::range(PIXELS, bytes)
+    }
+}
+
+#[test]
+fn dom_upload_mip_subupdate_and_indexed_draw_keep_exact_versions() {
+    let mut h = Harness::new(9);
+    let (sampler, color, _) = h.sampler_program(0x8b5e);
+    h.vertices(&[0; 48]);
+    let index = h.op("createBuffer", &[]);
+    let index_target = RfValue::number(ELEMENT_ARRAY_BUFFER);
+    h.op("bindBuffer", &[index_target, index]);
+    h.op(
+        "bufferData",
+        &[
+            index_target,
+            RfValue::range(BYTES, &[0_u8, 0, 0, 0, 1, 0, 2, 0]),
+            RfValue::number(DYNAMIC_DRAW),
+        ],
+    );
+    let texture = h.op("createTexture", &[]);
+    h.op("bindTexture", &[RfValue::number(TEXTURE_2D), texture]);
+    h.op("pixelStorei", &numbers([0x0cf5, 8]));
+    h.op("pixelStorei", &numbers([0x9240, 1]));
+    h.op("pixelStorei", &numbers([0x9241, 1]));
+    let [target, level, format, x, y, width, height, ty] =
+        numbers([TEXTURE_2D, 0, RGBA, 0, 0, 2, 2, U8]);
+    let preflight = h.op(
+        "prepareDomTextureUpload",
+        &[
+            RfValue::boolean(false),
+            target,
+            level,
+            format,
+            x,
+            y,
+            width,
+            height,
+            format,
+            ty,
+            RfValue::boolean(true),
+            RfValue::boolean(false),
+            RfValue::boolean(false),
+        ],
+    );
+    assert_eq!((preflight.tag, preflight.len), (I32, 3));
+    h.rec.events.clear();
+    let mut source = [
+        88, 200, 100, 40, 128, 100, 30, 5, 0, 3, 4, 5, 255, 200, 101, 50, 64, 99,
+    ];
+    assert_eq!(
+        unsafe {
+            rf_native_tex_image_2d(
+                h.ctx,
+                TEXTURE_2D,
+                0,
+                RGBA,
+                2,
+                2,
+                0,
+                RGBA,
+                U8,
+                pixels(&source[1..17], PIXEL_DOM),
+            )
+        },
+        OK,
+    );
+    source.fill(11);
+    h.op("generateMipmap", &[target]);
+    let indexed = || unsafe { rf_native_draw_elements(h.ctx, TRIANGLES, 3, U16, 2.0) };
+    assert_eq!(unsafe { rf_native_uniform1i(h.ctx, sampler.handle, 0) }, OK);
+    let mut values = [99., 1., 2., 3., 4., 99.];
+    assert_eq!(
+        unsafe { rf_native_uniform4fv(h.ctx, color.handle, values[1..].as_ptr(), 4) },
+        OK
+    );
+    values.fill(5.);
+    assert_eq!(indexed(), OK);
+    let mut index_update = [99, 3, 0, 99];
+    assert_eq!(
+        unsafe {
+            rf_native_buffer_sub_data(h.ctx, ELEMENT_ARRAY_BUFFER, 4.0, index_update[1..3].into())
+        },
+        OK,
+    );
+    index_update.fill(33);
+    assert_eq!(indexed(), OK);
+    let mut patch = [11, 6, 7, 8, 255, 12];
+    assert_eq!(
+        unsafe {
+            rf_native_tex_sub_image_2d(
+                h.ctx,
+                TEXTURE_2D,
+                0,
+                1,
+                0,
+                1,
+                1,
+                RGBA,
+                U8,
+                pixels(&patch[1..5], 0),
+            )
+        },
+        OK,
+    );
+    patch.fill(22);
+    assert_eq!(indexed(), OK);
+    h.op("texParameteri", &numbers([TEXTURE_2D, MIN_FILTER, 0x2700]));
+    assert_eq!(indexed(), OK);
+    h.op("deleteTexture", &[texture]);
+    assert_eq!(indexed(), OK);
+    assert_eq!(h.error(), NO_ERROR);
+    let events: Vec<_> = h
+        .rec
+        .events
+        .iter()
+        .filter(|e| !matches!(e, Event::Barrier(BREAK)))
+        .collect();
+    let [Event::Resource {
+        kind: DEFINE_TEXTURE,
+        version: base,
+        data,
+        ..
+    }, Event::Resource {
+        kind: GENERATE_TEXTURE_MIP,
+        version: mip,
+        previous: mip_source,
+        ..
+    }, Event::Draw {
+        index,
+        index_type: U16,
+        index_versions,
+        offset: 2,
+        samples,
+        sampled_previous: false,
+        fragment,
+        fragment_adjacent: false,
+        ..
+    }, Event::Draw {
+        index: next_index,
+        index_versions: next_versions,
+        sampled_previous: true,
+        fragment_adjacent: true,
+        ..
+    }, Event::Resource {
+        kind: UPDATE_TEXTURE,
+        version: updated,
+        previous: parent,
+        data: update,
+        extent: [1, 0, 1, 1],
+        ..
+    }, Event::Draw {
+        samples: after_update,
+        sampled_previous: false,
+        fragment_adjacent: true,
+        ..
+    }, Event::Draw {
+        samples: after_sampler,
+        sampled_previous: false,
+        fragment_adjacent: true,
+        ..
+    }, Event::Resource {
+        kind: RETIRE_TEXTURE,
+        version: deleted_base,
+        ..
+    }, Event::Resource {
+        kind: RETIRE_TEXTURE,
+        version: deleted_mip,
+        ..
+    }, Event::Draw {
+        samples: incomplete,
+        sampled_previous: false,
+        ..
+    }] = events.as_slice()
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(
+        data,
+        &[3, 4, 5, 255, 50, 25, 13, 64, 100, 50, 20, 128, 0, 0, 0, 0]
+    );
+    assert_eq!((mip.level, *mip_source), (1, *base));
+    assert_eq!(samples[0].images, [*base, *mip]);
+    assert_eq!(
+        fragment.as_slice(),
+        [1.0_f32, 2., 3., 4.].map(f32::to_le_bytes).concat()
+    );
+    assert_eq!(index, &[0, 0, 0, 0, 1, 0, 2, 0]);
+    assert_eq!(next_index, &[0, 0, 0, 0, 3, 0, 2, 0]);
+    assert_eq!(*next_versions, (index_versions.0, index_versions.1 + 1));
+    assert_eq!((parent, update.as_slice()), (base, &[6, 7, 8, 255][..]));
+    assert_eq!(
+        (updated.storage_generation, updated.content_version),
+        (base.storage_generation, base.content_version + 1)
+    );
+    assert_eq!(after_update[0].images, [*updated, *mip]);
+    assert_eq!(after_sampler[0].images, [*updated, *mip]);
+    assert_eq!(after_sampler[0].min_filter, 0x2700);
+    assert_eq!((deleted_base, deleted_mip), (updated, mip));
+    assert!(incomplete[0].images.is_empty());
+}
+
+#[test]
+fn npot_and_cube_completeness_are_published_without_invalid_mips() {
+    let h = Harness::new(9);
+    h.sampler_program(0x8b5e);
+    let two_d = h.op("createTexture", &[]);
+    h.op("bindTexture", &[RfValue::number(TEXTURE_2D), two_d]);
+    assert_eq!(
+        unsafe {
+            rf_native_tex_image_2d(
+                h.ctx,
+                TEXTURE_2D,
+                0,
+                RGBA,
+                3,
+                2,
+                0,
+                RGBA,
+                U8,
+                RfValue::default(),
+            )
+        },
+        OK,
+    );
+    h.op("generateMipmap", &numbers([TEXTURE_2D]));
+    assert_eq!(h.error(), INVALID_OPERATION);
+    assert_eq!(h.array(0, 3), OK);
+    h.op("texParameteri", &numbers([TEXTURE_2D, MIN_FILTER, NEAREST]));
+    h.op("texParameteri", &numbers([TEXTURE_2D, 0x2802, 0x812f]));
+    h.op("texParameteri", &numbers([TEXTURE_2D, 0x2803, 0x812f]));
+    assert_eq!(h.array(0, 3), OK);
+    h.sampler_program(0x8b60);
+    let cube = h.op("createTexture", &[]);
+    h.op("bindTexture", &[RfValue::number(TEXTURE_CUBE), cube]);
+    let define_face = |target| {
+        let args = numbers([target, 0, RGBA, 2, 2, 0, RGBA, U8]);
+        let mut with_pixels = [RfValue::default(); 9];
+        with_pixels[..8].copy_from_slice(&args);
+        h.op("texImage2D", &with_pixels);
+    };
+    for face in CUBE_POSITIVE_X..CUBE_POSITIVE_X + 5 {
+        define_face(face);
+    }
+    h.op("generateMipmap", &numbers([TEXTURE_CUBE]));
+    assert_eq!(h.error(), INVALID_OPERATION);
+    assert_eq!(h.array(0, 3), OK);
+    define_face(CUBE_POSITIVE_X + 5);
+    h.op("generateMipmap", &numbers([TEXTURE_CUBE]));
+    assert_eq!(h.array(0, 3), OK);
+    assert_eq!(h.error(), NO_ERROR);
+    let mip_events = h
+        .rec
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Resource {
+                kind: GENERATE_TEXTURE_MIP,
+                version,
+                previous,
+                ..
+            } => Some((version, previous)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(mip_events.len(), 6);
+    for (index, (mip, source)) in mip_events.into_iter().enumerate() {
+        assert_eq!(mip.image_target, CUBE_POSITIVE_X + index as u32);
+        assert_eq!((mip.level, source.level), (1, 0));
+        assert_eq!(mip.image_target, source.image_target);
+    }
+    let probes = h
+        .rec
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Draw { samples, .. } => Some(&samples[0]),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        probes
+            .iter()
+            .map(|s| (s.cube, s.images.len()))
+            .collect::<Vec<_>>(),
+        [(false, 0), (false, 1), (true, 0), (true, 12)]
+    );
+    assert_eq!(
+        probes[3].images.iter().map(|v| v.level).collect::<Vec<_>>(),
+        [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1]
+    );
+}
+
+#[test]
+fn wide_indices_are_gated_and_storage_replacement_keeps_order() {
+    let h = Harness::new(1);
+    h.scalar_program(31);
+    h.vertices(&[0; 48]);
+    let index = h.op("createBuffer", &[]);
+    let target = RfValue::number(ELEMENT_ARRAY_BUFFER);
+    h.op("bindBuffer", &[target, index]);
+    let replace = |indices: [u32; 3]| {
+        let bytes = indices.map(u32::to_le_bytes).concat();
+        h.op(
+            "bufferData",
+            &[
+                target,
+                RfValue::range(BYTES, &bytes),
+                RfValue::number(DYNAMIC_DRAW),
+            ],
+        );
+    };
+    let indexed = || unsafe { rf_native_draw_elements(h.ctx, TRIANGLES, 3, U32, 0.0) };
+    replace([2, 1, 0]);
+    assert_eq!(indexed(), OK);
+    assert_eq!(h.error(), INVALID_ENUM);
+    h.op("enableElementIndexUint", &[]);
+    assert_eq!(indexed(), OK);
+    replace([5, 4, 3]);
+    assert_eq!(indexed(), OK);
+    assert_eq!(h.error(), NO_ERROR);
+    let draws = h
+        .rec
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Draw {
+                index,
+                index_type: U32,
+                index_versions,
+                ..
+            } => Some((index, index_versions)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(draws.len(), 2);
+    assert_eq!((draws[0].0[0], draws[1].0[0]), (2, 5));
+    assert_ne!(draws[0].1 .0, draws[1].1 .0);
+}
+
+#[test]
+fn indexed_repeat_uses_sampled_template_and_a_fresh_vertex_row() {
+    let mut h = Harness::new(1);
+    let (_, color, scale) = h.sampler_program(0x8b5e);
+    let idx = h.op("createBuffer", &[]);
+    let index_target = RfValue::number(ELEMENT_ARRAY_BUFFER);
+    h.op("bindBuffer", &[index_target, idx]);
+    h.op(
+        "bufferData",
+        &[
+            index_target,
+            RfValue::range(BYTES, &[0_u8, 1, 2]),
+            RfValue::number(STATIC_DRAW),
+        ],
+    );
+    let texture = h.op("createTexture", &[]);
+    h.op("bindTexture", &[RfValue::number(TEXTURE_2D), texture]);
+    assert_eq!(
+        unsafe {
+            rf_native_tex_image_2d(
+                h.ctx,
+                TEXTURE_2D,
+                0,
+                RGBA,
+                1,
+                1,
+                0,
+                RGBA,
+                U8,
+                RfValue::default(),
+            )
+        },
+        OK,
+    );
+    h.rec.events.clear();
+    let draw = || unsafe { rf_native_draw_elements(h.ctx, TRIANGLES, 3, U8, 0.0) };
+    h.set(scale, 0.25);
+    assert_eq!(draw(), OK);
+    h.set(scale, 0.75);
+    assert_eq!(draw(), OK);
+    let green = [0.0, 1.0, 0.0, 1.0];
+    assert_eq!(
+        unsafe { rf_native_uniform4fv(h.ctx, color.handle, green.as_ptr(), 4) },
+        OK,
+    );
+    assert_eq!(draw(), OK);
+    let [Event::Draw {
+        index_type: U8,
+        samples,
+        fragment: old_fragment,
+        ..
+    }, Event::Repeat(v), Event::Draw {
+        index_type: U8,
+        sampled_previous: true,
+        fragment: new_fragment,
+        fragment_adjacent: false,
+        ..
+    }] = h.rec.events.as_slice()
+    else {
+        panic!("{:?}", h.rec.events);
+    };
+    assert_eq!(samples[0].images.len(), 1);
+    assert_eq!(f32::from_le_bytes(v[..4].try_into().unwrap()), 0.75);
+    assert_ne!(old_fragment, new_fragment);
+}
+
+#[test]
+fn a_failed_resource_callback_loses_the_context() {
+    let mut h = Harness::new(1);
+    let texture = h.op("createTexture", &[]);
+    h.op("bindTexture", &[RfValue::number(TEXTURE_2D), texture]);
+    h.rec.fail_resource = true;
+    let status = unsafe {
+        rf_native_tex_image_2d(
+            h.ctx,
+            TEXTURE_2D,
+            0,
+            RGBA,
+            2,
+            2,
+            0,
+            RGBA,
+            U8,
+            RfValue::default(),
+        )
+    };
+    assert_eq!(status, DEVICE_FAILED);
+    assert_eq!(h.error(), CONTEXT_LOST_WEBGL);
+    assert_eq!(h.array(0, 3), OK);
+    assert!(!h.rec.events.iter().any(|e| matches!(e, Event::Draw { .. })));
+}
+
+#[test]
+fn framebuffer_copies_publish_signed_source_and_exact_destination() {
+    let mut h = Harness::new(1);
+    let texture = h.op("createTexture", &[]);
+    h.op("bindTexture", &[RfValue::number(TEXTURE_2D), texture]);
+    // The signed GLint internal format arrives with its exact 32-bit bits;
+    // neither the direct entry nor the shared core accepts it as an RGBA match.
+    assert_eq!(
+        unsafe {
+            rf_native_tex_image_2d(
+                h.ctx,
+                TEXTURE_2D,
+                0,
+                u32::MAX,
+                2,
+                2,
+                0,
+                RGBA,
+                U8,
+                RfValue::default(),
+            )
+        },
+        OK,
+    );
+    assert_eq!(h.error(), INVALID_OPERATION);
+    h.rec.events.clear();
+    h.op("clear", &numbers([0x4000]));
+    let mut full = numbers([TEXTURE_2D, 0, RGBA, 0, 10, 2, 2, 0]);
+    full[3] = RfValue::number(-1);
+    h.op("copyTexImage2D", &full);
+    h.op(
+        "copyTexSubImage2D",
+        &numbers([TEXTURE_2D, 0, 1, 1, 5, 4, 1, 1]),
+    );
+    assert_eq!(h.error(), NO_ERROR);
+    let events: Vec<_> = h
+        .rec
+        .events
+        .iter()
+        .filter(|e| !matches!(e, Event::Barrier(BREAK)))
+        .collect();
+    let [Event::Clear(_), Event::Resource {
+        kind: COPY_TEXTURE,
+        version: defined,
+        previous: empty,
+        source_origin: [-1, 10],
+        extent: [0, 0, 2, 2],
+        ..
+    }, Event::Resource {
+        kind: COPY_TEXTURE,
+        version: updated,
+        previous,
+        source_origin: [5, 4],
+        extent: [1, 1, 1, 1],
+        ..
+    }] = events.as_slice()
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(*empty, RfTextureVersion::default());
+    assert_eq!(defined, previous);
+    assert_eq!(defined.storage_generation, updated.storage_generation);
+    assert_eq!(defined.content_version + 1, updated.content_version);
+}
+
 #[test]
 fn read_regions_are_borrowed_only_until_synchronous_return() {
     let h = Harness::new(1);
@@ -424,7 +1070,7 @@ fn read_regions_are_borrowed_only_until_synchronous_return() {
 
 #[test]
 fn version_layout_negotiation_is_portable() {
-    assert_eq!(rf_native_abi_version(), 1);
+    assert_eq!(rf_native_abi_version(), 2);
     let count = unsafe { rf_native_layout(std::ptr::null_mut(), 0) };
     let mut layout = vec![0; count];
     assert_eq!(

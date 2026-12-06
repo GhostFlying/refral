@@ -38,6 +38,16 @@ Unorm8 sRGB ImageData supplies tightly packed RGBA independently of UNPACK_ALIGN
 
 Canvas and HTMLImage fidelity have separate acceptance in task029. The [Chrome external-image investigation](references/chrome-external-image-alpha.md) records the ICC/cICP control, extra alpha premultiplication and pinned Chromium/Skia source explanation.
 
+## Node native texture transport
+
+[Task 176](tasks/176-native-textures-aquarium.md) uses the same normalized DOM
+preflight, unpack, mip completeness and indexed draw rules described here.
+The Node service recognizes only its own image objects and supplies
+origin-checked straight RGBA8, with an optional sRGB conversion from the
+source encoding. The Rust core consumes the view before returning and
+publishes exact image subresource versions. Validation and difference
+reporting remain independent of Dawn's concrete texture and sampler caches.
+
 ## Original state and Buffer CTS expansion
 
 Task030 uses the pinned WebGL/IDL/GLES sources and complete original state/gl-geterror, state/gl-getstring, state/gl-initial-state and buffers/buffer-data-and-buffer-sub-data files. Their assertions cover supported enum/value/operation errors, error draining, required version-string prefixes, initial blend factors, Buffer overload conversion, allocation/update bounds and nullable inputs.

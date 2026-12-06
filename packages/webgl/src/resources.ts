@@ -6,7 +6,7 @@ import type {
 } from '@refral/core-api';
 import { bufferSourceBytes, requireArguments, toEnum } from './buffers.js';
 import { createDomTextureUploads } from './dom-upload.js';
-import type { CanvasCapture } from './dom-upload.js';
+import type { CanvasCapture, PlatformImageSource } from './dom-upload.js';
 
 type ResourceHandle = TextureHandle | RenderbufferHandle | FramebufferHandle;
 type ResourceKind = ResourceHandle['kind'];
@@ -58,9 +58,9 @@ export function isResourceBinding(parameter: number): boolean {
 
 /** New resource wrappers and pixel-view conversion stay at the shared facade. */
 export function createResourceFacade(core: DrawingCore, captureCanvas: CanvasCapture,
-  ErrorType: TypeErrorConstructor = TypeError, interfaces = webglInterfaces()) {
+  ErrorType: TypeErrorConstructor = TypeError, interfaces = webglInterfaces(), platformImage?: PlatformImageSource) {
   const wrappers = new Map<string, object>();
-  const domUploads = createDomTextureUploads(core, captureCanvas);
+  const domUploads = createDomTextureUploads(core, captureCanvas, platformImage);
   function wrap(value: unknown): object | null {
     if (value === null || value === undefined) return null;
     const handle = value as LogicalHandle;

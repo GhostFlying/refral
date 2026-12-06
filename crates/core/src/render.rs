@@ -18,7 +18,7 @@ pub use raster::{RasterState, StencilFace};
 pub use readback::ReadPixelsPlan;
 pub use textures::{
     ResourceOperation, SampledTextureSignature, TexelFormat, TextureBinding, TextureCopy,
-    TextureImages, TextureParameters, TextureVersion,
+    TextureImages, TextureParameters, TextureUploadSource, TextureVersion,
 };
 pub use uniforms::{UniformInput, UniformSetter, UniformWidth};
 

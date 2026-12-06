@@ -2,13 +2,13 @@ import { describe, expect, it } from 'vitest';
 import { GL } from '@refral/core-api';
 import type { Compiler, LogicalHandle } from '@refral/core-api';
 import { getRuntimeTestingHooks } from '@refral/webgl';
-import { NodeCanvas, prepareNodeContextFactory, prepareNodeRuntime } from './index.js';
+import { NodeCanvas, makeNodeImageClass, prepareNodeContextFactory, prepareNodeRuntime } from './index.js';
 import type { NativeBinding, NativeContext } from './index.js';
 
 function recordingBinding() {
   const contexts: { contextId: number; calls: unknown[][]; disposed: boolean }[] = [];
   const binding: NativeBinding = {
-    prepare: () => ({ abi: 1, adapter: 'recording-only', maxBufferSize: 4096, maxTextureDimension2D: 128 }),
+    prepare: () => ({ abi: 2, adapter: 'recording-only', maxBufferSize: 4096, maxTextureDimension2D: 128, float32Filterable: false }),
     create(opts) {
       const record = { contextId: opts.contextId, calls: [] as unknown[][], disposed: false };
       contexts.push(record);
@@ -24,12 +24,20 @@ function recordingBinding() {
           if (op === 'createProgram') return handle('program');
           if (op === 'getUniformLocation') return handle('uniform-location');
           if (op === 'prepareReadPixels') return [0, 1, 1, 1, 4, 8, 8];
+          if (op === 'prepareDomTextureUpload' && args[10]) return Int32Array.of(1, 1, GL.BROWSER_DEFAULT_WEBGL);
+          if (op === 'getParameter' && args[0] === GL.UNPACK_COLORSPACE_CONVERSION_WEBGL) return GL.BROWSER_DEFAULT_WEBGL;
           return null;
         },
         commit: () => false,
         releaseArtifact() {},
         uniform1f(owner, slot, generation, value) { record.calls.push(['u1', owner, slot, generation, value]); },
+        uniform1i(owner, slot, generation, value) { record.calls.push(['u1i', owner, slot, generation, value]); },
         uniform3fv(owner, slot, generation, values) { record.calls.push(['u3', owner, slot, generation, Array.from(values)]); },
+        uniform4fv(owner, slot, generation, values) { record.calls.push(['u4', owner, slot, generation, Array.from(values)]); },
+        uniformMatrix4fv(owner, slot, generation, transpose, values) { record.calls.push(['mat4', owner, slot, generation, transpose, Array.from(values)]); },
+        bufferSubData(t, off, bytes) { record.calls.push(['sub', t, off, new Uint8Array(bytes)]); },
+        texImage2D(...args) { record.calls.push(['image', ...args.slice(0, 8), args[8] && new Uint8Array(args[8]), args[9]]); },
+        texSubImage2D(...args) { record.calls.push(['subimage', ...args.slice(0, 8), args[8] && new Uint8Array(args[8]), args[9]]); },
         drawArrays(m, f, n) { record.calls.push(['draw', m, f, n]); },
         drawElements(m, n, t, o) { record.calls.push(['indexed', m, n, t, o]); },
         resize(w, h) { record.calls.push(['resize', w, h]); },
@@ -61,7 +69,7 @@ describe('portable Node facade runtime', () => {
     const { binding } = recordingBinding();
     const old = binding.prepare();
     binding.prepare = () => ({ ...old, abi: 0 });
-    expect(() => prepareNodeRuntime(binding, compiler)).toThrow(/ABI 1/);
+    expect(() => prepareNodeRuntime(binding, compiler)).toThrow(/ABI 2/);
   });
 
   it('reuses facade identity, conversion, binding scope, and generation disposal', async () => {
@@ -112,6 +120,35 @@ describe('portable Node facade runtime', () => {
       expect([...data]).toEqual([231, 231, 231, 231, 231, 231, 200, 100, 50, 255, 231, 231]);
       expect(() => gl.readPixels(0, 0, 1, 1, GL.RGBA, GL.UNSIGNED_BYTE, {} as ArrayBufferView))
         .toThrow(TypeError);
+    } finally { await factory.dispose(); }
+  });
+
+  it('preflights branded images and transports straight DOM and typed subviews with distinct tags', async () => {
+    const { binding, contexts } = recordingBinding();
+    const factory = prepareNodeRuntime(binding, compiler);
+    try {
+      const gl = new NodeCanvas(factory, 8, 6).getContext('webgl')!;
+      const Image = makeNodeImageClass(new URL('https://fixture.example/'),
+        () => Uint8Array.of(255, 216), () => ({ width: 1, height: 2, bytes: Uint8Array.of(41, 60, 89, 0, 110, 3, 8, 127) }));
+      const image = new Image();
+      const upload = () => gl.texImage2D(GL.TEXTURE_2D, 0, GL.RGBA, GL.RGBA, GL.UNSIGNED_BYTE, image as unknown as HTMLImageElement);
+      upload();
+      expect(contexts[0]!.calls.at(-1)).toEqual(['prepareDomTextureUpload', false,
+        GL.TEXTURE_2D, 0, GL.RGBA, 0, 0, 0, 0, GL.RGBA, GL.UNSIGNED_BYTE, false, false, false]);
+      const loaded = new Promise<void>(resolve => { image.onload = () => resolve(); });
+      image.src = 'source.jpg';
+      await loaded;
+      expect(() => gl.texImage2D(GL.TEXTURE_2D, 0, GL.RGBA, GL.RGBA, GL.UNSIGNED_BYTE,
+        Object.create(Image.prototype) as HTMLImageElement)).toThrow(TypeError);
+      upload();
+      expect(contexts[0]!.calls.at(-1)).toEqual(['image', GL.TEXTURE_2D, 0, GL.RGBA,
+        1, 2, 0, GL.RGBA, GL.UNSIGNED_BYTE, Uint8Array.of(41, 60, 89, 0, 110, 3, 8, 127), 4]);
+      const words = Uint16Array.of(0xaaaa, 0x123f, 0xbbbb);
+      const bytes = new Uint8Array(words.buffer, 2, 2).slice();
+      gl.texSubImage2D(GL.TEXTURE_2D, 0, 0, 0, 1, 1, GL.RGBA, GL.UNSIGNED_SHORT_4_4_4_4, words.subarray(1, 2));
+      words.fill(0xffff);
+      expect(contexts[0]!.calls.at(-1)).toEqual(['subimage', GL.TEXTURE_2D, 0, 0, 0,
+        1, 1, GL.RGBA, GL.UNSIGNED_SHORT_4_4_4_4, bytes, 1]);
     } finally { await factory.dispose(); }
   });
 });

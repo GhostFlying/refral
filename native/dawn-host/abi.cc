@@ -1,8 +1,10 @@
+#include <algorithm>
 #include <array>
+#include <iterator>
 #include <stdexcept>
 #include <type_traits>
 
-#include "host.h"
+#include "refral_native.h"
 
 namespace refral {
 #define RF_LAYOUT(T) sizeof(T), alignof(T)
@@ -11,12 +13,17 @@ namespace refral {
   static_assert(std::is_standard_layout_v<T>); \
   static_assert(std::is_trivially_copyable_v<T>)
 RF_TYPE(RfValue);
+RF_TYPE(RfTextureVersion);
+RF_TYPE(RfSampledTexture);
+RF_TYPE(RfResourceOp);
 RF_TYPE(RfDrawPlan);
 RF_TYPE(RfExecutorV1);
 static_assert(sizeof(RfBytes) == 16 && sizeof(RfHandle) == 16);
 static_assert(offsetof(RfDrawPlan, index_offset) % alignof(uint64_t) == 0);
 static_assert(offsetof(RfVariable, vertex_offset) % alignof(uint64_t) == 0);
-static_assert(sizeof(RfContextOptions) == 32);
+static_assert(sizeof(RfTextureVersion) == 40 && sizeof(RfSampledTexture) == 40);
+static_assert(offsetof(RfResourceOp, data) == 152);
+static_assert(sizeof(RfContextOptions) == 40);
 
 void CheckAbi() {
   constexpr uint32_t expected[] = {
@@ -74,6 +81,38 @@ void CheckAbi() {
       RF_OFFSET(RfTarget, is_default),
       RF_OFFSET(RfTarget, has_depth),
       RF_OFFSET(RfTarget, opaque),
+      RF_LAYOUT(RfTextureVersion),
+      RF_OFFSET(RfTextureVersion, texture),
+      RF_OFFSET(RfTextureVersion, storage_generation),
+      RF_OFFSET(RfTextureVersion, content_version),
+      RF_OFFSET(RfTextureVersion, image_target),
+      RF_OFFSET(RfTextureVersion, level),
+      RF_LAYOUT(RfSampledTexture),
+      RF_OFFSET(RfSampledTexture, images),
+      RF_OFFSET(RfSampledTexture, image_count),
+      RF_OFFSET(RfSampledTexture, cube),
+      RF_OFFSET(RfSampledTexture, levels),
+      RF_OFFSET(RfSampledTexture, min_filter),
+      RF_OFFSET(RfSampledTexture, mag_filter),
+      RF_OFFSET(RfSampledTexture, wrap_s),
+      RF_OFFSET(RfSampledTexture, wrap_t),
+      RF_LAYOUT(RfResourceOp),
+      RF_OFFSET(RfResourceOp, kind),
+      RF_OFFSET(RfResourceOp, texel_format),
+      RF_OFFSET(RfResourceOp, version),
+      RF_OFFSET(RfResourceOp, previous),
+      RF_OFFSET(RfResourceOp, source),
+      RF_OFFSET(RfResourceOp, source_x),
+      RF_OFFSET(RfResourceOp, source_y),
+      RF_OFFSET(RfResourceOp, x),
+      RF_OFFSET(RfResourceOp, y),
+      RF_OFFSET(RfResourceOp, width),
+      RF_OFFSET(RfResourceOp, height),
+      RF_OFFSET(RfResourceOp, texture_width),
+      RF_OFFSET(RfResourceOp, texture_height),
+      RF_OFFSET(RfResourceOp, format),
+      RF_OFFSET(RfResourceOp, type),
+      RF_OFFSET(RfResourceOp, data),
       RF_LAYOUT(RfDrawPlan),
       RF_OFFSET(RfDrawPlan, raster),
       RF_OFFSET(RfDrawPlan, target),
@@ -92,6 +131,10 @@ void CheckAbi() {
       RF_OFFSET(RfDrawPlan, attribute_count),
       RF_OFFSET(RfDrawPlan, vertex),
       RF_OFFSET(RfDrawPlan, fragment),
+      RF_OFFSET(RfDrawPlan, sampled),
+      RF_OFFSET(RfDrawPlan, sampled_count),
+      RF_OFFSET(RfDrawPlan, sampled_previous),
+      RF_OFFSET(RfDrawPlan, fragment_adjacent),
       RF_LAYOUT(RfClearPlan),
       RF_OFFSET(RfClearPlan, raster),
       RF_OFFSET(RfClearPlan, target),
@@ -123,6 +166,8 @@ void CheckAbi() {
       RF_OFFSET(RfLayout, uniform_count),
       RF_OFFSET(RfLayout, vertex_bytes),
       RF_OFFSET(RfLayout, fragment_bytes),
+      RF_OFFSET(RfLayout, samplers),
+      RF_OFFSET(RfLayout, sampler_count),
       RF_LAYOUT(RfExecutorV1),
       RF_OFFSET(RfExecutorV1, abi_version),
       RF_OFFSET(RfExecutorV1, struct_bytes),
@@ -132,6 +177,7 @@ void CheckAbi() {
       RF_OFFSET(RfExecutorV1, accept_clear),
       RF_OFFSET(RfExecutorV1, barrier),
       RF_OFFSET(RfExecutorV1, read),
+      RF_OFFSET(RfExecutorV1, publish_resource),
       RF_LAYOUT(RfContextOptions),
       RF_OFFSET(RfContextOptions, context_id),
       RF_OFFSET(RfContextOptions, width),
@@ -139,10 +185,12 @@ void CheckAbi() {
       RF_OFFSET(RfContextOptions, alpha),
       RF_OFFSET(RfContextOptions, depth),
       RF_OFFSET(RfContextOptions, attribute_limit),
+      RF_OFFSET(RfContextOptions, texture_dimension),
+      RF_OFFSET(RfContextOptions, float32_filterable),
       RF_OFFSET(RfContextOptions, buffer_limit),
   };
   std::array<uint32_t, std::size(expected)> actual{};
-  if (rf_native_abi_version() != 1 ||
+  if (rf_native_abi_version() != 2 ||
       rf_native_layout(actual.data(), actual.size()) != actual.size() ||
       !std::equal(actual.begin(), actual.end(), std::begin(expected)))
     throw std::runtime_error(

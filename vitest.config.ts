@@ -11,5 +11,5 @@ export default defineConfig({
     '@refral/core-wasm': fileURLToPath(new URL('./packages/core-wasm/src/index.ts', import.meta.url)),
     '@refral/compiler': fileURLToPath(new URL('./packages/compiler/src/index.ts', import.meta.url)),
   } },
-  test: { include: ['tests/unit/**/*.test.ts', 'tests/core/**/*.test.ts', 'packages/**/*.test.ts'] },
+  test: { include: ['tests/unit/**/*.test.ts', 'tests/core/**/*.test.ts', 'packages/**/*.test.ts', 'packages/node/**/*.test.mjs'] },
 });

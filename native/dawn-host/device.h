@@ -48,6 +48,7 @@ using PipelineLayout =
 using Shader = Handle<WGPUShaderModule, &DawnProcTable::shaderModuleRelease>;
 using Texture = Handle<WGPUTexture, &DawnProcTable::textureRelease>;
 using View = Handle<WGPUTextureView, &DawnProcTable::textureViewRelease>;
+using Sampler = Handle<WGPUSampler, &DawnProcTable::samplerRelease>;
 using Encoder =
     Handle<WGPUCommandEncoder, &DawnProcTable::commandEncoderRelease>;
 using Pass =
@@ -80,6 +81,7 @@ class Device {
   WGPUQueue queue() const { return queue_.get(); }
   const WGPULimits& limits() const { return limits_; }
   const std::string& name() const { return name_; }
+  bool float32_filterable() const { return float32_filterable_; }
 
  private:
   const DawnProcTable& procs_ = NativeProcs();
@@ -94,6 +96,7 @@ class Device {
   Handle<WGPUQueue, &DawnProcTable::queueRelease> queue_;
   WGPULimits limits_ = WGPU_LIMITS_INIT;
   std::string name_;
+  bool float32_filterable_ = false;
 };
 }  // namespace refral
 #endif

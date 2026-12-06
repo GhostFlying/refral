@@ -53,6 +53,12 @@ Device::Device() {
     throw std::runtime_error("Dawn requires a hardware Metal adapter");
 
   auto desc = WGPU_DEVICE_DESCRIPTOR_INIT;
+  const WGPUFeatureName float32 = WGPUFeatureName_Float32Filterable;
+  float32_filterable_ = procs_.adapterHasFeature(adapter_.get(), float32);
+  if (float32_filterable_) {
+    desc.requiredFeatureCount = 1;
+    desc.requiredFeatures = &float32;
+  }
   desc.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowProcessEvents;
   desc.deviceLostCallbackInfo.userdata1 = &diagnostics_;
   desc.deviceLostCallbackInfo.callback =

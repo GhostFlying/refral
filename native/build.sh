@@ -19,8 +19,12 @@ common=(-O3 -std=c++20 -fno-rtti -bundle -undefined dynamic_lookup
   -Inative/include -Inative/dawn-host
   -I"$src/third_party/dawn/include" -I"$out/gen/third_party/dawn/include"
   -L"$out" -ldawn_native -ldawn_proc -Wl,-rpath,"$out")
-clang++ "${common[@]}" native/dawn-host/{device,abi,host}.cc native/node-addon/addon.cc \
-  "$build/target/release/librefral_native.a" -o "$build/refral.node"
+jpeg="$out/obj/third_party/libjpeg_turbo"
+clang++ "${common[@]}" -DMANGLE_JPEG_NAMES -I"$src/third_party/libjpeg_turbo/src" \
+  -I"$src/third_party/skia" -lskia -framework ImageIO -framework CoreFoundation \
+  native/dawn-host/{device,abi,host}.cc native/node-addon/{addon,image-codec}.cc \
+  "$build/target/release/librefral_native.a" \
+  "$jpeg"/{libjpeg,libjpeg12,libjpeg16,libsimd}.a -o "$build/refral.node"
 node -e 'console.log(require(process.argv[1]).prepare())' "$build/refral.node"
 node native/build-node.mjs
 if [[ "${1:-}" == "--rust-only" ]]; then exit 0; fi

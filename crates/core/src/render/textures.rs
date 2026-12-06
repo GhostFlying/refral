@@ -163,6 +163,31 @@ pub enum TexelFormat {
     Srgb8,
 }
 
+/// A call-time pixel view. The caller may release or mutate its storage as
+/// soon as the semantic upload returns; resource records own normalized bytes.
+#[derive(Clone, Copy)]
+pub enum TextureUploadSource<'a> {
+    Null,
+    Typed(&'a [u8], PixelView),
+    Dom(&'a [u8], PixelView, bool),
+    Invalid,
+}
+
+impl<'a> From<&'a Argument> for TextureUploadSource<'a> {
+    fn from(arg: &'a Argument) -> Self {
+        match arg {
+            Argument::Null => Self::Null,
+            Argument::Pixels { data, view } => Self::Typed(data, *view),
+            Argument::DomPixels {
+                data,
+                view,
+                converted,
+            } => Self::Dom(data, *view, *converted),
+            _ => Self::Invalid,
+        }
+    }
+}
+
 pub enum ResourceOperation {
     DefineTexture {
         texel_format: TexelFormat,
@@ -736,8 +761,19 @@ impl ContextCore {
                     self.record_error(INVALID_ENUM);
                 }
             }
-            "texImage2D" => return Some(self.define_texture(args)),
-            "texSubImage2D" => return Some(self.update_texture(args)),
+            "texImage2D" | "texSubImage2D" => {
+                let [numbers @ .., source] = args else {
+                    return Some(Reply::Unsupported("DOM texture sources"));
+                };
+                if numbers.len() != 8 {
+                    return Some(Reply::Unsupported("DOM texture sources"));
+                }
+                return Some(if operation == "texImage2D" {
+                    self.define_texture(numbers, source.into())
+                } else {
+                    self.update_texture(numbers, source.into())
+                });
+            }
             "copyTexImage2D" | "copyTexSubImage2D" => {
                 return Some(self.copy_framebuffer_texture(args, operation == "copyTexSubImage2D"));
             }
@@ -745,6 +781,26 @@ impl ContextCore {
             _ => return None,
         }
         Some(Reply::Null)
+    }
+    /// Typed transport entry for already-normalized GL scalars (the eight
+    /// numeric arguments of the typed overload) and a borrowed pixel span.
+    pub fn upload_texture(
+        &mut self,
+        sub_image: bool,
+        numbers: [f64; 8],
+        source: TextureUploadSource<'_>,
+    ) -> Reply {
+        if self.is_context_lost() {
+            return Reply::Null;
+        }
+        self.render.invalidate_repeat_draw();
+        self.render.textures.invalidate_sampling();
+        let args = numbers.map(Argument::Number);
+        if sub_image {
+            self.update_texture(&args, source)
+        } else {
+            self.define_texture(&args, source)
+        }
     }
     fn validate_texture_format(&mut self, format: u32, ty: u32) -> bool {
         let supported_type = matches!(
@@ -965,7 +1021,7 @@ impl ContextCore {
         height: u32,
         format: u32,
         ty: u32,
-        source: &Argument,
+        source: TextureUploadSource<'_>,
         allow_null: bool,
     ) -> Option<Vec<u8>> {
         let format = match format {
@@ -973,14 +1029,8 @@ impl ContextCore {
             SRGB_ALPHA => RGBA,
             other => other,
         };
-        let dom = matches!(source, Argument::DomPixels { .. });
-        let converted = matches!(
-            source,
-            Argument::DomPixels {
-                converted: true,
-                ..
-            }
-        );
+        let dom = matches!(source, TextureUploadSource::Dom(..));
+        let converted = matches!(source, TextureUploadSource::Dom(_, _, true));
         let packed_view = !dom && ty != UNSIGNED_BYTE && ty != FLOAT;
         let dom_bits = if dom {
             match ty {
@@ -1030,12 +1080,12 @@ impl ContextCore {
             return None;
         };
         let source = match source {
-            Argument::Null if allow_null => None,
-            Argument::Null => {
+            TextureUploadSource::Null if allow_null => None,
+            TextureUploadSource::Null => {
                 self.record_error(INVALID_VALUE);
                 return None;
             }
-            Argument::Pixels { data, view } | Argument::DomPixels { data, view, .. } => {
+            TextureUploadSource::Typed(data, view) | TextureUploadSource::Dom(data, view, _) => {
                 let expected_view = if ty == FLOAT && !dom {
                     PixelView::F32
                 } else if packed_view {
@@ -1043,11 +1093,11 @@ impl ContextCore {
                 } else {
                     PixelView::U8
                 };
-                if *view != expected_view || data.len() < required {
+                if view != expected_view || data.len() < required {
                     self.record_error(INVALID_OPERATION);
                     return None;
                 }
-                Some(data.as_slice())
+                Some(data)
             }
             _ => {
                 self.record_error(INVALID_OPERATION);
@@ -1166,11 +1216,8 @@ impl ContextCore {
         }
         Some(pixels)
     }
-    fn define_texture(&mut self, args: &[Argument]) -> Reply {
-        if args.len() != 9 {
-            return Reply::Unsupported("DOM texture sources");
-        }
-        let dom = matches!(args[8], Argument::DomPixels { .. });
+    fn define_texture(&mut self, args: &[Argument], source: TextureUploadSource<'_>) -> Reply {
+        let dom = matches!(source, TextureUploadSource::Dom(..));
         if dom && !self.validate_dom_source(args[3].number(), args[4].number(), true) {
             return Reply::Null;
         }
@@ -1182,8 +1229,7 @@ impl ContextCore {
         let height = number(4);
         let format = number(6) as u32;
         let ty = number(7) as u32;
-        let Some(data) =
-            self.unpack_pixels(width as u32, height as u32, format, ty, &args[8], true)
+        let Some(data) = self.unpack_pixels(width as u32, height as u32, format, ty, source, true)
         else {
             return Reply::Null;
         };
@@ -1224,11 +1270,8 @@ impl ContextCore {
             });
         Reply::Null
     }
-    fn update_texture(&mut self, args: &[Argument]) -> Reply {
-        if args.len() != 9 {
-            return Reply::Unsupported("DOM texture sources");
-        }
-        let dom = matches!(args[8], Argument::DomPixels { .. });
+    fn update_texture(&mut self, args: &[Argument], source: TextureUploadSource<'_>) -> Reply {
+        let dom = matches!(source, TextureUploadSource::Dom(..));
         if dom && !self.validate_dom_source(args[4].number(), args[5].number(), true) {
             return Reply::Null;
         }
@@ -1242,8 +1285,7 @@ impl ContextCore {
         let height = number(5);
         let format = number(6) as u32;
         let ty = number(7) as u32;
-        let Some(data) =
-            self.unpack_pixels(width as u32, height as u32, format, ty, &args[8], false)
+        let Some(data) = self.unpack_pixels(width as u32, height as u32, format, ty, source, false)
         else {
             return Reply::Null;
         };

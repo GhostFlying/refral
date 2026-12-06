@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "host.h"
+#include "image-codec.h"
 
 namespace refral {
 namespace {
@@ -377,12 +378,121 @@ RfHandle UniformHandle(const Call& args) {
              generation = Uint(args[2]);
   return {owner || slot || generation ? 4u : 0u, owner, slot, generation};
 }
+template <const char* Op>
+void InvokeNormalized(const Call& args) {
+  Guard(args, [&](Isolate* i) {
+    auto& context = Receiver(args);
+    std::array<Argument, 4> owning;
+    std::array<RfValue, 4> values{};
+    const auto length = static_cast<size_t>(args.Length());
+    if (length > values.size())
+      throw std::invalid_argument("too many normalized arguments");
+    for (size_t j = 0; j < length; ++j)
+      owning[j].Convert(i, args[j], values[j]);
+    Result reply{i, Null(i)};
+    Check(rf_native_invoke(Live(context),
+                          {reinterpret_cast<const uint8_t*>(Op),
+                           std::char_traits<char>::length(Op)},
+                          values.data(), length, Result::Receive, &reply),
+          context, Op);
+    if (reply.error) throw std::runtime_error("could not convert native reply");
+    args.GetReturnValue().Set(reply.value);
+  });
+}
+
+#define RF_NORMALIZED_OPERATIONS(X) \
+  X(activeTexture)                  \
+  X(bindTexture)                    \
+  X(texParameteri)                  \
+  X(generateMipmap)                 \
+  X(pixelStorei)                    \
+  X(enable)                         \
+  X(disable)                        \
+  X(blendFunc)                      \
+  X(blendFuncSeparate)              \
+  X(blendEquation)                  \
+  X(blendEquationSeparate)          \
+  X(blendColor)                     \
+  X(depthFunc)                      \
+  X(depthMask)                      \
+  X(depthRange)                     \
+  X(cullFace)                       \
+  X(frontFace)                      \
+  X(colorMask)                      \
+  X(viewport)                       \
+  X(getParameter)                   \
+  X(getActiveAttrib)                \
+  X(getActiveUniform)
+#define RF_OPERATION_NAME(name) constexpr char kOp_##name[] = #name;
+RF_NORMALIZED_OPERATIONS(RF_OPERATION_NAME)
+#undef RF_OPERATION_NAME
+
 void Uniform1f(const Call& args) {
   GuardFixed(args, [&] {
     auto& c = Receiver(args);
     const auto location = UniformHandle(args);
     const auto value = Num(args[3]);
     Check(rf_native_uniform1f(Live(c), location, value), c, "uniform1f");
+  });
+}
+void Uniform1i(const Call& args) {
+  GuardFixed(args, [&] {
+    auto& context = Receiver(args);
+    Check(rf_native_uniform1i(Live(context), UniformHandle(args), Int(args[3])),
+          context, "uniform1i");
+  });
+}
+template <bool Matrix>
+void Uniform4(const Call& args) {
+  GuardFixed(args, [&] {
+    auto& context = Receiver(args);
+    const auto location = UniformHandle(args);
+    const auto input = args[Matrix ? 4 : 3];
+    if (!input->IsFloat32Array())
+      throw std::invalid_argument("expected normalized floats");
+    const auto data = ReadView(input);
+    const auto* floats = reinterpret_cast<const float*>(data.data);
+    const auto len = data.bytes / sizeof(float);
+    const auto status = Matrix
+        ? rf_native_uniform_matrix4fv(Live(context), location, Bool(args[3]),
+                                      floats, len)
+        : rf_native_uniform4fv(Live(context), location, floats, len);
+    Check(status, context, Matrix ? "uniformMatrix4fv" : "uniform4fv");
+  });
+}
+void BufferSubData(const Call& args) {
+  GuardFixed(args, [&] {
+    auto& context = Receiver(args);
+    const auto input = ReadView(args[2]);
+    Check(rf_native_buffer_sub_data(Live(context), Uint(args[0]), Num(args[1]),
+                                    {input.data, input.bytes}),
+          context, "bufferSubData");
+  });
+}
+template <bool SubImage>
+void TexturePixels(const Call& args) {
+  GuardFixed(args, [&] {
+    auto& context = Receiver(args);
+    RfValue pixels{};
+    ViewData source;
+    if (!args[8]->IsNullOrUndefined()) {
+      source = ReadView(args[8]);
+      pixels.tag = RF_PIXELS;
+      pixels.aux = Uint(args[9]);
+      pixels.data = source.data;
+      pixels.len = source.bytes;
+    }
+    const auto target = Uint(args[0]);
+    const auto level = Int(args[1]);
+    const auto format = Uint(args[6]), type = Uint(args[7]);
+    const auto status = SubImage
+        ? rf_native_tex_sub_image_2d(Live(context), target, level, Int(args[2]),
+                                     Int(args[3]), Int(args[4]), Int(args[5]),
+                                     format, type, pixels)
+        : rf_native_tex_image_2d(Live(context), target, level, Int(args[2]),
+                                 Int(args[3]), Int(args[4]), Int(args[5]),
+                                 format, type, pixels);
+    Check(status, context, SubImage ? "texSubImage2D" : "texImage2D");
   });
 }
 void Uniform3fv(const Call& args) {
@@ -439,7 +549,7 @@ void Read(const Call& args) {
 struct Variables {
   std::vector<RfVariable> rows;
   std::vector<std::string> names;
-  void Load(Isolate* i, Local<Value> input, bool attributes) {
+  void Load(Isolate* i, Local<Value> input, bool attributes, bool samplers = false) {
     if (!input->IsArray())
       throw std::invalid_argument("expected reflected layout array");
     auto a = input.As<Array>();
@@ -459,7 +569,7 @@ struct Variables {
       v.size = Uint(Get(i, row, "size"));
       if (attributes) {
         v.location = Uint(Get(i, row, "location"));
-      } else {
+      } else if (!samplers) {
         auto offset = [&](const char* k) -> uint64_t {
           auto o = Get(i, row, k);
           return o->IsNullOrUndefined() ? UINT64_MAX : Uint(o);
@@ -482,13 +592,25 @@ void Commit(const Call& args) {
     const auto id = Uint(args[3]);
     const bool success = Bool(args[4]);
     const auto log = Utf8(i, args[5]);
-    Variables attributes, uniforms;
+    Variables attributes, uniforms, samplers;
     RfLayout layout{};
     Executable exec;
     if (link && success) {
       const auto p = args[6];
       attributes.Load(i, Get(i, p, "attributes"), true);
       uniforms.Load(i, Get(i, p, "uniforms"), false);
+      const auto sampled = Get(i, p, "samplers");
+      samplers.Load(i, sampled, false, true);
+      for (uint32_t j = 0; j < samplers.rows.size(); ++j) {
+        Local<Value> row;
+        if (!sampled.As<Array>()->Get(i->GetCurrentContext(), j).ToLocal(&row))
+          throw std::invalid_argument("invalid sampler layout entry");
+        const auto sampler = Uint(Get(i, row, "samplerBinding"));
+        const auto texture = Uint(Get(i, row, "textureBinding"));
+        for (uint32_t element = 0; element < samplers.rows[j].size; ++element)
+          exec.sampled.push_back({samplers.rows[j].type, sampler + 2 * element,
+                                  texture + 2 * element});
+      }
       exec.vertex = Utf8(i, Get(i, p, "vertexWGSL"));
       exec.fragment = Utf8(i, Get(i, p, "fragmentWGSL"));
       exec.vertex_entry = Utf8(i, Get(i, p, "vertexEntryPoint"));
@@ -498,7 +620,8 @@ void Commit(const Call& args) {
       exec.driver_bytes = Uint(Get(i, p, "driverUniformBufferSize"));
       layout = {attributes.rows.data(), uniforms.rows.data(),
                 attributes.rows.size(), uniforms.rows.size(),
-                exec.v_bytes,           exec.f_bytes};
+                exec.v_bytes,           exec.f_bytes,
+                samplers.rows.data(),   samplers.rows.size()};
       if (!args[7]->IsNullOrUndefined()) {
         exec.run = Utf8(i, Get(i, args[7], "wgsl"));
         exec.run_entry = Utf8(i, Get(i, args[7], "entryPoint"));
@@ -582,6 +705,7 @@ void Prepare(const Call& args) {
         Integer::NewFromUnsigned(i,
                                  env.device->limits().maxTextureDimension2D));
     Set(i, o, "abi", Integer::NewFromUnsigned(i, rf_native_abi_version()));
+    Set(i, o, "float32Filterable", Boolean::New(i, env.device->float32_filterable()));
     args.GetReturnValue().Set(o);
   });
 }
@@ -591,13 +715,16 @@ void Create(const Call& args) {
     if (!env.device)
       throw std::invalid_argument("prepare the Dawn device first");
     auto o = args[0];
-    RfContextOptions config{Uint(Get(i, o, "contextId")),
-                            Uint(Get(i, o, "width")),
-                            Uint(Get(i, o, "height")),
-                            Bool(Get(i, o, "alpha")),
-                            Bool(Get(i, o, "depth")),
-                            Uint(Get(i, o, "attributeLimit")),
-                            uint64_t(Num(Get(i, o, "maxBufferSize")))};
+    RfContextOptions config{
+        .context_id = Uint(Get(i, o, "contextId")),
+        .width = Uint(Get(i, o, "width")),
+        .height = Uint(Get(i, o, "height")),
+        .alpha = Bool(Get(i, o, "alpha")),
+        .depth = Bool(Get(i, o, "depth")),
+        .attribute_limit = Uint(Get(i, o, "attributeLimit")),
+        .texture_dimension = env.device->limits().maxTextureDimension2D,
+        .float32_filterable = env.device->float32_filterable(),
+        .buffer_limit = uint64_t(Num(Get(i, o, "maxBufferSize")))};
     if (config.width > env.device->limits().maxTextureDimension2D ||
         config.height > env.device->limits().maxTextureDimension2D ||
         config.buffer_limit > env.device->limits().maxBufferSize)
@@ -624,6 +751,30 @@ void Create(const Call& args) {
     args.GetReturnValue().Set(object);
   });
 }
+void DecodeJpegForNode(const Call& args) {
+  Guard(args, [&](Isolate* i) {
+    const auto input = ReadView(args[0]);
+    const auto image = DecodeJpeg({input.data, input.bytes});
+    const auto output = Object::New(i);
+    Set(i, output, "width", Integer::NewFromUnsigned(i, image.width));
+    Set(i, output, "height", Integer::NewFromUnsigned(i, image.height));
+    Set(i, output, "bytes", Binary(i, image.rgba.data(), image.rgba.size(), RF_BYTES));
+    if (!image.srgb.empty())
+      Set(i, output, "srgb", Binary(i, image.srgb.data(), image.srgb.size(), RF_BYTES));
+    args.GetReturnValue().Set(output);
+  });
+}
+void ConvertImageProfileForNode(const Call& args) {
+  Guard(args, [&](Isolate* i) {
+    const auto rgba = ReadView(args[0]);
+    const auto profile = ReadView(args[1]);
+    if (rgba.bytes % 4) throw std::invalid_argument("expected RGBA8 bytes");
+    const auto converted = ConvertImageProfile({rgba.data, rgba.bytes},
+                                                {profile.data, profile.bytes});
+    args.GetReturnValue().Set(converted.empty() ? Local<Value>(Null(i))
+        : Binary(i, converted.data(), converted.size(), RF_BYTES));
+  });
+}
 }  // namespace
 
 NODE_MODULE_INIT() {
@@ -644,7 +795,17 @@ NODE_MODULE_INIT() {
   method("commit", Commit);
   method("releaseArtifact", Release);
   method("uniform1f", Uniform1f);
+  method("uniform1i", Uniform1i);
   method("uniform3fv", Uniform3fv);
+  method("uniform4fv", Uniform4<false>);
+  method("uniformMatrix4fv", Uniform4<true>);
+  method("bufferSubData", BufferSubData);
+  method("texImage2D", TexturePixels<false>);
+  method("texSubImage2D", TexturePixels<true>);
+#define RF_REGISTER_OP(name) method(#name, InvokeNormalized<kOp_##name>);
+  RF_NORMALIZED_OPERATIONS(RF_REGISTER_OP)
+#undef RF_REGISTER_OP
+#undef RF_NORMALIZED_OPERATIONS
   method("drawArrays", DrawArrays);
   method("drawElements", DrawElements);
   method("resize", Resize);
@@ -657,5 +818,9 @@ NODE_MODULE_INIT() {
       Function::New(context, Prepare, data).ToLocalChecked());
   Set(isolate, exports, "create",
       Function::New(context, Create, data).ToLocalChecked());
+  Set(isolate, exports, "decodeJpeg",
+      Function::New(context, DecodeJpegForNode).ToLocalChecked());
+  Set(isolate, exports, "convertImageProfile",
+      Function::New(context, ConvertImageProfileForNode).ToLocalChecked());
 }
 }  // namespace refral

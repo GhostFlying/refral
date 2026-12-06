@@ -23,9 +23,13 @@ constexpr size_t kGeometryEntries = 512;
 constexpr uint32_t kRunRows = 6144;
 constexpr uint32_t kRunCutoff = 16;
 constexpr uint32_t kRunWindow = 1024;
+constexpr uint32_t kFirstRunBackoff = 128;
+constexpr uint32_t kMaxRunBackoff = 1024;
 constexpr size_t kMaxRunPages = 16;
 constexpr size_t kMaxUniformPages = 64;
+constexpr size_t kSampledGroupCapacity = 64;
 constexpr uint32_t kColor = 0x4000, kDepth = 0x100;
+constexpr auto kDepthFormat = WGPUTextureFormat_Depth24PlusStencil8;
 
 size_t Align(size_t size, size_t alignment) {
   return (size + alignment - 1) / alignment * alignment;
@@ -162,6 +166,7 @@ struct BoundGeometry {
   std::array<uint32_t, 16> slots{}, lanes{}, stride{};
   size_t count = 0;
   WGPUBuffer index = nullptr;
+  WGPUIndexFormat index_format = WGPUIndexFormat_Undefined;
   uint32_t elements = 0;
   WGPUPrimitiveTopology topology = WGPUPrimitiveTopology_TriangleList;
 };
@@ -185,14 +190,18 @@ struct Slot {
   bool operator==(const Slot&) const = default;
 };
 struct BindKey {
-  size_t v, f;
+  size_t v, f, run_bytes;
   auto operator<=>(const BindKey&) const = default;
+};
+struct SampledLayout {
+  GroupLayout group;
+  PipelineLayout ordinary, run;
 };
 struct Program {
   Executable meta;
   Shader vertex, fragment, run;
   GroupLayout ordinary_group, run_group;
-  PipelineLayout ordinary_layout, run_layout;
+  std::map<uint32_t, SampledLayout> layouts;
   std::map<std::vector<uint32_t>, Pipeline> ordinary;
   struct Variant {
     Pipeline pipeline;
@@ -212,6 +221,8 @@ struct Fence {
   bool done = false, ok = false;
   size_t bytes = 0;
   std::vector<Buffer> buffers;
+  size_t texture_bytes = 0;
+  std::vector<Texture> textures;
 };
 struct PreparedDraw {
   Program* program = nullptr;
@@ -221,12 +232,50 @@ struct PreparedDraw {
   WGPURenderPipeline pipeline = nullptr;
   WGPURenderPipeline variant = nullptr;
   WGPUBindGroup driver = nullptr;
+  Group sampled;
+  uint32_t sample_mask = 0;
+  bool run_candidate = false;
   uint64_t f_version = 0;
-  std::vector<uint8_t> fragment;
+  std::shared_ptr<const std::vector<uint8_t>> fragment;
 };
 struct PendingRun {
   PreparedDraw draw;
   uint32_t stride = 0, rows = 0;
+};
+
+// GL object identity and image content generations have independent lifetimes.
+// Use explicit integer members in map keys rather than C struct padding.
+using ImageKey = std::array<uint64_t, 8>;
+ImageKey Key(const RfTextureVersion& version) {
+  const auto& h = version.texture;
+  return {h.kind, h.context_id, h.slot, h.generation, version.image_target,
+          version.level, version.storage_generation, version.content_version};
+}
+struct Image {
+  Texture texture;
+  uint32_t width = 0, height = 0;
+  WGPUTextureFormat format = WGPUTextureFormat_Undefined;
+  size_t bytes = 0;
+};
+struct ImageChain {
+  std::vector<ImageKey> versions;
+  Image image;
+};
+using SamplerKey = std::array<uint32_t, 4>;
+struct SampleInput {
+  std::vector<ImageKey> images;
+  SamplerKey parameters;
+  uint32_t layers = 0, levels = 0;
+};
+struct SampleElementKey {
+  WGPUTexture texture;
+  WGPUSampler sampler;
+  bool operator==(const SampleElementKey&) const = default;
+};
+struct SampledGroup {
+  WGPUBindGroupLayout layout;
+  std::vector<SampleElementKey> elements;
+  Group group;
 };
 
 constexpr char kClearShader[] = R"(
@@ -238,6 +287,49 @@ struct Parameters { color: vec4f, depth: f32, pad0: f32, pad1: f32, pad2: f32 }
 @fragment fn color() -> @location(0) vec4f { return params.color; }
 struct Output { @location(0) color: vec4f, @builtin(frag_depth) depth: f32 }
 @fragment fn colorDepth() -> Output { return Output(params.color, params.depth); }
+)";
+
+// Keep the expression order and destination attachment conversion identical to
+// BrowserHost's mip reducer. In particular, avoid integer averaging ties.
+constexpr char kMipShader[] = R"(
+@group(0) @binding(0) var source: texture_2d<f32>;
+@vertex fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+  let points = array<vec2f, 3>(vec2f(-1,-1), vec2f(3,-1), vec2f(-1,3));
+  return vec4f(points[index], 0, 1);
+}
+@fragment fn fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
+  let origin = vec2i(position.xy) * 2;
+  let limit = vec2i(textureDimensions(source)) - vec2i(1);
+  return (textureLoad(source, origin, 0)
+    + textureLoad(source, min(origin + vec2i(1,0), limit), 0)
+    + textureLoad(source, min(origin + vec2i(0,1), limit), 0)
+    + textureLoad(source, min(origin + vec2i(1,1), limit), 0)) * 0.25;
+}
+)";
+constexpr char kCopyShader[] = R"(
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> parameters: vec4i;
+@vertex fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+  let points = array<vec2f, 3>(vec2f(-1,-1), vec2f(3,-1), vec2f(-1,3));
+  return vec4f(points[index], 0, 1);
+}
+@fragment fn fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
+  let pixel = textureLoad(source, vec2i(position.xy) + parameters.xy, 0);
+  var color = pixel;
+  switch parameters.z {
+    case 0x1907: { color = vec4f(pixel.rgb, 1); }
+    case 0x1906: { color = vec4f(0, 0, 0, pixel.a); }
+    case 0x1909: { color = vec4f(pixel.rrr, 1); }
+    case 0x190a: { color = vec4f(pixel.rrr, pixel.a); }
+    default: {}
+  }
+  switch parameters.w {
+    case 0x8363: { let scale = vec4f(31, 63, 31, 1); return round(color * scale) / scale; }
+    case 0x8033: { return round(color * 15) / 15; }
+    case 0x8034: { let scale = vec4f(31, 31, 31, 1); return round(color * scale) / scale; }
+    default: { return color; }
+  }
+}
 )";
 }  // namespace
 
@@ -251,6 +343,7 @@ struct Host::State {
   uint32_t width = 0, height = 0;
   bool opaque = false;
   Texture target, depth;
+  size_t target_bytes = 0, depth_bytes = 0;
   View target_view, depth_view;
   Encoder encoder;
   Pass pass;
@@ -261,6 +354,18 @@ struct Host::State {
   std::map<uint32_t, Pipeline> clear_pipelines;
   std::map<size_t, Group> clear_groups;
   std::unordered_map<uint32_t, Program> programs;
+  std::map<ImageKey, Image> images;
+  std::map<ImageKey, ImageChain> image_chains;
+  std::map<SamplerKey, Sampler> samplers;
+  std::unordered_map<WGPUTexture, View> views_2d, views_cube;
+  std::list<SampledGroup> sampled_groups;
+  std::vector<SampleInput> last_sampled;
+  Group previous_sampled_group;
+  const Program* previous_sampled_program = nullptr;
+  uint32_t previous_sampled_mask = 0;
+  std::array<Image, 2> black_textures;
+  GroupLayout mip_group_layout, copy_group_layout;
+  std::map<WGPUTextureFormat, Pipeline> mip_pipelines, copy_pipelines;
   std::list<DriverBinding> drivers;
   std::list<GeometryEntry> geometry;
   size_t geometry_bytes = 0;
@@ -269,22 +374,30 @@ struct Host::State {
   size_t hint_count = 0;
   Stream vertices, fragments, storage, clears;
   std::vector<Buffer> retiring;
+  std::vector<Texture> retiring_textures;
   size_t retiring_bytes = 0, outstanding_bytes = 0;
+  size_t retiring_texture_bytes = 0, outstanding_texture_bytes = 0;
   std::deque<std::unique_ptr<Fence>> fences;
   WGPURenderPipeline active_pipeline = nullptr;
-  WGPUBindGroup active_uniform = nullptr, active_driver = nullptr;
-  bool empty_bound = false;
+  WGPUBindGroup active_uniform = nullptr, active_driver = nullptr,
+                active_sampled = nullptr;
   std::array<uint32_t, 2> offsets{};
   std::array<WGPUBuffer, 16> bound_vertices{};
   WGPUBuffer bound_index = nullptr;
+  WGPUIndexFormat bound_index_format = WGPUIndexFormat_Undefined;
   std::optional<RfRaster> dynamic_state;
   Program* last_v_program = nullptr;
   Program* last_f_program = nullptr;
+  const Program* previous_f_program = nullptr;
+  std::shared_ptr<const std::vector<uint8_t>> previous_f_payload;
+  uint64_t previous_f_version = 0;
   uint64_t last_f_version = 0;
   uint32_t last_v_len = 0;
   std::array<uint8_t, 32> last_v{};
   Slot last_v_slot{}, last_f_slot{};
   uint32_t frame_draws = 0, prior_draws = 0, short_runs = 0, backoff = 0;
+  uint32_t next_backoff = kFirstRunBackoff;
+  uint32_t anchor_rows = 0, retry_run_at = 0;
   std::optional<PreparedDraw> ordinary_template;
   std::optional<PendingRun> pending;
   std::vector<uint8_t> slab;
@@ -328,6 +441,17 @@ struct Host::State {
     if (it == programs.end()) return;
     if (last_v_program == &it->second) last_v_program = nullptr;
     if (last_f_program == &it->second) last_f_program = nullptr;
+    if (previous_f_program == &it->second) {
+      previous_f_program = nullptr;
+      previous_f_payload.reset();
+    }
+    if (previous_sampled_program == &it->second) ResetSampledResult();
+    for (const auto& [_, layout] : it->second.layouts) {
+      if (!layout.group) continue;
+      DropSampledGroups([&](const SampledGroup& entry) {
+        return entry.layout == layout.group.get();
+      });
+    }
     for (auto& [key, v] : it->second.variants)
       if (!v->done) retired_variants.push_back(std::move(v));
     programs.erase(it);
@@ -356,6 +480,41 @@ struct Host::State {
           std::max(stats.peak_retired_bytes, stats.retired_bytes);
     }
   }
+  void ResetSampledResult() {
+    previous_sampled_group.reset();
+    previous_sampled_program = nullptr;
+  }
+  template <class F>
+  void DropSampledGroups(F predicate) {
+    for (auto it = sampled_groups.begin(); it != sampled_groups.end();) {
+      if (!predicate(*it)) {
+        ++it;
+        continue;
+      }
+      if (active_sampled == it->group.get()) active_sampled = nullptr;
+      if (previous_sampled_group.get() == it->group.get()) ResetSampledResult();
+      it = sampled_groups.erase(it);
+    }
+  }
+  void RetireTexture(Texture texture, size_t bytes) {
+    if (!texture) return;
+    const auto key = texture.get();
+    views_2d.erase(key);
+    views_cube.erase(key);
+    DropSampledGroups([&](const SampledGroup& entry) {
+      return std::any_of(entry.elements.begin(), entry.elements.end(),
+                         [&](const auto& item) { return item.texture == key; });
+    });
+    retiring_textures.push_back(std::move(texture));
+    retiring_texture_bytes += bytes;
+    if (audit) {
+      stats.live_texture_bytes -= bytes;
+      stats.retired_texture_bytes =
+          retiring_texture_bytes + outstanding_texture_bytes;
+      stats.peak_retired_texture_bytes =
+          std::max(stats.peak_retired_texture_bytes, stats.retired_texture_bytes);
+    }
+  }
   void Reap(bool wait = false) {
     size_t covered = 0;
     const bool lost = gpu.Lost();
@@ -366,24 +525,35 @@ struct Host::State {
     }
     while (covered--) {
       outstanding_bytes -= fences.front()->bytes;
+      outstanding_texture_bytes -= fences.front()->texture_bytes;
       fences.pop_front();
     }
-    if (audit) stats.retired_bytes = outstanding_bytes + retiring_bytes;
+    if (audit) {
+      stats.retired_bytes = outstanding_bytes + retiring_bytes;
+      stats.retired_texture_bytes =
+          outstanding_texture_bytes + retiring_texture_bytes;
+    }
     std::erase_if(retired_variants,
                   [&](auto& v) { return v->done || gpu.Wait(v->future, 0); });
   }
   void Submit() {
-    if (!encoder) return;
-    Commands cmd(gpu.procs().commandEncoderFinish(encoder.get(), nullptr));
-    auto raw = cmd.get();
-    gpu.procs().queueSubmit(gpu.queue(), 1, &raw);
-    encoder.reset();
-    RF_COUNT(submissions, 1);
+    if (encoder) {
+      Commands cmd(gpu.procs().commandEncoderFinish(encoder.get(), nullptr));
+      auto raw = cmd.get();
+      gpu.procs().queueSubmit(gpu.queue(), 1, &raw);
+      encoder.reset();
+      RF_COUNT(submissions, 1);
+    } else if (retiring.empty() && retiring_textures.empty()) {
+      return;
+    }
     // FIFO submit order lets a later success cover earlier retirements.
     auto f = std::make_unique<Fence>();
     f->bytes = std::exchange(retiring_bytes, 0);
     f->buffers.swap(retiring);
+    f->texture_bytes = std::exchange(retiring_texture_bytes, 0);
+    f->textures.swap(retiring_textures);
     outstanding_bytes += f->bytes;
+    outstanding_texture_bytes += f->texture_bytes;
     if (audit)
       stats.peak_retired_bytes =
           std::max<uint64_t>(stats.peak_retired_bytes, outstanding_bytes);
@@ -427,28 +597,34 @@ struct Host::State {
         bool(t.has_depth) == bool(depth) && bool(t.opaque) == opaque)
       return;
     Flush();
+    target_view.reset();
+    depth_view.reset();
+    RetireTexture(std::move(target), target_bytes);
+    RetireTexture(std::move(depth), depth_bytes);
     width = t.width;
     height = t.height;
     opaque = t.opaque != 0;
-    auto d = WGPU_TEXTURE_DESCRIPTOR_INIT;
-    d.size = {std::max(1u, width), std::max(1u, height), 1};
-    d.format = WGPUTextureFormat_RGBA8Unorm;
-    d.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc;
-    target.reset(gpu.procs().deviceCreateTexture(gpu.device(), &d));
-    target_view.reset(gpu.procs().textureCreateView(target.get(), nullptr));
-    depth_view.reset();
-    depth.reset();
+    auto color = MakeImage(width, height, WGPUTextureFormat_RGBA8Unorm, 1, 1,
+                           WGPUTextureUsage_RenderAttachment |
+                               WGPUTextureUsage_CopySrc |
+                               WGPUTextureUsage_TextureBinding);
+    target = std::move(color.texture);
+    target_bytes = color.bytes;
+    target_view = MakeView(target.get());
+    depth_bytes = 0;
     if (t.has_depth) {
-      d.format = WGPUTextureFormat_Depth24Plus;
-      d.usage = WGPUTextureUsage_RenderAttachment;
-      depth.reset(gpu.procs().deviceCreateTexture(gpu.device(), &d));
-      depth_view.reset(gpu.procs().textureCreateView(depth.get(), nullptr));
+      auto image = MakeImage(width, height, kDepthFormat, 1, 1,
+                             WGPUTextureUsage_RenderAttachment);
+      depth = std::move(image.texture);
+      depth_bytes = image.bytes;
+      depth_view = MakeView(depth.get());
     }
-    BeginPass(WGPUColor{0, 0, 0, opaque ? 1.0 : 0.0}, 1.0f);
+    BeginPass(WGPUColor{0, 0, 0, opaque ? 1.0 : 0.0}, 1.0f, true);
   }
   void BeginPass(std::optional<WGPUColor> clear_color = {},
-                 std::optional<float> clear_depth = {}) {
-    if (pass && !clear_color && !clear_depth) return;
+                 std::optional<float> clear_depth = {},
+                 bool clear_stencil = false) {
+    if (pass && !clear_color && !clear_depth && !clear_stencil) return;
     EndPass();
     auto color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
     color.view = target_view.get();
@@ -462,6 +638,9 @@ struct Host::State {
           clear_depth ? WGPULoadOp_Clear : WGPULoadOp_Load;
       depth_stencil.depthStoreOp = WGPUStoreOp_Store;
       if (clear_depth) depth_stencil.depthClearValue = *clear_depth;
+      depth_stencil.stencilLoadOp =
+          clear_stencil ? WGPULoadOp_Clear : WGPULoadOp_Load;
+      depth_stencil.stencilStoreOp = WGPUStoreOp_Store;
     }
     auto d = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
     d.colorAttachmentCount = 1;
@@ -471,9 +650,10 @@ struct Host::State {
     RF_COUNT(passes, 1);
     active_pipeline = nullptr;
     active_uniform = active_driver = nullptr;
-    empty_bound = false;
+    active_sampled = nullptr;
     bound_vertices.fill(nullptr);
     bound_index = nullptr;
+    bound_index_format = WGPUIndexFormat_Undefined;
     dynamic_state.reset();
   }
 
@@ -527,9 +707,507 @@ struct Host::State {
     d.nextInChain = &src.chain;
     return Shader(gpu.procs().deviceCreateShaderModule(gpu.device(), &d));
   }
+
+  static size_t TexelBytes(WGPUTextureFormat format) {
+    if (format == WGPUTextureFormat_RGBA32Float) return 16;
+    if (format == kDepthFormat) return 5;  // Logical depth + stencil estimate.
+    return 4;
+  }
+  Image MakeImage(uint32_t w, uint32_t h, WGPUTextureFormat format,
+                  uint32_t layers = 1, uint32_t levels = 1,
+                  WGPUTextureUsage usage = WGPUTextureUsage_TextureBinding |
+                                           WGPUTextureUsage_RenderAttachment |
+                                           WGPUTextureUsage_CopySrc |
+                                           WGPUTextureUsage_CopyDst) {
+    auto desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    desc.size = {std::max(1u, w), std::max(1u, h), layers};
+    desc.format = format;
+    desc.mipLevelCount = levels;
+    desc.usage = usage;
+    Texture texture(gpu.procs().deviceCreateTexture(gpu.device(), &desc));
+    if (!texture) throw std::runtime_error("Dawn texture allocation returned null");
+    size_t bytes = 0;
+    for (uint32_t level = 0; level < levels; ++level)
+      bytes += size_t(std::max(1u, w >> level)) * std::max(1u, h >> level);
+    bytes *= layers * TexelBytes(format);
+    RF_COUNT(texture_allocations, 1);
+    RF_COUNT(live_texture_bytes, bytes);
+    if (audit)
+      stats.peak_texture_bytes =
+          std::max(stats.peak_texture_bytes,
+                   stats.live_texture_bytes + stats.retired_texture_bytes);
+    return {std::move(texture), w, h, format, bytes};
+  }
+  View MakeView(WGPUTexture texture,
+                WGPUTextureViewDimension dimension = WGPUTextureViewDimension_Undefined) {
+    auto d = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+    d.dimension = dimension;
+    RF_COUNT(texture_views, 1);
+    return View(gpu.procs().textureCreateView(texture, &d));
+  }
+  void UploadTexture(const Image& image, RfBytes rgba, uint32_t w,
+                     uint32_t h, uint32_t x = 0, uint32_t y = 0,
+                     uint32_t layer = 0) {
+    if (!w || !h) return;
+    const size_t row = size_t(w) * TexelBytes(image.format);
+    if (!rgba.data || rgba.len != row * h)
+      throw std::runtime_error("native texture upload size mismatch");
+    const size_t pitch = Align(row, 256);
+    const size_t bytes = pitch * h;
+    auto staging = MakeBuffer(bytes, WGPUBufferUsage_CopyDst |
+                                         WGPUBufferUsage_CopySrc);
+    if (pitch == row) {
+      Write(staging.get(), 0, rgba.data, bytes);
+    } else {
+      std::vector<uint8_t> aligned(bytes);
+      for (uint32_t i = 0; i < h; ++i)
+        std::memcpy(aligned.data() + i * pitch, rgba.data + i * row, row);
+      Write(staging.get(), 0, aligned.data(), aligned.size());
+    }
+    EndPass();
+    auto source = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+    source.buffer = staging.get();
+    source.layout.bytesPerRow = pitch;
+    source.layout.rowsPerImage = h;
+    auto dest = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    dest.texture = image.texture.get();
+    dest.origin = {x, y, layer};
+    const WGPUExtent3D extent{w, h, 1};
+    gpu.procs().commandEncoderCopyBufferToTexture(EncoderForWork(), &source,
+                                                  &dest, &extent);
+    Retire(std::move(staging), bytes);
+    RF_COUNT(copies, 1);
+    RF_COUNT(texture_upload_bytes, rgba.len);
+  }
+  void CopyImage(const Image& source, const Image& dest, uint32_t level = 0,
+                 uint32_t layer = 0) {
+    if (!source.width || !source.height) return;
+    EndPass();
+    auto from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    from.texture = source.texture.get();
+    auto to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    to.texture = dest.texture.get();
+    to.mipLevel = level;
+    to.origin = {0, 0, layer};
+    const WGPUExtent3D extent{source.width, source.height, 1};
+    gpu.procs().commandEncoderCopyTextureToTexture(EncoderForWork(), &from, &to,
+                                                  &extent);
+    RF_COUNT(copies, 1);
+  }
+  WGPURenderPipeline TexturePassPipeline(WGPUTextureFormat format, bool copy) {
+    auto& pipelines = copy ? copy_pipelines : mip_pipelines;
+    if (auto it = pipelines.find(format); it != pipelines.end())
+      return it->second.get();
+    auto& group_layout = copy ? copy_group_layout : mip_group_layout;
+    if (!group_layout) {
+      std::array entries = {
+          WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
+          LayoutEntry(1, WGPUShaderStage_Fragment,
+                      WGPUBufferBindingType_Uniform, false, 16)};
+      auto& source = entries[0];
+      source.visibility = WGPUShaderStage_Fragment;
+      source.texture.sampleType = WGPUTextureSampleType_UnfilterableFloat;
+      source.texture.viewDimension = WGPUTextureViewDimension_2D;
+      group_layout = Layout({entries.data(), copy ? 2u : 1u});
+    }
+    const auto raw = group_layout.get();
+    auto layout = MakePipelineLayout({&raw, 1});
+    auto shader = MakeShader(copy ? kCopyShader : kMipShader);
+    auto color = WGPU_COLOR_TARGET_STATE_INIT;
+    color.format = format;
+    auto fragment = WGPU_FRAGMENT_STATE_INIT;
+    fragment.module = shader.get();
+    fragment.entryPoint = Text("fragment");
+    fragment.targetCount = 1;
+    fragment.targets = &color;
+    auto desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    desc.layout = layout.get();
+    desc.vertex.module = shader.get();
+    desc.vertex.entryPoint = Text("vertex");
+    desc.fragment = &fragment;
+    RF_COUNT(pipelines, 1);
+    return pipelines
+        .emplace(format,
+                 Pipeline(gpu.procs().deviceCreateRenderPipeline(gpu.device(),
+                                                                 &desc)))
+        .first->second.get();
+  }
+  Pass TexturePass(const View& view, bool preserve, double alpha = 0.0) {
+    EndPass();
+    auto color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    color.view = view.get();
+    color.loadOp = preserve ? WGPULoadOp_Load : WGPULoadOp_Clear;
+    color.storeOp = WGPUStoreOp_Store;
+    color.clearValue.a = alpha;
+    auto desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    desc.colorAttachmentCount = 1;
+    desc.colorAttachments = &color;
+    RF_COUNT(passes, 1);
+    return Pass(gpu.procs().commandEncoderBeginRenderPass(EncoderForWork(),
+                                                         &desc));
+  }
+  void GenerateMip(const Image& source, const Image& dest) {
+    auto pipeline = TexturePassPipeline(dest.format, false);
+    auto source_view = MakeView(source.texture.get());
+    auto dest_view = MakeView(dest.texture.get());
+    auto entry = WGPU_BIND_GROUP_ENTRY_INIT;
+    entry.textureView = source_view.get();
+    auto group = MakeGroup(mip_group_layout.get(), {&entry, 1});
+    auto pass = TexturePass(dest_view, false);
+    gpu.procs().renderPassEncoderSetPipeline(pass.get(), pipeline);
+    gpu.procs().renderPassEncoderSetBindGroup(pass.get(), 0, group.get(), 0,
+                                             nullptr);
+    gpu.procs().renderPassEncoderDraw(pass.get(), 3, 1, 0, 0);
+    gpu.procs().renderPassEncoderEnd(pass.get());
+    RF_COUNT(mip_generated_bytes, dest.bytes);
+  }
+  void CopyFramebuffer(const RfResourceOp& op, const Image& dest,
+                       bool preserve) {
+    if (!dest.width || !dest.height) return;
+    const int64_t left = std::max(0, op.source_x);
+    const int64_t bottom = std::max(0, op.source_y);
+    const int64_t w =
+        std::min<int64_t>(op.source.width, int64_t(op.source_x) + op.width) -
+        left;
+    const int64_t h =
+        std::min<int64_t>(op.source.height, int64_t(op.source_y) + op.height) -
+        bottom;
+    const bool intersects = w > 0 && h > 0;
+    if (!intersects && preserve) return;
+    if (intersects) EnsureTarget(op.source);
+    auto dest_view = MakeView(dest.texture.get());
+    const bool opaque = op.format == 0x1907 || op.format == 0x1909;
+    auto pass = TexturePass(dest_view, preserve, opaque ? 1.0 : 0.0);
+    if (intersects) {
+      auto pipeline = TexturePassPipeline(dest.format, true);
+      const int64_t x = op.x + left - op.source_x;
+      const int64_t y = op.y + bottom - op.source_y;
+      const int32_t params[] = {int32_t(left - x), int32_t(bottom - y),
+                                int32_t(op.format), int32_t(op.type)};
+      auto buffer =
+          MakeBuffer(sizeof(params), WGPUBufferUsage_Uniform |
+                                         WGPUBufferUsage_CopyDst);
+      Write(buffer.get(), 0, params, sizeof(params));
+      std::array entries = {WGPU_BIND_GROUP_ENTRY_INIT,
+                            GroupEntry(1, buffer.get(), sizeof(params))};
+      entries[0].textureView = target_view.get();
+      auto group = MakeGroup(copy_group_layout.get(), entries);
+      gpu.procs().renderPassEncoderSetPipeline(pass.get(), pipeline);
+      gpu.procs().renderPassEncoderSetScissorRect(pass.get(), x, y, w, h);
+      gpu.procs().renderPassEncoderSetBindGroup(pass.get(), 0, group.get(), 0,
+                                               nullptr);
+      gpu.procs().renderPassEncoderDraw(pass.get(), 3, 1, 0, 0);
+      Retire(std::move(buffer), sizeof(params));
+      RF_COUNT(copies, 1);
+    }
+    gpu.procs().renderPassEncoderEnd(pass.get());
+  }
+  void DropChainsFor(const ImageKey& key) {
+    for (auto it = image_chains.begin(); it != image_chains.end();) {
+      const auto& versions = it->second.versions;
+      if (std::find(versions.begin(), versions.end(), key) == versions.end()) {
+        ++it;
+        continue;
+      }
+      auto& image = it->second.image;
+      RetireTexture(std::move(image.texture), image.bytes);
+      it = image_chains.erase(it);
+    }
+  }
+  void DropImage(std::map<ImageKey, Image>::iterator it) {
+    DropChainsFor(it->first);
+    auto& image = it->second;
+    RetireTexture(std::move(image.texture), image.bytes);
+    images.erase(it);
+  }
+  void PutImage(const ImageKey& version, Image image) {
+    auto first = version;
+    first[6] = first[7] = 0;
+    auto it = images.lower_bound(first);
+    while (it != images.end() &&
+           std::equal(first.begin(), first.begin() + 6, it->first.begin())) {
+      auto previous = it++;
+      DropImage(previous);
+    }
+    images.emplace(version, std::move(image));
+  }
+  RfStatus Resource(const RfResourceOp& op) {
+    Break();
+    ResetSampledResult();
+    const auto version = Key(op.version);
+    const auto previous = Key(op.previous);
+    switch (op.kind) {
+      case RF_DEFINE_TEXTURE: {
+        const auto format = op.texel_format == RF_FLOAT32
+                                ? WGPUTextureFormat_RGBA32Float
+                            : op.texel_format == RF_SRGB8
+                                ? WGPUTextureFormat_RGBA8UnormSrgb
+                                : WGPUTextureFormat_RGBA8Unorm;
+        auto image = MakeImage(op.texture_width, op.texture_height, format);
+        UploadTexture(image, op.data, image.width, image.height);
+        PutImage(version, std::move(image));
+        return RF_OK;
+      }
+      case RF_UPDATE_TEXTURE: {
+        const auto& parent = images.at(previous);
+        auto image = MakeImage(parent.width, parent.height, parent.format);
+        CopyImage(parent, image);
+        UploadTexture(image, op.data, op.width, op.height, op.x, op.y);
+        PutImage(version, std::move(image));
+        return RF_OK;
+      }
+      case RF_GENERATE_TEXTURE_MIP: {
+        const auto& source = images.at(previous);
+        auto image =
+            MakeImage(op.texture_width, op.texture_height, source.format);
+        GenerateMip(source, image);
+        PutImage(version, std::move(image));
+        return RF_OK;
+      }
+      case RF_COPY_TEXTURE: {
+        // Task 177 owns non-default framebuffer textures.
+        if (!op.source.is_default) return RF_UNSUPPORTED;
+        const Image* parent =
+            op.previous.texture.kind ? &images.at(previous) : nullptr;
+        auto image = MakeImage(op.texture_width, op.texture_height,
+                               parent ? parent->format
+                                      : WGPUTextureFormat_RGBA8Unorm);
+        if (parent) CopyImage(*parent, image);
+        CopyFramebuffer(op, image, parent != nullptr);
+        PutImage(version, std::move(image));
+        return RF_OK;
+      }
+      case RF_WRITE_TEXTURE: {
+        auto image = images.extract(previous);
+        if (image.empty()) return RF_INVALID_ABI;
+        DropChainsFor(previous);
+        image.key() = version;
+        images.insert(std::move(image));
+        return RF_OK;
+      }
+      case RF_RETIRE_TEXTURE:
+        if (auto it = images.find(version); it != images.end()) DropImage(it);
+        return RF_OK;
+      case RF_RETIRE_RENDERBUFFER:
+        return RF_OK;  // No user FBO allocations in the Task 176 host.
+      default:
+        return RF_INVALID_ABI;
+    }
+  }
+
+  WGPUSampler ResolveSampler(const SamplerKey& key) {
+    if (auto it = samplers.find(key); it != samplers.end())
+      return it->second.get();
+    const auto wrap = [](uint32_t mode) {
+      if (mode == 0x2901) return WGPUAddressMode_Repeat;
+      if (mode == 0x8370) return WGPUAddressMode_MirrorRepeat;
+      return WGPUAddressMode_ClampToEdge;
+    };
+    const auto [min, mag, wrap_s, wrap_t] = key;
+    auto d = WGPU_SAMPLER_DESCRIPTOR_INIT;
+    d.minFilter = min == 0x2601 || min == 0x2701 || min == 0x2703
+                      ? WGPUFilterMode_Linear
+                      : WGPUFilterMode_Nearest;
+    d.magFilter =
+        mag == 0x2601 ? WGPUFilterMode_Linear : WGPUFilterMode_Nearest;
+    d.mipmapFilter = min == 0x2702 || min == 0x2703
+                         ? WGPUMipmapFilterMode_Linear
+                         : WGPUMipmapFilterMode_Nearest;
+    d.addressModeU = wrap(wrap_s);
+    d.addressModeV = wrap(wrap_t);
+    RF_COUNT(sampler_allocations, 1);
+    return samplers
+        .emplace(key, Sampler(gpu.procs().deviceCreateSampler(gpu.device(), &d)))
+        .first->second.get();
+  }
+  const Image& ResolveSampleImage(const SampleInput& sample) {
+    if (sample.images.empty()) {
+      auto& black = black_textures[sample.layers == 6 ? 1 : 0];
+      if (!black.texture) {
+        black = MakeImage(1, 1, WGPUTextureFormat_RGBA8Unorm, sample.layers);
+        constexpr std::array<uint8_t, 4> rgba{0, 0, 0, 255};
+        for (uint32_t layer = 0; layer < sample.layers; ++layer)
+          UploadTexture(black, {rgba.data(), rgba.size()}, 1, 1, 0, 0, layer);
+      }
+      return black;
+    }
+    const auto& first_key = sample.images.front();
+    const auto& first = images.at(first_key);
+    if (sample.layers == 1 && sample.levels == 1) return first;
+    const auto cached = image_chains.find(first_key);
+    if (cached != image_chains.end() &&
+        cached->second.versions == sample.images)
+      return cached->second.image;
+    auto texture = MakeImage(first.width, first.height, first.format,
+                             sample.layers, sample.levels);
+    for (size_t i = 0; i < sample.images.size(); ++i) {
+      const auto level = uint32_t(i / sample.layers);
+      const auto layer = uint32_t(i % sample.layers);
+      const auto& image = images.at(sample.images[i]);
+      if (image.width != std::max(1u, first.width >> level) ||
+          image.height != std::max(1u, first.height >> level) ||
+          image.format != first.format)
+        throw std::runtime_error("invalid native sampled texture dimensions");
+      CopyImage(image, texture, level, layer);
+    }
+    if (cached != image_chains.end()) {
+      auto& old = cached->second.image;
+      RetireTexture(std::move(old.texture), old.bytes);
+      image_chains.erase(cached);
+    }
+    return image_chains
+        .emplace(first_key, ImageChain{sample.images, std::move(texture)})
+        .first->second.image;
+  }
+  WGPUTextureView SampledView(WGPUTexture texture, bool cube) {
+    auto& cache = cube ? views_cube : views_2d;
+    if (auto found = cache.find(texture); found != cache.end())
+      return found->second.get();
+    if (cube) {
+      RF_COUNT(sampled_cube_views, 1);
+    } else {
+      RF_COUNT(sampled_2d_views, 1);
+    }
+    return cache
+        .emplace(texture, MakeView(texture, cube ? WGPUTextureViewDimension_Cube
+                                                 : WGPUTextureViewDimension_2D))
+        .first->second.get();
+  }
+  SampledLayout& Resources(Program& p, uint32_t unfilterable) {
+    auto [it, created] = p.layouts.try_emplace(unfilterable);
+    auto& resources = it->second;
+    if (!created) return resources;
+    if (!p.meta.sampled.empty()) {
+      std::vector<WGPUBindGroupLayoutEntry> entries;
+      entries.reserve(2 * p.meta.sampled.size());
+      for (size_t i = 0; i < p.meta.sampled.size(); ++i) {
+        const auto& reflect = p.meta.sampled[i];
+        auto smp = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+        smp.binding = reflect.sampler_binding;
+        smp.visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
+        const bool is_float = (unfilterable & (1u << i)) != 0;
+        smp.sampler.type = is_float ? WGPUSamplerBindingType_NonFiltering
+                                    : WGPUSamplerBindingType_Filtering;
+        auto tex = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+        tex.binding = reflect.texture_binding;
+        tex.visibility = smp.visibility;
+        tex.texture.sampleType = is_float ? WGPUTextureSampleType_UnfilterableFloat
+                                          : WGPUTextureSampleType_Float;
+        tex.texture.viewDimension = reflect.type == 0x8b60
+                                        ? WGPUTextureViewDimension_Cube
+                                        : WGPUTextureViewDimension_2D;
+        entries.push_back(smp);
+        entries.push_back(tex);
+      }
+      resources.group = Layout(entries);
+    }
+    auto pipeline_layout = [&](const GroupLayout& uniform) {
+      const WGPUBindGroupLayout layouts[] = {
+          uniform.get(),
+          resources.group ? resources.group.get() : empty_layout.get(),
+          driver_layout.get()};
+      return MakePipelineLayout(layouts);
+    };
+    resources.ordinary = pipeline_layout(p.ordinary_group);
+    if (p.run_group) resources.run = pipeline_layout(p.run_group);
+    return resources;
+  }
+  void CaptureSamples(const RfDrawPlan& draw) {
+    if (draw.sampled_previous) return;
+    ResetSampledResult();
+    last_sampled.resize(draw.sampled_count);
+    for (size_t i = 0; i < draw.sampled_count; ++i) {
+      const auto& in = draw.sampled[i];
+      auto& out = last_sampled[i];
+      out.layers = in.cube ? 6 : 1;
+      out.levels = in.levels;
+      out.parameters = {in.min_filter, in.mag_filter, in.wrap_s, in.wrap_t};
+      if (in.image_count != size_t(out.layers) * out.levels ||
+          out.levels > 32)
+        throw std::runtime_error("invalid native sampled texture chain");
+      out.images.clear();
+      out.images.reserve(in.image_count);
+      for (size_t j = 0; j < in.image_count; ++j)
+        out.images.push_back(Key(in.images[j]));
+    }
+  }
+  void RememberSampled(const Program& p, uint32_t mask, WGPUBindGroup group) {
+    gpu.procs().bindGroupAddRef(group);
+    previous_sampled_group.reset(group);
+    previous_sampled_program = &p;
+    previous_sampled_mask = mask;
+  }
+  std::pair<WGPUBindGroup, uint32_t> ResolveSamples(Program& p) {
+    if (last_sampled.size() != p.meta.sampled.size())
+      throw std::runtime_error("native sampler reflection and draw disagree");
+    if (last_sampled.empty()) return {empty_group.get(), 0};
+    if (previous_sampled_program == &p && previous_sampled_group) {
+      RF_COUNT(sampled_group_last_hits, 1);
+      return {previous_sampled_group.get(), previous_sampled_mask};
+    }
+    // WebGL compiler limits active sampled textures to 8; leave room for
+    // future layouts without adding per-draw allocation.
+    std::array<SampleElementKey, 32> resolved;
+    uint32_t unfilterable = 0;
+    for (size_t i = 0; i < last_sampled.size(); ++i) {
+      const auto& binding = last_sampled[i];
+      if ((binding.layers == 6) != (p.meta.sampled[i].type == 0x8b60))
+        throw std::runtime_error("native sampler texture dimension mismatch");
+      const auto& image = ResolveSampleImage(binding);
+      if (image.format == WGPUTextureFormat_RGBA32Float &&
+          !gpu.float32_filterable())
+        unfilterable |= 1u << i;
+      resolved[i] = {image.texture.get(), ResolveSampler(binding.parameters)};
+    }
+    const auto layout = Resources(p, unfilterable).group.get();
+    const auto end = resolved.begin() + last_sampled.size();
+    const auto matches = [&](const SampledGroup& entry) {
+      return entry.layout == layout &&
+             std::equal(resolved.begin(), end, entry.elements.begin(),
+                        entry.elements.end());
+    };
+    auto found = std::find_if(sampled_groups.begin(), sampled_groups.end(),
+                              matches);
+    if (found == sampled_groups.end()) {
+      std::array<WGPUBindGroupEntry, 64> entries;
+      for (size_t i = 0; i < last_sampled.size(); ++i) {
+        const auto& reflect = p.meta.sampled[i];
+        auto sampler = WGPU_BIND_GROUP_ENTRY_INIT;
+        sampler.binding = reflect.sampler_binding;
+        sampler.sampler = resolved[i].sampler;
+        auto texture = WGPU_BIND_GROUP_ENTRY_INIT;
+        texture.binding = reflect.texture_binding;
+        texture.textureView =
+            SampledView(resolved[i].texture, reflect.type == 0x8b60);
+        entries[i * 2] = sampler;
+        entries[i * 2 + 1] = texture;
+      }
+      if (sampled_groups.size() == kSampledGroupCapacity) {
+        const auto evicted = sampled_groups.back().group.get();
+        if (active_sampled == evicted) active_sampled = nullptr;
+        sampled_groups.pop_back();
+        RF_COUNT(sampled_group_evictions, 1);
+      }
+      sampled_groups.push_front(
+          {layout, {resolved.begin(), end},
+           MakeGroup(layout, {entries.data(), 2 * last_sampled.size()})});
+      RF_COUNT(sampled_group_allocations, 1);
+    } else if (found == sampled_groups.begin()) {
+      RF_COUNT(sampled_group_last_hits, 1);
+    } else {
+      RF_COUNT(sampled_group_lru_hits, 1);
+      sampled_groups.splice(sampled_groups.begin(), sampled_groups, found);
+    }
+    const auto group = sampled_groups.front().group.get();
+    RememberSampled(p, unfilterable, group);
+    return {group, unfilterable};
+  }
+
   void Install(uint32_t id, Executable executable) {
     Program p;
     p.meta = std::move(executable);
+    if (p.meta.sampled.size() > 32)
+      throw std::runtime_error("too many native sampled texture elements");
     p.vertex = MakeShader(p.meta.vertex);
     p.fragment = MakeShader(p.meta.fragment);
     auto layout = [&](bool run) {
@@ -537,18 +1215,12 @@ struct Host::State {
           LayoutEntry(0, WGPUShaderStage_Vertex,
                       run ? WGPUBufferBindingType_ReadOnlyStorage
                           : WGPUBufferBindingType_Uniform,
-                      !run, std::max(16u, p.meta.v_bytes)),
+                      true, std::max(16u, p.meta.v_bytes)),
           LayoutEntry(1, WGPUShaderStage_Fragment,
                       WGPUBufferBindingType_Uniform, true, p.meta.f_bytes)};
       return Layout({entries.data(), p.meta.f_bytes ? 2u : 1u});
     };
-    auto pipeline_layout = [&](const GroupLayout& group) {
-      const WGPUBindGroupLayout layouts[] = {group.get(), empty_layout.get(),
-                                             driver_layout.get()};
-      return MakePipelineLayout(layouts);
-    };
     p.ordinary_group = layout(false);
-    p.ordinary_layout = pipeline_layout(p.ordinary_group);
     if (!p.meta.run.empty() && p.meta.run_stride == p.meta.v_bytes &&
         p.meta.run_stride >= 16 &&
         p.meta.run_stride <= kPageBytes / kRunCutoff &&
@@ -556,7 +1228,6 @@ struct Host::State {
         policy != RunPolicy::kPending) {
       p.run = MakeShader(p.meta.run);
       p.run_group = layout(true);
-      p.run_layout = pipeline_layout(p.run_group);
     }
     if (!programs.try_emplace(id, std::move(p)).second)
       throw std::runtime_error("duplicate native program artifact");
@@ -677,6 +1348,15 @@ struct Host::State {
     g.elements = d.mode == 2   ? d.count + 1
                  : d.mode == 6 ? (d.count - 2) * 3
                                : d.count;
+    const bool strip = g.topology == WGPUPrimitiveTopology_LineStrip ||
+                       g.topology == WGPUPrimitiveTopology_TriangleStrip;
+    // Exclude WebGPU's reserved strip-restart value; all Uint16 indices are
+    // legal WebGL vertex indices. Uint8 elements always widen to Uint16.
+    const bool wide = d.index_type == 0x1405 ||
+                      (strip && d.index_type != 0x1401 &&
+                       d.vertex_count >= 0x10000);
+    g.index_format =
+        wide ? WGPUIndexFormat_Uint32 : WGPUIndexFormat_Uint16;
     auto hit = FindGeometry(key, g.elements);
     if (hit != geometry.end()) {
       geometry.splice(geometry.begin(), geometry, hit);
@@ -690,19 +1370,34 @@ struct Host::State {
       if (d.index_type == 0x1403) return uint32_t(Load<uint16_t>(p + i * 2));
       return Load<uint32_t>(p + i * 4);
     };
-    std::vector<uint32_t> indices;
-    indices.reserve(g.elements);
+    const size_t element_size = wide ? 4 : 2;
+    const size_t bytes = Align(size_t(g.elements) * element_size, 4);
+    std::vector<uint8_t> indices(bytes);
+    size_t offset = 0;
+    const auto add = [&](uint32_t index) {
+      if (wide) {
+        std::memcpy(indices.data() + offset, &index, sizeof(index));
+      } else {
+        const auto narrow = static_cast<uint16_t>(index);
+        std::memcpy(indices.data() + offset, &narrow, sizeof(narrow));
+      }
+      offset += element_size;
+    };
     if (d.mode == 6) {
       for (uint32_t i = 2; i < d.count; ++i) {
-        indices.push_back(value(0));
-        indices.push_back(value(i - 1));
-        indices.push_back(value(i));
+        add(value(0));
+        add(value(i - 1));
+        add(value(i));
       }
     } else {
-      for (uint32_t i = 0; i < d.count; ++i) indices.push_back(value(i));
-      if (d.mode == 2) indices.push_back(value(0));
+      if (indexed && d.mode != 2 && d.index_type == (wide ? 0x1405 : 0x1403)) {
+        std::memcpy(indices.data(), d.index.bytes.data + d.index_offset,
+                    size_t(d.count) * element_size);
+      } else {
+        for (uint32_t i = 0; i < d.count; ++i) add(value(i));
+        if (d.mode == 2) add(value(0));
+      }
     }
-    const size_t bytes = indices.size() * sizeof(uint32_t);
     auto b = MakeBuffer(bytes, WGPUBufferUsage_Index | WGPUBufferUsage_CopyDst);
     g.index = b.get();
     Write(g.index, 0, indices.data(), bytes);
@@ -760,9 +1455,12 @@ struct Host::State {
     return g;
   }
 
-  std::vector<uint32_t> PipelineKey(const BoundGeometry& g, const RfRaster& r) {
+  std::vector<uint32_t> PipelineKey(const BoundGeometry& g, const RfRaster& r,
+                                    uint32_t sample_mask) {
+    const bool strip = g.topology == WGPUPrimitiveTopology_LineStrip ||
+                       g.topology == WGPUPrimitiveTopology_TriangleStrip;
     std::vector<uint32_t> key{uint32_t(g.topology),
-                              uint32_t(g.index != nullptr),
+                              strip ? uint32_t(g.index_format) : 0u,
                               r.flags & ~RF_SCISSOR,
                               r.color_mask,
                               r.depth_func,
@@ -777,7 +1475,8 @@ struct Host::State {
                               std::bit_cast<uint32_t>(r.polygon_offset_factor),
                               std::bit_cast<uint32_t>(r.polygon_offset_units),
                               uint32_t(bool(depth)),
-                              uint32_t(opaque)};
+                              uint32_t(opaque),
+                              sample_mask};
     for (size_t i = 0; i < g.count; ++i) {
       key.push_back(g.slots[i]);
       key.push_back(g.lanes[i]);
@@ -786,8 +1485,9 @@ struct Host::State {
     return key;
   }
   WGPURenderPipeline GetPipeline(Program& p, const BoundGeometry& g,
-                                 const RfRaster& r, bool run) {
-    auto key = PipelineKey(g, r);
+                                 const RfRaster& r, bool run,
+                                 uint32_t sample_mask, bool create = true) {
+    auto key = PipelineKey(g, r, sample_mask);
     if (run) {
       if (!p.run) return nullptr;
       if (auto found = p.variants.find(key); found != p.variants.end()) {
@@ -798,6 +1498,7 @@ struct Host::State {
           RF_COUNT(run_rejected, 1);
         return found->second->pipeline.get();
       }
+      if (!create) return nullptr;
     } else if (auto found = p.ordinary.find(key); found != p.ordinary.end()) {
       return found->second.get();
     }
@@ -818,12 +1519,18 @@ struct Host::State {
     target.writeMask = r.color_mask & (opaque ? 7 : 15);
     auto blend = WGPU_BLEND_STATE_INIT;
     if (r.flags & RF_BLEND) {
-      blend.color = {BlendOp(r.blend_equation_rgb),
-                     BlendFactor(r.blend_src_rgb, false),
-                     BlendFactor(r.blend_dst_rgb, false)};
-      blend.alpha = {BlendOp(r.blend_equation_alpha),
-                     BlendFactor(r.blend_src_alpha, true),
-                     BlendFactor(r.blend_dst_alpha, true)};
+      const auto component = [](uint32_t equation, uint32_t src, uint32_t dst,
+                                bool alpha) {
+        const auto op = BlendOp(equation);
+        if (op == WGPUBlendOperation_Min || op == WGPUBlendOperation_Max)
+          return WGPUBlendComponent{op, WGPUBlendFactor_One, WGPUBlendFactor_One};
+        return WGPUBlendComponent{op, BlendFactor(src, alpha),
+                                  BlendFactor(dst, alpha)};
+      };
+      blend.color = component(r.blend_equation_rgb, r.blend_src_rgb,
+                              r.blend_dst_rgb, false);
+      blend.alpha = component(r.blend_equation_alpha, r.blend_src_alpha,
+                              r.blend_dst_alpha, true);
       target.blend = &blend;
     }
     auto fragment = WGPU_FRAGMENT_STATE_INIT;
@@ -832,7 +1539,7 @@ struct Host::State {
     fragment.targetCount = 1;
     fragment.targets = &target;
     auto dp = WGPU_DEPTH_STENCIL_STATE_INIT;
-    dp.format = WGPUTextureFormat_Depth24Plus;
+    dp.format = kDepthFormat;
     dp.depthWriteEnabled =
         (r.flags & RF_DEPTH_TEST) && (r.flags & RF_DEPTH_WRITE)
             ? WGPUOptionalBool_True
@@ -840,14 +1547,18 @@ struct Host::State {
     dp.depthCompare = r.flags & RF_DEPTH_TEST ? Compare(r.depth_func)
                                               : WGPUCompareFunction_Always;
     if ((r.flags & RF_POLYGON_OFFSET) &&
+        g.topology != WGPUPrimitiveTopology_LineList &&
+        g.topology != WGPUPrimitiveTopology_LineStrip &&
         std::isfinite(r.polygon_offset_units) &&
         std::isfinite(r.polygon_offset_factor)) {
       dp.depthBias =
-          std::clamp<double>(r.polygon_offset_units, INT32_MIN, INT32_MAX);
+          std::clamp<double>(std::round(r.polygon_offset_units), INT32_MIN,
+                             INT32_MAX);
       dp.depthBiasSlopeScale = r.polygon_offset_factor;
     }
     auto desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    desc.layout = run ? p.run_layout.get() : p.ordinary_layout.get();
+    auto& resources = Resources(p, sample_mask);
+    desc.layout = run ? resources.run.get() : resources.ordinary.get();
     desc.vertex.module = run ? p.run.get() : p.vertex.get();
     desc.vertex.entryPoint = Text(run ? p.meta.run_entry : p.meta.vertex_entry);
     desc.vertex.bufferCount = g.count;
@@ -855,7 +1566,7 @@ struct Host::State {
     desc.primitive.topology = g.topology;
     if (g.index && (g.topology == WGPUPrimitiveTopology_LineStrip ||
                     g.topology == WGPUPrimitiveTopology_TriangleStrip))
-      desc.primitive.stripIndexFormat = WGPUIndexFormat_Uint32;
+      desc.primitive.stripIndexFormat = g.index_format;
     desc.primitive.frontFace =
         r.front_face == 0x901 ? WGPUFrontFace_CW : WGPUFrontFace_CCW;
     if ((r.flags & RF_CULL) && g.topology != WGPUPrimitiveTopology_LineList &&
@@ -955,12 +1666,18 @@ struct Host::State {
   }
   Slot VertexRow(Program& p, RfBytes data) {
     if (data.len <= last_v.size() && &p == last_v_program &&
-        data.len == last_v_len && Same(last_v.data(), data.data, data.len))
+        data.len == last_v_len && Same(last_v.data(), data.data, data.len)) {
+      RF_COUNT(vertex_uniform_reuses, 1);
       return last_v_slot;
-    const std::array<uint8_t, 16> zero{};
+    }
+    std::array<uint8_t, 16> padded{};
+    const auto* upload = data.data;
+    if (data.len < padded.size()) {
+      if (data.len) std::memcpy(padded.data(), data.data, data.len);
+      upload = padded.data();
+    }
     auto slot = Stage(vertices, WGPUBufferUsage_Uniform,
-                      data.len ? data.data : zero.data(),
-                      std::max(zero.size(), data.len),
+                      upload, std::max(padded.size(), data.len),
                       gpu.limits().minUniformBufferOffsetAlignment);
     RF_COUNT(vertex_uniform_bytes, data.len);
     if (data.len <= last_v.size()) {
@@ -973,32 +1690,35 @@ struct Host::State {
     return slot;
   }
   Slot FragmentRow(const PreparedDraw& d) {
-    if (d.fragment.empty()) return {};
+    if (!d.fragment) return {};
     if (d.program == last_f_program && d.f_version != UINT64_MAX &&
-        d.f_version == last_f_version)
+        d.f_version == last_f_version) {
+      RF_COUNT(fragment_uniform_reuses, 1);
       return last_f_slot;
+    }
     last_f_slot =
-        Stage(fragments, WGPUBufferUsage_Uniform, d.fragment.data(),
-              d.fragment.size(), gpu.limits().minUniformBufferOffsetAlignment);
-    RF_COUNT(fragment_uniform_bytes, d.fragment.size());
+        Stage(fragments, WGPUBufferUsage_Uniform, d.fragment->data(),
+              d.fragment->size(), gpu.limits().minUniformBufferOffsetAlignment);
+    RF_COUNT(fragment_uniform_bytes, d.fragment->size());
     last_f_program = d.program;
     last_f_version = d.f_version;
     return last_f_slot;
   }
-  WGPUBindGroup UniformGroup(Program& p, Slot v, Slot f, bool run) {
+  WGPUBindGroup UniformGroup(Program& p, Slot v, Slot f, size_t run_bytes = 0) {
+    const bool run = run_bytes != 0;
     auto& groups = run ? p.run_bindings : p.ordinary_bindings;
-    // A storage chunk gets an exclusive page at offset zero.
-    auto found = groups.find({v.page, f.page});
+    const BindKey key{v.page, f.page, run_bytes};
+    auto found = groups.find(key);
     if (found != groups.end()) return found->second.get();
     auto& stream = run ? storage : vertices;
     auto entries = std::array{
         GroupEntry(0, stream.pages[v.page].gpu.get(),
-                   run ? kPageBytes : std::max(16u, p.meta.v_bytes)),
+                   run ? run_bytes : std::max(16u, p.meta.v_bytes)),
         GroupEntry(1,
                    p.meta.f_bytes ? fragments.pages[f.page].gpu.get() : nullptr,
                    p.meta.f_bytes)};
     return groups
-        .emplace(BindKey{v.page, f.page},
+        .emplace(key,
                  MakeGroup(run ? p.run_group.get() : p.ordinary_group.get(),
                            {entries.data(), p.meta.f_bytes ? 2u : 1u}))
         .first->second.get();
@@ -1021,7 +1741,7 @@ struct Host::State {
   }
   void Bind(const PreparedDraw& d, WGPURenderPipeline pipeline,
             WGPUBindGroup group, std::array<uint32_t, 2> new_offsets,
-            uint32_t count, bool run) {
+            uint32_t count) {
     BeginPass();
     if (active_pipeline != pipeline) {
       gpu.procs().renderPassEncoderSetPipeline(pass.get(), pipeline);
@@ -1054,10 +1774,11 @@ struct Host::State {
       offsets = new_offsets;
       RF_COUNT(slot0_binds, 1);
     }
-    if (!empty_bound) {
-      gpu.procs().renderPassEncoderSetBindGroup(pass.get(), 1,
-                                                empty_group.get(), 0, nullptr);
-      empty_bound = true;
+    if (active_sampled != d.sampled.get()) {
+      gpu.procs().renderPassEncoderSetBindGroup(pass.get(), 1, d.sampled.get(),
+                                                0, nullptr);
+      active_sampled = d.sampled.get();
+      RF_COUNT(slot1_binds, 1);
     }
     if (active_driver != d.driver) {
       gpu.procs().renderPassEncoderSetBindGroup(pass.get(), 2, d.driver, 0,
@@ -1072,14 +1793,16 @@ struct Host::State {
       bound_vertices[i] = d.geometry.buffers[i];
       RF_COUNT(vertex_binds, 1);
     }
-    if (d.geometry.index && bound_index != d.geometry.index) {
+    if (d.geometry.index &&
+        (bound_index != d.geometry.index ||
+         bound_index_format != d.geometry.index_format)) {
       gpu.procs().renderPassEncoderSetIndexBuffer(pass.get(), d.geometry.index,
-                                                  WGPUIndexFormat_Uint32, 0,
+                                                  d.geometry.index_format, 0,
                                                   WGPU_WHOLE_SIZE);
       bound_index = d.geometry.index;
+      bound_index_format = d.geometry.index_format;
       RF_COUNT(index_binds, 1);
     }
-    (void)run;
   }
   void Emit(const PreparedDraw& d, uint32_t instances) {
     if (d.geometry.index)
@@ -1090,24 +1813,23 @@ struct Host::State {
                                         0);
     RF_COUNT(physical_draws, 1);
   }
+  bool UniformPageExhausted(const Stream& stream, size_t bytes) {
+    return stream.index + 1 == kMaxUniformPages &&
+           Align(stream.pages[stream.index].next,
+                 gpu.limits().minUniformBufferOffsetAlignment) +
+                   bytes >
+               kPageBytes;
+  }
   void Encode(const PreparedDraw& d, RfBytes data) {
     // Queue writes are ordered relative to earlier command submissions. Rewind
     // the bounded pages only after submitting the preceding commands.
-    const auto exhausted = [&](const Stream& stream, size_t bytes) {
-      return stream.index + 1 == kMaxUniformPages &&
-             Align(stream.pages[stream.index].next,
-                   gpu.limits().minUniformBufferOffsetAlignment) +
-                     bytes >
-                 kPageBytes;
-    };
-    if (exhausted(vertices, std::max<size_t>(16, data.len)) ||
-        exhausted(fragments, d.fragment.size()))
+    if (UniformPageExhausted(vertices, std::max<size_t>(16, data.len)) ||
+        (d.fragment && UniformPageExhausted(fragments, d.fragment->size())))
       FlushEncoded();
     auto f = FragmentRow(d);
     auto v = VertexRow(*d.program, data);
-    auto group = UniformGroup(*d.program, v, f, false);
-    Bind(d, d.pipeline, group, {v.offset, f.offset}, d.fragment.empty() ? 1 : 2,
-         false);
+    auto group = UniformGroup(*d.program, v, f);
+    Bind(d, d.pipeline, group, {v.offset, f.offset}, d.fragment ? 2 : 1);
     Emit(d, 1);
   }
   uint32_t MaxRows(uint32_t stride) const {
@@ -1119,45 +1841,71 @@ struct Host::State {
   void DrainRows() {
     if (!pending || !pending->rows) return;
     auto& p = *pending;
-    if (p.rows >= kRunCutoff && p.draw.variant &&
-        storage.index < kMaxRunPages) {
+    uint32_t emitted = 0;
+    if (p.rows >= kRunCutoff && p.draw.variant && storage.index < kMaxRunPages) {
+      if (p.draw.fragment &&
+          UniformPageExhausted(fragments, p.draw.fragment->size()))
+        FlushEncoded();
       const auto f = FragmentRow(p.draw);
-      auto& stream = storage;
-      if (stream.index < stream.pages.size() && stream.pages[stream.index].end)
-        ++stream.index;
-      if (stream.index < kMaxRunPages) {
-        auto v = Stage(stream, WGPUBufferUsage_Storage, slab.data(),
-                       slab.size(), kPageBytes);
-        auto group = UniformGroup(*p.draw.program, v, f, true);
-        Bind(p.draw, p.draw.variant, group, {f.offset, 0},
-             p.draw.fragment.empty() ? 0 : 1, true);
-        Emit(p.draw, p.rows);
-        RF_COUNT(fused_rows, p.rows);
-        p.rows = 0;
-        slab.clear();
-        return;
+      const auto alignment = gpu.limits().minStorageBufferOffsetAlignment;
+      while (p.rows - emitted >= kRunCutoff && storage.index < kMaxRunPages) {
+        const size_t next = storage.index < storage.pages.size()
+                                ? storage.pages[storage.index].next
+                                : 0;
+        const size_t first = Align(next, alignment);
+        const size_t available = (kPageBytes - first) / p.stride;
+        // When the row-count cap, not bytes, limits a full slab, prefer a
+        // fresh page to fragmenting one dense draw into two GPU commands.
+        // Byte-limited rows still share pages across adjacent templates.
+        if (p.rows - emitted == kRunRows && available < kRunRows &&
+            storage.index + 1 < kMaxRunPages) {
+          ++storage.index;
+          continue;
+        }
+        if (available < kRunCutoff) {
+          ++storage.index;
+          continue;
+        }
+        const uint32_t rows =
+            std::min<uint32_t>(p.rows - emitted, available);
+        const size_t bytes = size_t(rows) * p.stride;
+        auto v = Stage(storage, WGPUBufferUsage_Storage,
+                       slab.data() + size_t(emitted) * p.stride, bytes,
+                       alignment);
+        auto group = UniformGroup(*p.draw.program, v, f, bytes);
+        Bind(p.draw, p.draw.variant, group, {v.offset, f.offset},
+             p.draw.fragment ? 2 : 1);
+        Emit(p.draw, rows);
+        RF_COUNT(fused_rows, rows);
+        emitted += rows;
       }
     }
-    for (uint32_t i = 0; i < p.rows; ++i)
+    // Only emit the suffix that has not entered a certified instanced draw.
+    for (uint32_t i = emitted; i < p.rows; ++i)
       Encode(p.draw, {slab.data() + i * p.stride, p.stride});
     p.rows = 0;
     slab.clear();
   }
   void Break() {
-    if (policy == RunPolicy::kAuto && pending && pending->rows &&
-        !storage.index) {
-      if (pending->rows < kRunCutoff) {
-        if (++short_runs >= kRunCutoff) {
-          short_runs = 0;
-          backoff = 64;
-        }
-      } else {
+    const auto* anchor = pending ? &pending->draw
+                        : ordinary_template ? &*ordinary_template
+                                            : nullptr;
+    if (policy == RunPolicy::kAuto && anchor && anchor->run_candidate) {
+      if (anchor_rows >= kRunCutoff) {
         short_runs = 0;
+        next_backoff = kFirstRunBackoff;
+      } else if (!backoff) {
+        if (++short_runs == kRunCutoff) {
+          short_runs = 0;
+          backoff = next_backoff;
+          next_backoff = std::min(next_backoff * 2, kMaxRunBackoff);
+        }
       }
     }
     DrainRows();
     pending.reset();
     ordinary_template.reset();
+    anchor_rows = retry_run_at = 0;
   }
   void Append(RfBytes row) {
     if (pending->rows == MaxRows(pending->stride)) DrainRows();
@@ -1167,6 +1915,8 @@ struct Host::State {
 
   uint32_t Draw(const RfDrawPlan& d) {
     Break();
+    if (!d.target.is_default) return RF_UNSUPPORTED;
+    CaptureSamples(d);
     const bool line = d.mode >= 1 && d.mode <= 3;
     if (d.mode == 0 || (d.raster.flags & (RF_STENCIL | RF_DEPTH_CLAMP)))
       return RF_UNSUPPORTED;
@@ -1180,12 +1930,7 @@ struct Host::State {
         int64_t(r.viewport[0]) + r.viewport[2] <= 0 ||
         int64_t(r.viewport[1]) + r.viewport[3] <= 0)
       return RF_OK;
-    // WebGPU needs an increasing depth range. Divergent transforms are not
-    // silently clamped into a different result.
-    if (r.depth_range[0] > r.depth_range[1] || r.viewport[0] < 0 ||
-        r.viewport[1] < 0 ||
-        int64_t(r.viewport[0]) + r.viewport[2] > d.target.width ||
-        int64_t(r.viewport[1]) + r.viewport[3] > d.target.height)
+    if (r.depth_range[0] > r.depth_range[1])
       return RF_UNSUPPORTED;
     auto program = programs.find(d.artifact);
     if (program == programs.end()) return RF_INVALID_ABI;
@@ -1199,24 +1944,49 @@ struct Host::State {
     plan.count = d.count;
     plan.f_version = d.fragment_version;
     if (p.meta.f_bytes) {
-      if (d.fragment.len < p.meta.f_bytes) return RF_INVALID_ABI;
-      plan.fragment.assign(d.fragment.data, d.fragment.data + p.meta.f_bytes);
+      if (d.fragment_adjacent && previous_f_program == &p &&
+          previous_f_version == plan.f_version && previous_f_payload) {
+        plan.fragment = previous_f_payload;
+      } else {
+        if (d.fragment.len < p.meta.f_bytes) return RF_INVALID_ABI;
+        plan.fragment = std::make_shared<std::vector<uint8_t>>(
+            d.fragment.data, d.fragment.data + p.meta.f_bytes);
+        previous_f_program = &p;
+        previous_f_version = plan.f_version;
+        previous_f_payload = plan.fragment;
+      }
     }
-    plan.pipeline = GetPipeline(p, plan.geometry, r, false);
+    const auto [sampled, sample_mask] = ResolveSamples(p);
+    gpu.procs().bindGroupAddRef(sampled);
+    plan.sampled.reset(sampled);
+    plan.pipeline = GetPipeline(p, plan.geometry, r, false, sample_mask);
     plan.driver = Driver(r, p.meta.driver_bytes);
+    plan.sample_mask = sample_mask;
     const bool suppressed = backoff != 0;
     if (suppressed) --backoff;
-    if (!suppressed && d.mode == 4 && d.vertex.len &&
-        d.vertex.len == p.meta.run_stride) {
+    if (d.mode == 4 && d.vertex.len && d.vertex.len == p.meta.run_stride &&
+        MaxRows(d.vertex.len) >= kRunCutoff) {
       if (policy == RunPolicy::kRejected) RF_COUNT(run_rejected, 1);
       if (policy == RunPolicy::kPending) RF_COUNT(run_pending, 1);
-      if (policy == RunPolicy::kReady ||
-          (policy == RunPolicy::kAuto && prior_draws >= kRunWindow))
-        plan.variant = GetPipeline(p, plan.geometry, r, true);
+      plan.run_candidate = p.run &&
+          (policy == RunPolicy::kReady ||
+           (policy == RunPolicy::kAuto && prior_draws >= kRunWindow));
+      if (plan.run_candidate) {
+        if (suppressed) {
+          RF_COUNT(run_suppressed, 1);
+        } else {
+          // Only request a new automatic variant once a repeated geometry
+          // streak is proved. The ready override requests immediately.
+          plan.variant = GetPipeline(p, plan.geometry, r, true, sample_mask,
+                                     policy == RunPolicy::kReady);
+        }
+      }
     }
+    anchor_rows = 1;
+    retry_run_at = kRunCutoff;
     ++frame_draws;
     RF_COUNT(logical_draws, 1);
-    if (plan.variant && MaxRows(d.vertex.len) >= kRunCutoff) {
+    if (plan.variant) {
       pending.emplace(
           PendingRun{std::move(plan), static_cast<uint32_t>(d.vertex.len), 0});
       Append(d.vertex);
@@ -1229,11 +1999,33 @@ struct Host::State {
   uint32_t Repeat(RfBytes vertex) {
     if (!pending && !ordinary_template) return RF_UNSUPPORTED;
     ++frame_draws;
+    ++anchor_rows;
     RF_COUNT(logical_draws, 1);
+    if (backoff) --backoff;
     if (pending) {
       if (vertex.len != pending->stride) return RF_INVALID_ABI;
       Append(vertex);
     } else {
+      auto& plan = *ordinary_template;
+      if (plan.run_candidate && anchor_rows == retry_run_at) {
+        // A proven streak overrides heuristic backoff. Keep the already
+        // encoded prefix ordinary and move only this row and later rows.
+        backoff = short_runs = 0;
+        next_backoff = kFirstRunBackoff;
+        auto variant = GetPipeline(*plan.program, plan.geometry, plan.raster,
+                                   true, plan.sample_mask);
+        if (variant) {
+          plan.variant = variant;
+          pending.emplace(PendingRun{std::move(plan),
+                                     static_cast<uint32_t>(vertex.len), 0});
+          ordinary_template.reset();
+          Append(vertex);
+          RF_COUNT(run_promoted, 1);
+          return RF_OK;
+        }
+        // Do not poll a pending or rejected variant per fish.
+        retry_run_at += std::min(retry_run_at, kMaxRunBackoff);
+      }
       Encode(*ordinary_template, vertex);
     }
     return RF_OK;
@@ -1260,7 +2052,7 @@ struct Host::State {
       fragment.targetCount = 1;
       fragment.targets = &target;
       auto dp = WGPU_DEPTH_STENCIL_STATE_INIT;
-      dp.format = WGPUTextureFormat_Depth24Plus;
+      dp.format = kDepthFormat;
       dp.depthWriteEnabled =
           write_depth ? WGPUOptionalBool_True : WGPUOptionalBool_False;
       dp.depthCompare = WGPUCompareFunction_Always;
@@ -1308,7 +2100,7 @@ struct Host::State {
     active_pipeline = nullptr;
     active_uniform = nullptr;
     active_driver = nullptr;
-    empty_bound = false;
+    active_sampled = nullptr;
   }
 
   void Clear(const RfClearPlan& c) {
@@ -1340,7 +2132,10 @@ struct Host::State {
     stream.Rewind();
   }
   void FlushEncoded() {
-    if (!encoder) return;
+    if (!encoder) {
+      Submit();  // Retirements can follow an already-submitted draw.
+      return;
+    }
     EndPass();
     FlushStream(vertices, &Stats::uniform_upload_bytes);
     FlushStream(fragments, &Stats::uniform_upload_bytes);
@@ -1351,15 +2146,23 @@ struct Host::State {
   }
   void Flush() {
     Break();
-    if (!encoder) return;
+    const bool had_draws = frame_draws != 0 || encoder;
     FlushEncoded();
-    prior_draws = std::exchange(frame_draws, 0);
+    if (had_draws) {
+      prior_draws = std::exchange(frame_draws, 0);
+      short_runs = backoff = 0;
+      next_backoff = kFirstRunBackoff;
+    }
   }
   uint32_t Barrier(uint32_t reason) {
     if (reason == RF_DISCARD) {
       pending.reset();
       ordinary_template.reset();
       slab.clear();
+      ResetSampledResult();
+      last_sampled.clear();
+      previous_f_payload.reset();
+      previous_f_program = nullptr;
       return RF_OK;
     }
     if (reason == RF_BREAK) Break();
@@ -1452,7 +2255,7 @@ void Host::Release(uint32_t id) {
 }
 
 RfExecutorV1 Host::Executor() {
-  return {1,
+  return {rf_native_abi_version(),
           sizeof(RfExecutorV1),
           state_.get(),
           [](void* h, const RfDrawPlan* plan) -> RfStatus {
@@ -1481,6 +2284,10 @@ RfExecutorV1 Host::Executor() {
               s.Read(*plan, data, len);
               return RF_OK;
             });
+          },
+          [](void* h, const RfResourceOp* op) -> RfStatus {
+            auto& s = *static_cast<State*>(h);
+            return s.Guard([&] { return s.Resource(*op); });
           }};
 }
 }  // namespace refral

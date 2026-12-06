@@ -344,6 +344,9 @@ impl ContextCore {
                     [x, y, z].map(|word| u32::from_le_bytes(*word)),
                 )
             }
+            (UniformSetter::FloatList(UniformWidth::Three), UniformInput::Floats([x, y, z])) => {
+                self.try_uniform_fixed::<3, 12>(location, [x, y, z].map(|value| value.to_bits()))
+            }
             _ => false,
         };
         if written {

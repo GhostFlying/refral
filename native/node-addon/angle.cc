@@ -3,11 +3,15 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <EGL/eglext_angle.h>
+#define GL_GLEXT_PROTOTYPES 1
 #include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
+#include <GLES2/gl2ext_angle.h>
 #include <node.h>
 #include <v8.h>
 
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -39,9 +43,19 @@ struct Procs {
   PROC(glGetString);
   PROC(glGetError);
   PROC(glGetIntegerv);
+  PROC(glGetBooleanv);
+  PROC(glGetFloatv);
+  PROC(glRequestExtensionANGLE);
   PROC(glGenTextures);
+  PROC(glDeleteTextures);
+  PROC(glActiveTexture);
   PROC(glBindTexture);
   PROC(glTexImage2D);
+  PROC(glTexImage2DRobustANGLE);
+  PROC(glTexSubImage2DRobustANGLE);
+  PROC(glTexParameteri);
+  PROC(glGenerateMipmap);
+  PROC(glPixelStorei);
   PROC(glGenFramebuffers);
   PROC(glBindFramebuffer);
   PROC(glFramebufferTexture2D);
@@ -65,6 +79,8 @@ struct Procs {
   PROC(glGetAttribLocation);
   PROC(glBindAttribLocation);
   PROC(glGetUniformLocation);
+  PROC(glGetActiveAttrib);
+  PROC(glGetActiveUniform);
   PROC(glDeleteProgram);
   PROC(glGenBuffers);
   PROC(glDeleteBuffers);
@@ -75,11 +91,30 @@ struct Procs {
   PROC(glDisableVertexAttribArray);
   PROC(glVertexAttribPointer);
   PROC(glUniform1f);
+  PROC(glUniform1i);
+  PROC(glUniform3f);
   PROC(glUniform3fv);
+  PROC(glUniform4fv);
+  PROC(glUniformMatrix4fv);
   PROC(glDrawArrays);
   PROC(glDrawElements);
   PROC(glClearColor);
+  PROC(glClearDepthf);
   PROC(glClear);
+  PROC(glEnable);
+  PROC(glDisable);
+  PROC(glDepthMask);
+  PROC(glDepthFunc);
+  PROC(glDepthRangef);
+  PROC(glBlendFunc);
+  PROC(glBlendFuncSeparate);
+  PROC(glBlendEquation);
+  PROC(glBlendEquationSeparate);
+  PROC(glBlendColor);
+  PROC(glCullFace);
+  PROC(glFrontFace);
+  PROC(glColorMask);
+  PROC(glScissor);
   PROC(glViewport);
   PROC(glFlush);
   PROC(glFinish);
@@ -105,14 +140,32 @@ struct Angle {
   EGLContext context = EGL_NO_CONTEXT;
   bool initialized = false;
   bool audit;
+  bool alpha, has_depth;
+  std::unordered_set<std::string> extensions, requestable;
   GLuint target = 0, color = 0, depth = 0;
   uint32_t width, height;
   uint64_t draws = 0;
   std::string renderer;
   Global<Object> js;
 
-  Angle(Environment& e, uint32_t w, uint32_t h, bool audit)
-      : env(e), gl(*e.gl), audit(audit), width(w), height(h) {}
+  Angle(Environment& e, uint32_t w, uint32_t h, bool audit,
+        bool alpha, bool depth)
+      : env(e), gl(*e.gl), audit(audit), alpha(alpha), has_depth(depth),
+        width(w), height(h) {}
+  std::unordered_set<std::string> Extensions(GLenum pname) {
+    const auto* value = reinterpret_cast<const char*>(gl.glGetString(pname));
+    std::istringstream words(value ? value : "");
+    std::unordered_set<std::string> result;
+    for (std::string extension; words >> extension;) result.insert(extension);
+    return result;
+  }
+  bool EnableExtension(const char* extension) {
+    if (extensions.contains(extension)) return true;
+    if (!requestable.contains(extension)) return false;
+    gl.glRequestExtensionANGLE(extension);
+    extensions = Extensions(GL_EXTENSIONS);
+    return extensions.contains(extension);
+  }
   void Init() {
     const auto& table = refral::NativeProcs();
     const EGLAttrib attrs[] = {EGL_PLATFORM_ANGLE_TYPE_ANGLE,
@@ -159,6 +212,11 @@ struct Angle {
     if (!name || std::string(name).find("WebGPU") == std::string::npos)
       throw std::runtime_error("ANGLE did not select Dawn");
     renderer = device.name() + " / " + name;
+    extensions = Extensions(GL_EXTENSIONS);
+    if (extensions.contains("GL_ANGLE_request_extension"))
+      requestable = Extensions(GL_REQUESTABLE_EXTENSIONS_ANGLE);
+    if (!EnableExtension("GL_ANGLE_robust_client_memory"))
+      throw std::runtime_error("ANGLE control needs robust client-memory texture uploads");
 
     gl.glGenTextures(1, &color);
     gl.glBindTexture(GL_TEXTURE_2D, color);
@@ -168,18 +226,24 @@ struct Angle {
     gl.glBindFramebuffer(GL_FRAMEBUFFER, target);
     gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                               GL_TEXTURE_2D, color, 0);
-    gl.glGenRenderbuffers(1, &depth);
-    gl.glBindRenderbuffer(GL_RENDERBUFFER, depth);
-    gl.glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, width,
-                             height);
-    gl.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
-                                 GL_RENDERBUFFER, depth);
+    if (has_depth) {
+      gl.glGenRenderbuffers(1, &depth);
+      gl.glBindRenderbuffer(GL_RENDERBUFFER, depth);
+      const auto format = EnableExtension("GL_OES_depth24") ?
+          GL_DEPTH_COMPONENT24_OES : GL_DEPTH_COMPONENT16;
+      gl.glRenderbufferStorage(GL_RENDERBUFFER, format, width, height);
+      gl.glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                                   GL_RENDERBUFFER, depth);
+    }
     if (gl.glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
       throw std::runtime_error("ANGLE/Dawn default target incomplete");
     gl.glBindTexture(GL_TEXTURE_2D, 0);
     gl.glBindRenderbuffer(GL_RENDERBUFFER, 0);
     gl.glViewport(0, 0, width, height);
+    gl.glClearColor(0, 0, 0, alpha ? 0 : 1);
     gl.glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    gl.glClearColor(0, 0, 0, 0);
+    if (!alpha) gl.glColorMask(true, true, true, false);
     if (gl.glGetError() != GL_NO_ERROR)
       throw std::runtime_error("ANGLE/Dawn target initialization error");
   }
@@ -264,11 +328,42 @@ enum Op {
   kDisableArray,
   kAttribPointer,
   kUniform1f,
+  kUniform1i,
+  kUniform3f,
   kUniform3fv,
+  kUniform4fv,
+  kUniformMatrix4fv,
+  kCreateTexture,
+  kDeleteTexture,
+  kBindTexture,
+  kActiveTexture,
+  kTexImage2D,
+  kTexSubImage2D,
+  kTexParameteri,
+  kGenerateMipmap,
+  kPixelStorei,
+  kGetActiveAttrib,
+  kGetActiveUniform,
+  kCheckExtension,
   kDrawArrays,
   kDrawElements,
   kClearColor,
+  kClearDepth,
   kClear,
+  kEnable,
+  kDisable,
+  kDepthMask,
+  kDepthFunc,
+  kDepthRange,
+  kBlendFunc,
+  kBlendFuncSeparate,
+  kBlendEquation,
+  kBlendEquationSeparate,
+  kBlendColor,
+  kCullFace,
+  kFrontFace,
+  kColorMask,
+  kScissor,
   kViewport,
   kFlush,
   kFinish,
@@ -310,6 +405,7 @@ void Dispatch(const Call& args) {
         throw std::invalid_argument("expected ANGLE buffer view");
       return args[j].As<ArrayBufferView>();
     };
+    auto flag = [&](int j) { return args[j]->BooleanValue(i); };
     auto value = args.GetReturnValue();
     switch (op) {
       case kCreateShader:
@@ -435,16 +531,121 @@ void Dispatch(const Call& args) {
       case kUniform1f:
         if (!args[0]->IsNullOrUndefined()) gl.glUniform1f(num(0), num(1));
         break;
-      case kUniform3fv: {
-        auto view = buffer(1);
-        if (!args[1]->IsFloat32Array() || view->ByteLength() % 12)
-          throw std::invalid_argument("bad ANGLE vec3 data");
+      case kUniform1i:
+        if (!args[0]->IsNullOrUndefined()) gl.glUniform1i(num(0), num(1));
+        break;
+      case kUniform3f:
+        if (!args[0]->IsNullOrUndefined())
+          gl.glUniform3f(num(0), num(1), num(2), num(3));
+        break;
+      case kUniform3fv:
+      case kUniform4fv:
+      case kUniformMatrix4fv: {
+        const int j = op == kUniformMatrix4fv ? 2 : 1;
+        const size_t stride = op == kUniform3fv ? 12 : op == kUniform4fv ? 16 : 64;
+        auto view = buffer(j);
+        if (!args[j]->IsFloat32Array() || view->ByteLength() % stride)
+          throw std::invalid_argument("invalid ANGLE float uniform data");
         auto storage = view->Buffer()->GetBackingStore();
-        if (!args[0]->IsNullOrUndefined() && view->ByteLength())
-          gl.glUniform3fv(num(0), view->ByteLength() / 12,
-                          reinterpret_cast<const float*>(
-                              static_cast<const uint8_t*>(storage->Data()) +
-                              view->ByteOffset()));
+        if (!args[0]->IsNullOrUndefined() && view->ByteLength()) {
+          const auto* data = reinterpret_cast<const float*>(
+              static_cast<const uint8_t*>(storage->Data()) + view->ByteOffset());
+          const auto count = view->ByteLength() / stride;
+          if (op == kUniform3fv) gl.glUniform3fv(num(0), count, data);
+          else if (op == kUniform4fv) gl.glUniform4fv(num(0), count, data);
+          else gl.glUniformMatrix4fv(num(0), count, flag(1), data);
+        }
+        break;
+      }
+      case kCreateTexture: {
+        GLuint id = 0;
+        gl.glGenTextures(1, &id);
+        value.Set(id);
+        break;
+      }
+      case kDeleteTexture: {
+        GLuint id = name(0);
+        gl.glDeleteTextures(1, &id);
+        break;
+      }
+      case kBindTexture:
+        gl.glBindTexture(num(0), name(1));
+        break;
+      case kActiveTexture:
+        gl.glActiveTexture(num(0));
+        break;
+      case kTexImage2D:
+      case kTexSubImage2D: {
+        std::shared_ptr<BackingStore> storage;
+        const uint8_t* data = nullptr;
+        size_t bytes = 0;
+        if (!args[8]->IsNullOrUndefined()) {
+          const auto view = buffer(8);
+          storage = view->Buffer()->GetBackingStore();
+          bytes = view->ByteLength();
+          if (bytes > INT32_MAX || view->Buffer()->WasDetached() ||
+              storage->IsShared() || storage->IsResizableByUserJavaScript())
+            throw std::invalid_argument("invalid ANGLE pixel storage");
+          // A zero-length source is still a non-null client upload.
+          static constexpr uint8_t kEmpty = 0;
+          data = bytes ? static_cast<const uint8_t*>(storage->Data()) +
+                             view->ByteOffset() : &kEmpty;
+        }
+        if (op == kTexImage2D)
+          gl.glTexImage2DRobustANGLE(num(0), num(1), num(2), num(3), num(4),
+                                    num(5), num(6), num(7), bytes, data);
+        else
+          gl.glTexSubImage2DRobustANGLE(num(0), num(1), num(2), num(3), num(4),
+                                       num(5), num(6), num(7), bytes, data);
+        break;
+      }
+      case kTexParameteri:
+        gl.glTexParameteri(num(0), num(1), num(2));
+        break;
+      case kGenerateMipmap:
+        gl.glGenerateMipmap(num(0));
+        break;
+      case kPixelStorei:
+        gl.glPixelStorei(num(0), num(1));
+        break;
+      case kGetActiveAttrib:
+      case kGetActiveUniform: {
+        const auto program = name(0);
+        GLint capacity = 0, size = 0;
+        GLenum type = 0;
+        GLsizei length = 0;
+        gl.glGetProgramiv(program, op == kGetActiveAttrib ?
+            GL_ACTIVE_ATTRIBUTE_MAX_LENGTH : GL_ACTIVE_UNIFORM_MAX_LENGTH, &capacity);
+        std::string field(capacity > 0 ? capacity : 1, '\0');
+        const auto get = op == kGetActiveAttrib ? gl.glGetActiveAttrib : gl.glGetActiveUniform;
+        get(program, num(1), field.size(), &length, &size, &type, field.data());
+        if (!length) value.SetNull();
+        else {
+          auto result = Object::New(i);
+          const auto ctx = i->GetCurrentContext();
+          if (!result->CreateDataProperty(ctx, Text(i, "name"), Text(i, field.data(), length)).FromMaybe(false) ||
+              !result->CreateDataProperty(ctx, Text(i, "size"), Integer::New(i, size)).FromMaybe(false) ||
+              !result->CreateDataProperty(ctx, Text(i, "type"), Integer::NewFromUnsigned(i, type)).FromMaybe(false))
+            throw std::runtime_error("ANGLE reflection result failed");
+          value.Set(result);
+        }
+        break;
+      }
+      case kCheckExtension: {
+        const auto name = string(0);
+        bool available = false;
+        if (name == "webgl_depth_texture")
+          available = a->EnableExtension("GL_ANGLE_depth_texture") ||
+                      a->EnableExtension("GL_OES_depth_texture");
+        else if (name == "oes_element_index_uint")
+          available = a->EnableExtension("GL_OES_element_index_uint");
+        else if (name == "ext_blend_minmax")
+          available = a->EnableExtension("GL_EXT_blend_minmax");
+        else if (name == "oes_texture_float")
+          available = a->EnableExtension("GL_OES_texture_float");
+        else if (name == "oes_texture_float_linear")
+          available = a->EnableExtension("GL_OES_texture_float_linear");
+        value.Set(available);
         break;
       }
       case kDrawArrays:
@@ -458,9 +659,24 @@ void Dispatch(const Call& args) {
       case kClearColor:
         gl.glClearColor(num(0), num(1), num(2), num(3));
         break;
+      case kClearDepth: gl.glClearDepthf(num(0)); break;
       case kClear:
         gl.glClear(num(0));
         break;
+      case kEnable: gl.glEnable(num(0)); break;
+      case kDisable: gl.glDisable(num(0)); break;
+      case kDepthMask: gl.glDepthMask(flag(0)); break;
+      case kDepthFunc: gl.glDepthFunc(num(0)); break;
+      case kDepthRange: gl.glDepthRangef(num(0), num(1)); break;
+      case kBlendFunc: gl.glBlendFunc(num(0), num(1)); break;
+      case kBlendFuncSeparate: gl.glBlendFuncSeparate(num(0), num(1), num(2), num(3)); break;
+      case kBlendEquation: gl.glBlendEquation(num(0)); break;
+      case kBlendEquationSeparate: gl.glBlendEquationSeparate(num(0), num(1)); break;
+      case kBlendColor: gl.glBlendColor(num(0), num(1), num(2), num(3)); break;
+      case kCullFace: gl.glCullFace(num(0)); break;
+      case kFrontFace: gl.glFrontFace(num(0)); break;
+      case kColorMask: gl.glColorMask(flag(0), flag(1), flag(2), a->alpha && flag(3)); break;
+      case kScissor: gl.glScissor(num(0), num(1), num(2), num(3)); break;
       case kViewport:
         gl.glViewport(num(0), num(1), num(2), num(3));
         break;
@@ -474,8 +690,7 @@ void Dispatch(const Call& args) {
         value.Set(gl.glGetError());
         break;
       case kGetParameter: {
-        GLint result = 0;
-        auto param = GLenum(num(0));
+        const auto param = GLenum(num(0));
         if (param == GL_VENDOR || param == GL_RENDERER || param == GL_VERSION ||
             param == GL_SHADING_LANGUAGE_VERSION) {
           const auto* s = gl.glGetString(param);
@@ -483,14 +698,39 @@ void Dispatch(const Call& args) {
             value.Set(Text(i, reinterpret_cast<const char*>(s)));
           else
             value.SetNull();
+        } else if (param == GL_DEPTH_WRITEMASK || param == GL_BLEND ||
+                   param == GL_CULL_FACE || param == GL_DEPTH_TEST ||
+                   param == GL_SCISSOR_TEST) {
+          GLboolean result = GL_FALSE;
+          gl.glGetBooleanv(param, &result);
+          value.Set(result != GL_FALSE);
+        } else if (param == GL_COLOR_WRITEMASK) {
+          GLboolean mask[4]{};
+          gl.glGetBooleanv(param, mask);
+          auto result = Array::New(i, 4);
+          for (size_t j = 0; j < 4; ++j)
+            if (!result->CreateDataProperty(i->GetCurrentContext(), j,
+                                            Boolean::New(i, mask[j])).FromMaybe(false))
+              throw std::runtime_error("ANGLE color mask result failed");
+          value.Set(result);
+        } else if (param == GL_DEPTH_RANGE || param == GL_BLEND_COLOR ||
+                   param == GL_COLOR_CLEAR_VALUE) {
+          const size_t count = param == GL_DEPTH_RANGE ? 2 : 4;
+          auto storage = ArrayBuffer::New(i, count * sizeof(GLfloat));
+          gl.glGetFloatv(param, static_cast<GLfloat*>(storage->GetBackingStore()->Data()));
+          value.Set(Float32Array::New(storage, 0, count));
+        } else if (param == GL_VIEWPORT || param == GL_SCISSOR_BOX ||
+                   param == GL_MAX_VIEWPORT_DIMS) {
+          const size_t count = param == GL_MAX_VIEWPORT_DIMS ? 2 : 4;
+          auto storage = ArrayBuffer::New(i, count * sizeof(GLint));
+          gl.glGetIntegerv(param, static_cast<GLint*>(storage->GetBackingStore()->Data()));
+          value.Set(Int32Array::New(storage, 0, count));
         } else {
-          // Provide enough space also for vector-valued GLES state.
           GLint params[16]{};
           if (param == GL_COMPRESSED_TEXTURE_FORMATS)
             throw std::invalid_argument("use a scalar ANGLE parameter");
           gl.glGetIntegerv(param, params);
-          result = params[0];
-          value.Set(result);
+          value.Set(params[0]);
         }
         break;
       }
@@ -502,8 +742,12 @@ void Dispatch(const Call& args) {
           throw std::invalid_argument(
               "ANGLE read region is outside the target");
         auto out = ArrayBuffer::New(i, size_t(w) * h * 4);
+        GLint pack = 4;
+        gl.glGetIntegerv(GL_PACK_ALIGNMENT, &pack);
+        gl.glPixelStorei(GL_PACK_ALIGNMENT, 1);
         gl.glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE,
                         out->GetBackingStore()->Data());
+        gl.glPixelStorei(GL_PACK_ALIGNMENT, pack);
         value.Set(Uint8Array::New(out, 0, size_t(w) * h * 4));
         break;
       }
@@ -558,7 +802,9 @@ void Create(const Call& args) {
     if (!w || !h || w > 8192 || h > 8192)
       throw std::invalid_argument("invalid ANGLE target dimensions");
     if (!env->gl) env->gl = std::make_unique<Procs>();
-    auto angle = std::make_unique<Angle>(*env, w, h, args[2]->BooleanValue(i));
+    auto angle = std::make_unique<Angle>(*env, w, h, args[2]->BooleanValue(i),
+                                        args[3]->IsUndefined() || args[3]->BooleanValue(i),
+                                        args[4]->IsUndefined() || args[4]->BooleanValue(i));
     angle->Init();
     Local<Object> object;
     if (!env->type.Get(i)
@@ -610,11 +856,42 @@ NODE_MODULE_INIT() {
       {"disableVertexAttribArray", kDisableArray},
       {"vertexAttribPointer", kAttribPointer},
       {"uniform1f", kUniform1f},
+      {"uniform1i", kUniform1i},
+      {"uniform3f", kUniform3f},
       {"uniform3fv", kUniform3fv},
+      {"uniform4fv", kUniform4fv},
+      {"uniformMatrix4fv", kUniformMatrix4fv},
+      {"createTexture", kCreateTexture},
+      {"deleteTexture", kDeleteTexture},
+      {"bindTexture", kBindTexture},
+      {"activeTexture", kActiveTexture},
+      {"texImage2D", kTexImage2D},
+      {"texSubImage2D", kTexSubImage2D},
+      {"texParameteri", kTexParameteri},
+      {"generateMipmap", kGenerateMipmap},
+      {"pixelStorei", kPixelStorei},
+      {"getActiveAttrib", kGetActiveAttrib},
+      {"getActiveUniform", kGetActiveUniform},
+      {"enableExtensionForControl", kCheckExtension},
       {"drawArrays", kDrawArrays},
       {"drawElements", kDrawElements},
       {"clearColor", kClearColor},
+      {"clearDepth", kClearDepth},
       {"clear", kClear},
+      {"enable", kEnable},
+      {"disable", kDisable},
+      {"depthMask", kDepthMask},
+      {"depthFunc", kDepthFunc},
+      {"depthRange", kDepthRange},
+      {"blendFunc", kBlendFunc},
+      {"blendFuncSeparate", kBlendFuncSeparate},
+      {"blendEquation", kBlendEquation},
+      {"blendEquationSeparate", kBlendEquationSeparate},
+      {"blendColor", kBlendColor},
+      {"cullFace", kCullFace},
+      {"frontFace", kFrontFace},
+      {"colorMask", kColorMask},
+      {"scissor", kScissor},
       {"viewport", kViewport},
       {"flush", kFlush},
       {"finish", kFinish},

@@ -38,3 +38,15 @@ The acquisition script pins Git revisions and retains the upstream files under i
 ## Native Animometer comparison
 
 The optional Mini benchmark links the local Chromium component build of ANGLE and Dawn. Their source checkouts retain their licenses and third-party notices. The benchmark uses Node 24.14.0 headers and obtains the matching V8 Fast API header from the Node distribution source under its original V8 license. The native build script pins and verifies its SHA-256 and the Chromium, ANGLE and Dawn revisions. The benchmark's isolated Cargo lock records the serde_json graph. [Build and revisions](benchmarks/native-dawn/build.sh)
+
+## Native Node image service
+
+The local native addon links libjpeg-turbo 3.1.0 (revision
+`20ade4dea9589515a69793e447a6c6220b464535`, IJG and BSD-3-Clause) and
+skcms from the same pinned Chromium component build as Dawn. The Chromium
+checkout retains the respective notices under
+`third_party/libjpeg_turbo/LICENSE.md.chromium` and
+`third_party/skia/modules/skcms/LICENSE`. ImageIO supplies EXIF orientation on
+macOS. The PNG path uses the existing pinned pngjs package. None of the native
+components are needed by the package import or the Linux required checks.
+See [Task 176](docs/tasks/176-native-textures-aquarium.md) for decoder verification.

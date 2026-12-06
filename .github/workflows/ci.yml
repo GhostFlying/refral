@@ -55,3 +55,6 @@ jobs:
       - name: Check native Rust semantics
         if: steps.scope.outputs.rust == 'true'
         run: node tools/rust.mjs test
+      - name: Check native C++ and Rust ABI without Dawn
+        if: steps.scope.outputs.rust == 'true'
+        run: node tools/rust.mjs abi

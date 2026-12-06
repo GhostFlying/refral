@@ -22,6 +22,16 @@ interface SourcePixels {
   pixels(): PixelUpload;
 }
 
+/** A runtime may recognize its own branded image objects. The adapter owns
+ * origin/readiness checks. The core still owns GL validation and pixel-store. */
+export type PlatformImageSource = (value: unknown) => {
+  width: number;
+  height: number;
+  valid: boolean;
+  /** Supply straight RGBA8, in sRGB if color conversion is requested. */
+  rgba(convertToSrgb: boolean): Uint8Array;
+} | undefined;
+
 const sourceTypes: SourceType[] = [];
 for (const [kind, prototype, width, height] of [
   ['image-data', typeof ImageData === 'undefined' ? null : ImageData.prototype],
@@ -128,7 +138,7 @@ function inspectSource(value: unknown,
   throw new TypeError('Expected a WebGL TexImageSource.');
 }
 
-export function createDomTextureUploads(core: DrawingCore, captureCanvas: CanvasCapture) {
+export function createDomTextureUploads(core: DrawingCore, captureCanvas: CanvasCapture, platformImage?: PlatformImageSource) {
   let colorSpace: DomTextureCapturePlan['colorSpace'] = 'srgb';
   let extractor: ImageExtractor | null = null;
   let originCanvas: OffscreenCanvas | null = null;
@@ -160,7 +170,17 @@ export function createDomTextureUploads(core: DrawingCore, captureCanvas: Canvas
     get colorSpace() { return colorSpace; },
     set colorSpace(value: DomTextureCapturePlan['colorSpace']) { colorSpace = value; },
     upload(parameters: Omit<DomTextureUploadRequest, 'width' | 'height' | 'sourceValid'>, value: unknown): void {
-      const source = inspectSource(value, extract, captureCanvas, validateCanvasOrigin, unpackPlan);
+      const image = platformImage?.(value);
+      const source: SourcePixels = image ? {
+        width: image.width, height: image.height, valid: image.valid,
+        pixels() {
+          const plan = unpackPlan();
+          const convert = plan.colorSpaceConversion !== GL.NONE;
+          const bytes = image.rgba(convert);
+          return { bytes: convert && plan.colorSpace === 'display-p3' ? convertImageDataColor(bytes, plan.colorSpace) : bytes,
+            viewType: 'Uint8Array', source: 'dom' };
+        },
+      } : inspectSource(value, extract, captureCanvas, validateCanvasOrigin, unpackPlan);
       if (core.isContextLost()) return;
       if (source.valid) source.prepare?.();
       const request: DomTextureUploadRequest = { ...parameters,

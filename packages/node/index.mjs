@@ -2,7 +2,10 @@
 // generated files present. The explicit build bundles the shared TS facade.
 export { NodeCanvas } from './src/canvas.ts';
 export { flipRows } from './src/flip-rows.ts';
+export { decodeNodeImage, makeNodeImageClass } from './src/images.ts';
+export { adaptAngleTextureUploads } from './src/angle-textures.ts';
 export { GL } from '../core-api/src/gl.ts';
+import { inspectNodeImage } from './src/images.ts';
 export const NODE_DAWN_ROUTE = 'node-rust-dawn';
 
 let runtime;
@@ -14,7 +17,7 @@ export async function prepareNodeContextFactory(options) {
       throw new Error('Could not load the Node Refral runtime. Run pnpm native:build.', { cause });
     }
   }
-  return runtime.prepareNodeContextFactory(options);
+  return runtime.prepareNodeContextFactory({ ...options, inspectImage: inspectNodeImage });
 }
 
 export function getNodeTestingHooks(context) {

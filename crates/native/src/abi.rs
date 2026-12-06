@@ -23,6 +23,20 @@ pub const READ_PLAN: u32 = 13;
 pub const BOOL_LIST: u32 = 14;
 pub const PRECISION: u32 = 15;
 pub const BUFFER_SNAPSHOT: u32 = 16;
+pub const PIXELS: u32 = 17;
+pub const PIXEL_DOM: u32 = 4;
+pub const PIXEL_DOM_CONVERTED: u32 = 8;
+
+pub const DEFINE_TEXTURE: u32 = 0;
+pub const UPDATE_TEXTURE: u32 = 1;
+pub const GENERATE_TEXTURE_MIP: u32 = 2;
+pub const COPY_TEXTURE: u32 = 3;
+pub const WRITE_TEXTURE: u32 = 4;
+pub const RETIRE_TEXTURE: u32 = 5;
+pub const RETIRE_RENDERBUFFER: u32 = 6;
+pub const UNORM8: u32 = 0;
+pub const FLOAT32: u32 = 1;
+pub const SRGB8: u32 = 2;
 
 pub const BREAK: u32 = 0;
 pub const FLUSH: u32 = 1;
@@ -45,7 +59,7 @@ impl From<&[u8]> for RfBytes {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RfHandle {
     pub kind: u32,
     pub context_id: u32,
@@ -107,12 +121,54 @@ pub struct RfRaster {
     pub polygon_offset_units: f32,
 }
 #[repr(C)]
+#[derive(Default)]
 pub struct RfTarget {
     pub width: u32,
     pub height: u32,
     pub is_default: u32,
     pub has_depth: u32,
     pub opaque: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RfTextureVersion {
+    pub texture: RfHandle,
+    pub storage_generation: u64,
+    pub content_version: u64,
+    pub image_target: u32,
+    pub level: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct RfSampledTexture {
+    pub images: *const RfTextureVersion,
+    pub image_count: usize,
+    pub cube: u32,
+    pub levels: u32,
+    pub min_filter: u32,
+    pub mag_filter: u32,
+    pub wrap_s: u32,
+    pub wrap_t: u32,
+}
+#[repr(C)]
+#[derive(Default)]
+pub struct RfResourceOp {
+    pub kind: u32,
+    pub texel_format: u32,
+    pub version: RfTextureVersion,
+    pub previous: RfTextureVersion,
+    pub source: RfTarget,
+    pub source_x: i32,
+    pub source_y: i32,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub texture_width: u32,
+    pub texture_height: u32,
+    pub format: u32,
+    pub ty: u32,
+    pub data: RfBytes,
 }
 #[repr(C)]
 pub struct RfDrawPlan {
@@ -133,6 +189,10 @@ pub struct RfDrawPlan {
     pub attribute_count: usize,
     pub vertex: RfBytes,
     pub fragment: RfBytes,
+    pub sampled: *const RfSampledTexture,
+    pub sampled_count: usize,
+    pub sampled_previous: u32,
+    pub fragment_adjacent: u32,
 }
 #[repr(C)]
 pub struct RfClearPlan {
@@ -172,6 +232,8 @@ pub struct RfLayout {
     pub uniform_count: usize,
     pub vertex_bytes: usize,
     pub fragment_bytes: usize,
+    pub samplers: *const RfVariable,
+    pub sampler_count: usize,
 }
 
 #[repr(C)]
@@ -185,6 +247,7 @@ pub struct RfExecutorV1 {
     pub accept_clear: Option<unsafe extern "C" fn(*mut c_void, *const RfClearPlan) -> u32>,
     pub barrier: Option<unsafe extern "C" fn(*mut c_void, u32) -> u32>,
     pub read: Option<unsafe extern "C" fn(*mut c_void, *const RfReadPlan, *mut u8, usize) -> u32>,
+    pub publish_resource: Option<unsafe extern "C" fn(*mut c_void, *const RfResourceOp) -> u32>,
 }
 
 #[repr(C)]
@@ -195,5 +258,15 @@ pub struct RfContextOptions {
     pub alpha: u32,
     pub depth: u32,
     pub attribute_limit: u32,
+    pub texture_dimension: u32,
+    pub float32_filterable: u32,
     pub buffer_limit: u64,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<RfContextOptions>() == 40);
+    assert!(std::mem::size_of::<RfTextureVersion>() == 40);
+    assert!(std::mem::size_of::<RfSampledTexture>() == 40);
+    assert!(std::mem::offset_of!(RfResourceOp, data) == 152);
+};

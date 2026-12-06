@@ -15,6 +15,7 @@ import { createProgramFacade } from "./programs.js";
 import { createResourceFacade, isResourceBinding } from './resources.js';
 import { readPixels } from './readback.js';
 import { registerCanvasSource } from './dom-upload.js';
+import type { PlatformImageSource } from './dom-upload.js';
 import { createContextLoss } from './context-loss.js';
 
 export interface ContextOptions extends WebGLContextAttributes {
@@ -58,6 +59,7 @@ export interface FacadeRuntimeHost extends Pick<BrowserHost, 'capture' | 'captur
   readonly device?: GPUDevice;
   readonly lost?: Promise<{ readonly message: string }>;
   captureDomCanvas?: BrowserHost['captureDomCanvas'];
+  readonly inspectImage?: PlatformImageSource;
 }
 
 export interface PreparedFacadeRuntime {
@@ -131,7 +133,7 @@ function createGeneration(realm: typeof globalThis, host: FacadeRuntimeHost, cor
       if (!host.captureDomCanvas) return unsupported('DOM canvas upload');
       return host.captureDomCanvas(source, width, height, plan);
     },
-    realm.TypeError, interfaces);
+    realm.TypeError, interfaces, host.inspectImage);
   const supportsSrgb = core.invoke('supportsSrgbTextures', []) === true;
   let srgbExtension: object | undefined;
   const supportsFloat = core.invoke('supportsFloatTextures', []) === true;
@@ -145,6 +147,12 @@ function createGeneration(realm: typeof globalThis, host: FacadeRuntimeHost, cor
     oes_element_index_uint: { name: 'OES_element_index_uint', operation: 'enableElementIndexUint', enums: {} },
     oes_fbo_render_mipmap: { name: 'OES_fbo_render_mipmap', operation: 'enableFramebufferMipmaps', enums: {} },
   } : {};
+  if (!coreExtensions.oes_element_index_uint && core.invoke('supportsElementIndexUint', []) === true) {
+    coreExtensions.oes_element_index_uint = { name: 'OES_element_index_uint', operation: 'enableElementIndexUint', enums: {} };
+  }
+  if (!coreExtensions.ext_blend_minmax && core.invoke('supportsBlendMinmax', []) === true) {
+    coreExtensions.ext_blend_minmax = { name: 'EXT_blend_minmax', operation: 'enableBlendMinmax', enums: BLEND_MINMAX };
+  }
   if (core.invoke('supportsPolygonOffsetClamp', []) === true) {
     coreExtensions.ext_polygon_offset_clamp = { name: 'EXT_polygon_offset_clamp',
       operation: 'enablePolygonOffsetClamp', enums: { POLYGON_OFFSET_CLAMP_EXT: 0x8e1b },

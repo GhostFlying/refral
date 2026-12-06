@@ -3,17 +3,22 @@
 #![allow(clippy::missing_safety_doc)]
 
 mod abi;
+mod resources;
 pub use abi::*;
 use refral_core::*;
+use resources::Sampled;
 use std::{ffi::c_void, mem, slice, str};
 
 pub struct RfContext {
     core: ContextCore,
     exec: RfExecutorV1,
     attributes: Vec<AttributeDraw>,
+    sampled: Sampled,
+    previous_fragment: Option<(ObjectHandle, u64, u64)>,
     repeat_open: bool,
     alpha: bool,
     depth: bool,
+    float32_filterable: bool,
 }
 
 impl From<ObjectHandle> for RfHandle {
@@ -159,7 +164,7 @@ impl From<RasterState> for RfRaster {
     }
 }
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 #[no_mangle]
 pub extern "C" fn rf_native_abi_version() -> u32 {
     VERSION
@@ -182,14 +187,19 @@ pub unsafe extern "C" fn rf_native_layout(out: *mut u32, len: usize) -> usize {
             blend_src_rgb, blend_dst_rgb, blend_src_alpha, blend_dst_alpha, blend_equation_rgb,
             blend_equation_alpha, polygon_offset_factor, polygon_offset_units },
         RfTarget { width, height, is_default, has_depth, opaque },
+        RfTextureVersion { texture, storage_generation, content_version, image_target, level },
+        RfSampledTexture { images, image_count, cube, levels, min_filter, mag_filter, wrap_s, wrap_t },
+        RfResourceOp { kind, texel_format, version, previous, source, source_x, source_y, x, y, width, height,
+            texture_width, texture_height, format, ty, data },
         RfDrawPlan { raster, target, program, link_generation, fragment_version, artifact, mode, first, count,
-            vertex_count, index_type, index_offset, index, attributes, attribute_count, vertex, fragment },
+            vertex_count, index_type, index_offset, index, attributes, attribute_count, vertex, fragment,
+            sampled, sampled_count, sampled_previous, fragment_adjacent },
         RfClearPlan { raster, target, mask, color, depth },
         RfReadPlan { target, x, y, width, height, destination_offset, destination_stride, required_bytes },
         RfVariable { name, ty, size, location, vertex_offset, fragment_offset, array_stride, matrix_stride },
-        RfLayout { attributes, uniforms, attribute_count, uniform_count, vertex_bytes, fragment_bytes },
-        RfExecutorV1 { abi_version, struct_bytes, host, accept_draw, accept_repeat, accept_clear, barrier, read },
-        RfContextOptions { context_id, width, height, alpha, depth, attribute_limit, buffer_limit },
+        RfLayout { attributes, uniforms, attribute_count, uniform_count, vertex_bytes, fragment_bytes, samplers, sampler_count },
+        RfExecutorV1 { abi_version, struct_bytes, host, accept_draw, accept_repeat, accept_clear, barrier, read, publish_resource },
+        RfContextOptions { context_id, width, height, alpha, depth, attribute_limit, texture_dimension, float32_filterable, buffer_limit },
     };
     if !out.is_null() && len >= fields.len() {
         unsafe { out.copy_from_nonoverlapping(fields.as_ptr(), fields.len()) };
@@ -215,6 +225,8 @@ pub unsafe extern "C" fn rf_native_create(
         || exec.accept_clear.is_none()
         || exec.barrier.is_none()
         || exec.read.is_none()
+        || exec.publish_resource.is_none()
+        || options.texture_dimension == 0
     {
         return std::ptr::null_mut();
     }
@@ -225,13 +237,17 @@ pub unsafe extern "C" fn rf_native_create(
     core.configure_surface(options.width, options.height);
     core.configure_context_attributes(alpha, depth, false);
     core.configure_attribute_limit(options.attribute_limit as usize);
+    core.configure_texture_dimension(options.texture_dimension);
     Box::into_raw(Box::new(RfContext {
         core,
         exec: *exec,
         attributes: Vec::new(),
+        sampled: Sampled::default(),
+        previous_fragment: None,
         repeat_open: false,
         alpha,
         depth,
+        float32_filterable: options.float32_filterable != 0,
     }))
 }
 
@@ -249,10 +265,12 @@ impl RfContext {
         match status {
             DEVICE_FAILED => {
                 self.close_repeat();
+                self.invalidate_adjacency();
                 self.core.mark_lost();
             }
             ALLOCATION_FAILED => {
                 self.close_repeat();
+                self.invalidate_adjacency();
                 self.core.record_error(refral_core::OUT_OF_MEMORY);
                 return OK;
             }
@@ -268,16 +286,33 @@ impl RfContext {
     }
     fn barrier(&mut self, reason: u32) -> u32 {
         self.close_repeat();
+        if reason != BREAK {
+            self.invalidate_adjacency();
+        }
         let result = unsafe { self.exec.barrier.unwrap()(self.exec.host, reason) };
         self.status(result)
+    }
+    fn invalidate_adjacency(&mut self) {
+        self.sampled.previous.clear();
+        self.previous_fragment = None;
     }
     fn target(&self, t: TargetSnapshot) -> RfTarget {
         RfTarget {
             width: t.width,
             height: t.height,
             is_default: t.is_default.into(),
-            has_depth: self.depth.into(),
-            opaque: (!self.alpha).into(),
+            has_depth: (if t.is_default {
+                self.depth
+            } else {
+                t.depth.is_some()
+            })
+            .into(),
+            opaque: (if t.is_default {
+                !self.alpha
+            } else {
+                t.color_texture_opaque
+            })
+            .into(),
         }
     }
     fn buffer(&self, metadata: BufferMetadata) -> Option<RfBuffer> {
@@ -301,31 +336,75 @@ impl RfContext {
             }
         }
         self.close_repeat();
-        let Some(draw) = self
-            .core
-            .plan_draw(indexed, numbers, None, None, &mut self.attributes)
-        else {
+        let Some(draw) = self.core.plan_draw(
+            indexed,
+            numbers,
+            Some((&self.sampled.signature, &self.sampled.previous)),
+            None,
+            &mut self.attributes,
+        ) else {
+            self.invalidate_adjacency();
             return self.barrier(BREAK);
         };
         let mut s = draw.snapshot;
-        let status = self.publish_draw(&s);
-        if status == OK && self.exec.accept_repeat.is_some() {
-            let (_, _, eligible) = self.core.draw_run_uniforms(&s);
-            if eligible {
+        let [x, y, w, h] = s.state.viewport.map(i64::from);
+        let viewport_skips = w == 0
+            || h == 0
+            || x >= i64::from(s.target.width)
+            || y >= i64::from(s.target.height)
+            || x + w <= 0
+            || y + h <= 0;
+        let eligible = s.count != 0
+            && s.target.width != 0
+            && s.target.height != 0
+            && self.core.prepare_color_write(&s.target);
+        let status = if !eligible {
+            self.invalidate_adjacency();
+            self.barrier(BREAK)
+        } else {
+            let (before, after) = self.core.take_resource_operations();
+            debug_assert!(after.is_empty());
+            let status = self.publish_resources(&before);
+            let result = if status == OK {
+                self.publish_draw(&s, draw.texture_hit)
+            } else {
+                status
+            };
+            if result == OK {
+                self.core.finish_color_write(&s.target);
+                let (before, after) = self.core.take_resource_operations();
+                debug_assert!(before.is_empty());
+                self.publish_resources(&after)
+            } else {
+                self.invalidate_adjacency();
+                result
+            }
+        };
+        if status == OK && eligible && !viewport_skips {
+            if !draw.texture_hit {
+                self.core
+                    .capture_texture_signature(&s, &mut self.sampled.signature);
+                self.sampled.previous = mem::take(&mut s.textures);
+            }
+            self.previous_fragment = (s.fragment_uniform_version != u64::MAX).then_some((
+                s.program,
+                s.link_generation,
+                s.fragment_uniform_version,
+            ));
+            if self.exec.accept_repeat.is_some() && self.core.draw_run_uniforms(&s).2 {
                 self.core.begin_draw_reply();
                 self.repeat_open = true;
                 self.core.arm_repeat_draw(indexed, numbers, &s);
             }
+        } else {
+            self.invalidate_adjacency();
         }
         s.attributes.clear();
         self.attributes = s.attributes;
         self.status(status)
     }
-    fn publish_draw(&self, s: &DrawSnapshot<()>) -> u32 {
-        if s.count == 0 || s.target.width == 0 || s.target.height == 0 {
-            return OK;
-        }
-        if !s.target.is_default || !s.textures.is_empty() {
+    fn publish_draw(&mut self, s: &DrawSnapshot<()>, sampled_previous: bool) -> u32 {
+        if !s.target.is_default {
             return UNSUPPORTED;
         }
         let mut attributes = [RfAttribute::default(); 16];
@@ -361,10 +440,16 @@ impl RfContext {
         } else {
             (0, 0, RfBuffer::default())
         };
+        let target = self.target(s.target);
         let (vertex, fragment) = self.core.draw_uniforms(s);
+        let Some(sampled) = self.sampled.resolve(&s.textures) else {
+            return ALLOCATION_FAILED;
+        };
+        let fragment_adjacent = self.previous_fragment
+            == Some((s.program, s.link_generation, s.fragment_uniform_version));
         let plan = RfDrawPlan {
             raster: s.state.into(),
-            target: self.target(s.target),
+            target,
             program: s.program.into(),
             link_generation: s.link_generation,
             fragment_version: s.fragment_uniform_version,
@@ -380,6 +465,10 @@ impl RfContext {
             attribute_count: s.attributes.len(),
             vertex: vertex.into(),
             fragment: fragment.into(),
+            sampled: sampled.as_ptr(),
+            sampled_count: sampled.len(),
+            sampled_previous: sampled_previous.into(),
+            fragment_adjacent: fragment_adjacent.into(),
         };
         unsafe { self.exec.accept_draw.unwrap()(self.exec.host, &plan) }
     }
@@ -394,8 +483,7 @@ impl RfContext {
             color: s.color,
             depth: s.depth,
         };
-        let status = unsafe { self.exec.accept_clear.unwrap()(self.exec.host, &plan) };
-        self.status(status)
+        unsafe { self.exec.accept_clear.unwrap()(self.exec.host, &plan) }
     }
 }
 
@@ -417,6 +505,24 @@ pub unsafe extern "C" fn rf_native_uniform1f(
     OK
 }
 #[no_mangle]
+pub unsafe extern "C" fn rf_native_uniform1i(
+    context: *mut RfContext,
+    location: RfHandle,
+    value: i32,
+) -> u32 {
+    let Some(ctx) = (unsafe { context.as_mut() }) else {
+        return INVALID_ABI;
+    };
+    ctx.core.set_uniform_typed(
+        location.object(),
+        UniformSetter::Int(UniformWidth::One),
+        false,
+        UniformInput::Scalar([value.into(), 0.0, 0.0, 0.0]),
+    );
+    OK
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn rf_native_uniform3fv(
     context: *mut RfContext,
     location: RfHandle,
@@ -433,6 +539,166 @@ pub unsafe extern "C" fn rf_native_uniform3fv(
         UniformInput::Floats(values),
     );
     OK
+}
+
+unsafe fn uniform_float_span(
+    context: *mut RfContext,
+    location: RfHandle,
+    transpose: bool,
+    setter: UniformSetter,
+    values: *const f32,
+    len: usize,
+) -> u32 {
+    let (Some(ctx), Some(values)) = (unsafe { context.as_mut() }, unsafe { view(values, len) })
+    else {
+        return INVALID_ABI;
+    };
+    ctx.core.set_uniform_typed(
+        location.object(),
+        setter,
+        transpose,
+        UniformInput::Floats(values),
+    );
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rf_native_uniform4fv(
+    context: *mut RfContext,
+    location: RfHandle,
+    values: *const f32,
+    len: usize,
+) -> u32 {
+    unsafe {
+        uniform_float_span(
+            context,
+            location,
+            false,
+            UniformSetter::FloatList(UniformWidth::Four),
+            values,
+            len,
+        )
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rf_native_uniform_matrix4fv(
+    context: *mut RfContext,
+    location: RfHandle,
+    transpose: u32,
+    values: *const f32,
+    len: usize,
+) -> u32 {
+    unsafe {
+        uniform_float_span(
+            context,
+            location,
+            transpose != 0,
+            UniformSetter::Matrix4,
+            values,
+            len,
+        )
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rf_native_buffer_sub_data(
+    context: *mut RfContext,
+    target: u32,
+    offset: f64,
+    bytes: RfBytes,
+) -> u32 {
+    let (Some(ctx), Some(bytes)) = (unsafe { context.as_mut() }, unsafe { bytes.bytes() }) else {
+        return INVALID_ABI;
+    };
+    let status = ctx.barrier(BREAK);
+    if status == OK {
+        ctx.core.buffer_sub_data(target, offset, bytes);
+    }
+    status
+}
+
+unsafe fn texture_upload(
+    context: *mut RfContext,
+    sub_image: bool,
+    numbers: [f64; 8],
+    pixels: RfValue,
+) -> u32 {
+    let (Some(ctx), Some(source)) = (unsafe { context.as_mut() }, unsafe {
+        pixels.pixel_source()
+    }) else {
+        return INVALID_ABI;
+    };
+    let status = ctx.barrier(BREAK);
+    if status != OK {
+        return status;
+    }
+    let reply = ctx.core.upload_texture(sub_image, numbers, source);
+    ctx.publish_reply(reply, Output(None, std::ptr::null_mut()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rf_native_tex_image_2d(
+    context: *mut RfContext,
+    target: u32,
+    level: i32,
+    internal_format: u32,
+    width: i32,
+    height: i32,
+    border: i32,
+    format: u32,
+    ty: u32,
+    pixels: RfValue,
+) -> u32 {
+    unsafe {
+        texture_upload(
+            context,
+            false,
+            [
+                target.into(),
+                level.into(),
+                internal_format.into(),
+                width.into(),
+                height.into(),
+                border.into(),
+                format.into(),
+                ty.into(),
+            ],
+            pixels,
+        )
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rf_native_tex_sub_image_2d(
+    context: *mut RfContext,
+    target: u32,
+    level: i32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    format: u32,
+    ty: u32,
+    pixels: RfValue,
+) -> u32 {
+    unsafe {
+        texture_upload(
+            context,
+            true,
+            [
+                target.into(),
+                level.into(),
+                x.into(),
+                y.into(),
+                width.into(),
+                height.into(),
+                format.into(),
+                ty.into(),
+            ],
+            pixels,
+        )
+    }
 }
 
 #[no_mangle]
@@ -512,6 +778,7 @@ pub unsafe extern "C" fn rf_native_read(
     if needed == 0 {
         return OK;
     }
+    ctx.invalidate_adjacency();
     let status = ctx.barrier(BREAK);
     if status != OK {
         return status;
@@ -681,6 +948,25 @@ pub unsafe extern "C" fn rf_native_invoke(
     if ctx.core.is_context_lost() && matches!(op, "flush" | "finish") {
         return OK;
     }
+    if matches!(op, "drawArrays" | "drawElements") {
+        return ctx.draw(op == "drawElements", std::array::from_fn(num));
+    }
+    if matches!(op, "texImage2D" | "texSubImage2D") {
+        if args.len() != 9 {
+            return INVALID_ABI;
+        }
+        let Some(source) = (unsafe { arg(8).pixel_source() }) else {
+            return INVALID_ABI;
+        };
+        let status = ctx.barrier(BREAK);
+        if status != OK {
+            return status;
+        }
+        let reply =
+            ctx.core
+                .upload_texture(op == "texSubImage2D", std::array::from_fn(num), source);
+        return ctx.publish_reply(reply, out);
+    }
     let status = ctx.barrier(match op {
         "flush" => FLUSH,
         "finish" => FINISH,
@@ -763,30 +1049,42 @@ pub unsafe extern "C" fn rf_native_invoke(
         }
         "supportsSrgbTextures"
         | "supportsFloatTextures"
-        | "supportsVertexArrayObjects"
+        | "supportsElementIndexUint"
+        | "supportsBlendMinmax" => Reply::Boolean(true),
+        "supportsFloatLinearTextures" => Reply::Boolean(ctx.float32_filterable),
+        "enableFloatLinearTextures" if !ctx.float32_filterable => return UNSUPPORTED,
+        "supportsVertexArrayObjects"
         | "supportsCoreExtensions"
         | "supportsPolygonOffsetClamp"
         | "supportsDepthClamp"
         | "supportsDebugShaders"
-        | "supportsFloatLinearTextures"
         | "supportsShaderExtensions" => Reply::Boolean(false),
         op if operation_supported(op) => {
-            let Some(args) = args
-                .iter()
-                .map(|a| unsafe { a.argument() })
-                .collect::<Option<Vec<_>>>()
-            else {
-                return INVALID_ABI;
-            };
-            ctx.core.render_invoke(op, &args)
+            // The normalized scalar and object calls in the scene need no
+            // transport allocation. Variable-width data stays on the cold path.
+            let mut stack = [const { Argument::Null }; 13];
+            if args.len() <= stack.len() {
+                for (arg, value) in stack.iter_mut().zip(args) {
+                    let Some(value) = (unsafe { value.argument() }) else {
+                        return INVALID_ABI;
+                    };
+                    *arg = value;
+                }
+                ctx.core.render_invoke(op, &stack[..args.len()])
+            } else {
+                let Some(args) = args
+                    .iter()
+                    .map(|a| unsafe { a.argument() })
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return INVALID_ABI;
+                };
+                ctx.core.render_invoke(op, &args)
+            }
         }
         _ => return UNSUPPORTED,
     };
-    if let Reply::Clear(plan) = reply {
-        ctx.clear(plan)
-    } else {
-        out.reply(reply)
-    }
+    ctx.publish_reply(reply, out)
 }
 
 fn operation_supported(op: &str) -> bool {
@@ -822,6 +1120,23 @@ fn operation_supported(op: &str) -> bool {
             | "getVertexAttrib"
             | "getVertexAttribOffset"
             | "getParameter"
+            | "activeTexture"
+            | "createTexture"
+            | "deleteTexture"
+            | "isTexture"
+            | "bindTexture"
+            | "texParameteri"
+            | "texParameterf"
+            | "getTexParameter"
+            | "generateMipmap"
+            | "copyTexImage2D"
+            | "copyTexSubImage2D"
+            | "prepareDomTextureUpload"
+            | "enableSrgbTextures"
+            | "enableFloatTextures"
+            | "enableFloatLinearTextures"
+            | "enableElementIndexUint"
+            | "enableBlendMinmax"
             | "viewport"
             | "scissor"
             | "clear"
@@ -883,10 +1198,14 @@ unsafe fn program_layout(layout: &RfLayout) -> Option<ProgramLayout> {
             })
         })
         .collect::<Option<Vec<_>>>()?;
+    let samplers = unsafe { view(layout.samplers, layout.sampler_count)? }
+        .iter()
+        .map(|value| unsafe { info(value) })
+        .collect::<Option<Vec<_>>>()?;
     Some(ProgramLayout {
         attributes,
         uniforms,
-        samplers: Vec::new(),
+        samplers,
         vertex_bytes: layout.vertex_bytes,
         fragment_bytes: layout.fragment_bytes,
     })

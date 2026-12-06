@@ -17,7 +17,11 @@ const normalizedOperations = [
   'activeTexture', 'bindTexture', 'texParameteri', 'generateMipmap', 'pixelStorei', 'enable', 'disable',
   'blendFunc', 'blendFuncSeparate', 'blendEquation', 'blendEquationSeparate', 'blendColor',
   'depthFunc', 'depthMask', 'depthRange', 'cullFace', 'frontFace', 'colorMask', 'viewport',
-  'getParameter', 'getActiveAttrib', 'getActiveUniform',
+  'getParameter', 'getActiveAttrib', 'getActiveUniform', 'getShaderInfoLog', 'getProgramInfoLog',
+  'getShaderPrecisionFormat', 'lineWidth',
+  'createVertexArrayOES', 'bindVertexArrayOES', 'deleteVertexArrayOES', 'isVertexArrayOES',
+  'vertexAttrib1f', 'vertexAttrib2f', 'vertexAttrib3f', 'vertexAttrib4f',
+  'vertexAttrib1fv', 'vertexAttrib2fv', 'vertexAttrib3fv', 'vertexAttrib4fv',
   'createFramebuffer', 'bindFramebuffer', 'framebufferTexture2D', 'framebufferRenderbuffer',
   'checkFramebufferStatus', 'deleteFramebuffer', 'isFramebuffer', 'getFramebufferAttachmentParameter',
   'createRenderbuffer', 'bindRenderbuffer', 'renderbufferStorage', 'deleteRenderbuffer', 'isRenderbuffer',
@@ -39,6 +43,7 @@ export interface NativeContext extends Partial<Record<NormalizedOperation, (...a
   uniform1i(contextId: number, slot: number, generation: number, value: number): void;
   uniform3fv(contextId: number, slot: number, generation: number, value: Float32Array): void;
   uniform4fv(contextId: number, slot: number, generation: number, value: Float32Array): void;
+  uniformMatrix3fv(contextId: number, slot: number, generation: number, transpose: boolean, value: Float32Array): void;
   uniformMatrix4fv(contextId: number, slot: number, generation: number, transpose: boolean, value: Float32Array): void;
   bufferSubData(target: number, offset: number, data: Uint8Array): void;
   texImage2D: TextureCall;
@@ -102,7 +107,7 @@ type Inspect = [BufferHandle, number, number, number, number, Uint8Array];
 /** Internal dependency-injection entry used by portable tests and the package factory. */
 export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, options: NodeContextOptions = {}) {
   const limits = binding.prepare();
-  if (limits.abi !== 3) throw new Error('The Node Dawn addon requires native ABI 3. Rebuild with pnpm native:build.');
+  if (limits.abi !== 4) throw new Error('The Node Dawn addon requires native ABI 4. Rebuild with pnpm native:build.');
   const maxBufferSize = Math.min(limits.maxBufferSize, Number.MAX_SAFE_INTEGER);
   const { maxTextureDimension2D } = limits;
   const capabilities = new Map<number, unknown>([
@@ -123,6 +128,7 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
     throw new RangeError('Invalid native draw-run policy.');
   return createRuntimeContextFactory({
     route: NODE_DAWN_ROUTE,
+    shaderExtensionMask: compiler.shaderExtensionMask ?? 0,
     dispose() { /* The prepared device belongs to the Node environment. */ },
     create(canvas, attributes) {
       const dimension = (n: number) => {
@@ -252,12 +258,14 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
               pixel ? safeBytes(pixel.bytes) : null, flags | (pixel?.source === 'dom' ? 4 : pixel?.source === 'dom-converted' ? 8 : 0));
             return;
           }
-          if (op === 'uniform1i' || op === 'uniform4fv' || op === 'uniformMatrix4fv') {
+          if (disposed && op === 'deleteVertexArrayOES') return;
+          if (op === 'uniform1i' || (op === 'uniform3fv' && (args[1] as Float32Array).length === 3) ||
+              op === 'uniform4fv' || op === 'uniformMatrix3fv' || op === 'uniformMatrix4fv') {
             const h = args[0] as LogicalHandle | null;
             const ids = [h?.contextId ?? 0, h?.slot ?? 0, h?.generation ?? 0] as const;
             if (op === 'uniform1i') native.uniform1i(...ids, args[1] as number);
-            else if (op === 'uniform4fv') native.uniform4fv(...ids, args[1] as Float32Array);
-            else native.uniformMatrix4fv(...ids, args[1] as boolean, args[2] as Float32Array);
+            else if (op === 'uniform3fv' || op === 'uniform4fv') native[op](...ids, args[1] as Float32Array);
+            else native[op](...ids, args[1] as boolean, args[2] as Float32Array);
             return;
           }
           if (op === 'getParameter' && !core.isContextLost()) {

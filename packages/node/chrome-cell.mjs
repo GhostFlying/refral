@@ -26,6 +26,16 @@ try {
   const version = browser.version();
   assert.equal(version, '158.0.8127.108', 'Task 177 requires a fresh exact Chrome reference');
   const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
+  if (input.three) {
+    const { runChromeThree } = await import('./three-chrome.mjs');
+    await runChromeThree(page, origin, version, scene, core, mode, stem, warmup, samples, input);
+  } else await runExternal(page, version);
+} finally {
+  await browser?.close();
+  await server.close();
+}
+
+async function runExternal(page, version) {
   const errors = [], messages = [], assets = {};
   page.on('pageerror', error => errors.push(String(error)));
   page.on('console', message => {
@@ -225,7 +235,4 @@ try {
   if (typeof result.adapter === 'string') assert.doesNotMatch(result.adapter, /swiftshader|llvmpipe|software rasterizer/i);
   else assert.equal(result.adapter.isFallbackAdapter, false);
   console.log(scene, route, mode, result.rgba ?? `${samples} samples`);
-} finally {
-  await browser?.close();
-  await server.close();
 }

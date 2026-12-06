@@ -238,6 +238,7 @@ pub struct RfReadPlan {
     pub required_bytes: u64,
 }
 #[repr(C)]
+#[derive(Default)]
 pub struct RfVariable {
     pub name: RfBytes,
     pub ty: u32,

@@ -1,7 +1,7 @@
 import { runInNewContext } from 'node:vm';
 import { expect, it, vi } from 'vitest';
 import { FixtureDocument, fixtureXMLHttpRequest } from './fixture-dom.mjs';
-import { assetPath, cubemapRenderAssets, hash, lobbyImages, presentCanvas, sourceAsset } from './fixture.mjs';
+import { assetPath, cubemapRenderAssets, hash, lobbyImages, presentCanvas, scenes, source, sourceAsset } from './fixture.mjs';
 
 const url = new URL('http://fixture.test/upstream/samples/aquarium/aquarium.html?numFish=20000');
 
@@ -101,4 +101,14 @@ it('requires all six independently hashed lobby faces and excludes incidental as
   const [face, adjacent] = lobbyImages;
   expect(() => cubemapRenderAssets({ ...lobby, [face]: undefined })).toThrow('Missing lobby face');
   expect(() => cubemapRenderAssets({ ...lobby, [face]: lobby[adjacent] })).toThrow('six distinct lobby JPEGs');
+});
+
+
+it('registers all frozen scenes and their intrinsic Three dimensions without loading an addon', () => {
+  expect(scenes).toEqual(['animometer', 'animometer-attrib-256', 'aquarium', 'aquarium-20k', 'cubemap',
+    'suzanne-3000', 'interactive-cubes', 'shapes-four']);
+  expect(scenes.slice(5).map(name => {
+    const { three, rawWidth, rawHeight } = source(name);
+    return [three, rawWidth, rawHeight];
+  })).toEqual([[true, 1280, 720], [true, 1280, 720], [true, 1600, 1200]]);
 });

@@ -213,7 +213,7 @@ void CheckAbi() {
       RF_OFFSET(RfContextOptions, stencil),
   };
   std::array<uint32_t, std::size(expected)> actual{};
-  if (rf_native_abi_version() != 3 ||
+  if (rf_native_abi_version() != 4 ||
       rf_native_layout(actual.data(), actual.size()) != actual.size() ||
       !std::equal(actual.begin(), actual.end(), std::begin(expected)))
     throw std::runtime_error(

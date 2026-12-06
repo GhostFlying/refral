@@ -105,3 +105,21 @@ resource changes loses the context. A read plan carries clipped bounds and
 the destination layout. Dawn synchronously returns the compact rectangle,
 and the shared facade scatters rows without overwriting padding or clipped
 pixels. The browser resource and readback protocols are unchanged.
+
+## Vertex streams and shader capabilities
+
+[Task 178](../tasks/178-native-three-scenes.md) advances the private native
+ABI to version 4 for the normalized mat3 upload. Draw-plan layouts are
+unchanged. VAOs, generic attributes, shader-extension enablement and primitive
+validation reuse the Rust core. The shared facade checks the actual compiler
+extension mask and the host's enabled float32 filtering feature.
+
+Dawn uses the compiler's point entry points with per-instance packed
+attributes. It gathers indexed points in element order and expands line
+loops and triangle fans in bounded 8,192-primitive batches. The borrowed
+plan remains valid through encoding all its batches. Converted streams
+are keyed by exact buffer version, and indexed point streams also depend
+on the exact element version and range. Covering prefixes and batch
+buffers stay in a bounded executor cache and retire through the covering
+fence. Only compiler-certified vertex-only triangle runs enter the
+default fusion path.

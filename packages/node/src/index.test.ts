@@ -8,7 +8,7 @@ import type { NativeBinding, NativeContext } from './index.js';
 function recordingBinding() {
   const contexts: { contextId: number; calls: unknown[][]; disposed: boolean }[] = [];
   const binding: NativeBinding = {
-    prepare: () => ({ abi: 3, adapter: 'recording-only', maxBufferSize: 4096, maxTextureDimension2D: 128, float32Filterable: false }),
+    prepare: () => ({ abi: 4, adapter: 'recording-only', maxBufferSize: 4096, maxTextureDimension2D: 128, float32Filterable: false }),
     create(opts) {
       const record = { contextId: opts.contextId, calls: [] as unknown[][], disposed: false };
       contexts.push(record);
@@ -39,6 +39,7 @@ function recordingBinding() {
         uniform1i(owner, slot, generation, value) { record.calls.push(['u1i', owner, slot, generation, value]); },
         uniform3fv(owner, slot, generation, values) { record.calls.push(['u3', owner, slot, generation, Array.from(values)]); },
         uniform4fv(owner, slot, generation, values) { record.calls.push(['u4', owner, slot, generation, Array.from(values)]); },
+        uniformMatrix3fv(owner, slot, generation, transpose, values) { record.calls.push(['mat3', owner, slot, generation, transpose, Array.from(values)]); },
         uniformMatrix4fv(owner, slot, generation, transpose, values) { record.calls.push(['mat4', owner, slot, generation, transpose, Array.from(values)]); },
         bufferSubData(t, off, bytes) { record.calls.push(['sub', t, off, new Uint8Array(bytes)]); },
         texImage2D(...args) { record.calls.push(['image', ...args.slice(0, 8), args[8] && new Uint8Array(args[8]), args[9]]); },
@@ -74,7 +75,7 @@ describe('portable Node facade runtime', () => {
     const { binding } = recordingBinding();
     const old = binding.prepare();
     binding.prepare = () => ({ ...old, abi: 0 });
-    expect(() => prepareNodeRuntime(binding, compiler)).toThrow(/ABI 3/);
+    expect(() => prepareNodeRuntime(binding, compiler)).toThrow(/ABI 4/);
   });
 
   it('reuses facade identity, conversion, binding scope, and generation disposal', async () => {
@@ -103,6 +104,14 @@ describe('portable Node facade runtime', () => {
     gl.uniform3fv(loc, vector);
     vector.fill(9);
     expect(contexts[0]!.calls.at(-1)).toMatchObject(['u3', contexts[0]!.contextId, 3, 1, [1, 2, 3]]);
+    gl.uniform3fv(loc, [3, 2, 1]);
+    expect(contexts[0]!.calls.at(-1)).toEqual(['u3', contexts[0]!.contextId, 3, 1, [3, 2, 1]]);
+    gl.uniform1i(loc, true as unknown as number);
+    expect(contexts[0]!.calls.at(-1)).toEqual(['u1i', contexts[0]!.contextId, 3, 1, 1]);
+    const matrix = Float32Array.from({ length: 11 }, (_, i) => i);
+    gl.uniformMatrix3fv(loc, 0 as unknown as boolean, matrix.subarray(1, 10));
+    expect(contexts[0]!.calls.at(-1)).toEqual(['mat3', contexts[0]!.contextId, 3, 1, false, [1, 2, 3, 4, 5, 6, 7, 8, 9]]);
+    expect(Array.from(matrix)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     canvas.width = 10;
     gl.drawArrays(GL.TRIANGLES, 3, 6);
     expect(contexts[0]!.calls.slice(-2)).toEqual([['resize', 10, 6], ['draw', GL.TRIANGLES, 3, 6]]);

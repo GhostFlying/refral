@@ -2,7 +2,7 @@
 // Copyright 2010-2024 three.js authors. See examples/three-shapes/LICENSE.
 import {
   AmbientLight, BufferAttribute, BufferGeometry, Color, DirectionalLight, DoubleSide,
-  Fog, Mesh, MeshPhongMaterial, PerspectiveCamera, PointLight, Scene, TextureLoader,
+  Fog, Mesh, MeshPhongMaterial, PerspectiveCamera, PointLight, Scene,
   TorusKnotGeometry, UnsignedByteType, Vector3, WebGL1Renderer, WebGLRenderTarget,
 } from 'three';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
@@ -12,14 +12,11 @@ import { LuminosityShader } from 'three/addons/shaders/LuminosityShader.js';
 import { SobelOperatorShader } from 'three/addons/shaders/SobelOperatorShader.js';
 import { createThreeContext } from '../examples/three-context';
 import type { ThreeBackend } from '../examples/three-context';
-import { interactiveCubes, suzanneMeshes } from './three-large';
-import { createShapesScene } from '../examples/three-shapes/scene';
+import { createThreeRenderer, frozenThreeScenes, interactiveCubes, shapesViews, suzanneMeshes, threeFrame } from './three-frozen';
 
 export const heavyScenes = {
   'suzanne-1000': { width: 1280, height: 720 },
-  'suzanne-3000': { width: 1280, height: 720 },
-  'interactive-cubes': { width: 1280, height: 720 },
-  'shapes-four': { width: 1600, height: 1200 },
+  ...frozenThreeScenes,
   'triangle-cloud': { width: 1280, height: 720 },
   'sobel-1080p': { width: 1920, height: 1080 },
   'sobel-540p': { width: 960, height: 540 },
@@ -29,28 +26,6 @@ export type HeavyScene = keyof typeof heavyScenes;
 interface SceneWork {
   render(seconds: number): void;
   dispose(): void;
-}
-
-async function shapesViews(renderer: WebGL1Renderer, width: number, height: number): Promise<SceneWork> {
-  const grid = new URL('../examples/three-shapes/uv_grid_opengl.jpg', import.meta.url);
-  const texture = await new TextureLoader().loadAsync(grid.href);
-  const { scene, camera, group } = createShapesScene(texture, width / height);
-  const viewWidth = width / 2;
-  const viewHeight = height / 2;
-  renderer.setScissorTest(true);
-  return {
-    render(seconds) {
-      for (let view = 0; view < 4; view++) {
-        const x = (view % 2) * viewWidth;
-        const y = Math.floor(view / 2) * viewHeight;
-        renderer.setViewport(x, y, viewWidth, viewHeight);
-        renderer.setScissor(x, y, viewWidth, viewHeight);
-        group.rotation.y = 0.18 + Math.sin(seconds * 2.4 + view * 1.5) * 0.32;
-        renderer.render(scene, camera);
-      }
-    },
-    dispose() { texture.dispose(); },
-  };
 }
 
 function triangleCloud(renderer: WebGL1Renderer, aspect: number): SceneWork {
@@ -170,14 +145,7 @@ export async function runHeavyScene(name: HeavyScene, backend: ThreeBackend, war
   const { gl, attributes, hooks } = await createThreeContext(canvas, backend, { width, height });
   const contextMs = performance.now() - started;
   const sceneStarted = performance.now();
-  const renderer = new WebGL1Renderer({ canvas, context: gl, ...attributes });
-  renderer.setPixelRatio(1);
-  renderer.setSize(width, height, false);
-  renderer.info.autoReset = false;
-  renderer.debug.onShaderError = (context, program, vertex, fragment) => {
-    const messages = [context.getProgramInfoLog(program), context.getShaderInfoLog(vertex), context.getShaderInfoLog(fragment)];
-    throw new Error(messages.filter(Boolean).join('\n') || 'Three.js shader compilation failed.');
-  };
+  const renderer = createThreeRenderer(canvas, gl, attributes, width, height);
   let scene: SceneWork;
   switch (name) {
     case 'suzanne-1000': scene = await suzanneMeshes(renderer, width / height, 1000); break;
@@ -196,14 +164,7 @@ export async function runHeavyScene(name: HeavyScene, backend: ThreeBackend, war
 
   const nextFrame = () => new Promise<number>(resolve => requestAnimationFrame(resolve));
   function step(index: number) {
-    const seconds = index / 60;
-    renderer.info.reset();
-    const before = performance.now();
-    scene.render(seconds);
-    gl.flush();
-    const cpuMs = performance.now() - before;
-    const { calls, triangles, points, lines } = renderer.info.render;
-    return { seconds, cpuMs, calls, triangles, points, lines };
+    return threeFrame(renderer, gl, scene, index);
   }
 
   await nextFrame();

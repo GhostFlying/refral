@@ -4,7 +4,7 @@ import { PNG } from 'pngjs';
 import { assertOpaqueRgba, hash, threePin } from './fixture.mjs';
 
 export async function runChromeThree(page, origin, version, scene, core, mode, stem, warmup, samples, input,
-  combinedUniforms = false, runPolicy = 'auto', allowImplicitGradientDrawRuns = false) {
+  combinedUniforms = false, runPolicy = 'auto', allowImplicitGradientDrawRuns = false, pacing = 'raf', explicit = false) {
   const { rawWidth: width, rawHeight: height } = input;
   const audit = mode === 'audit';
   const pageErrors = [], messages = [], assetResponses = new Map();
@@ -20,8 +20,9 @@ export async function runChromeThree(page, origin, version, scene, core, mode, s
   await page.setViewportSize({ width, height });
   await page.goto(origin + '/tests/fixtures/runner.html');
   const result = await page.evaluate(async ({ scene, core, width, height, warmup, samples, audit, combinedUniforms,
-    runPolicy, allowImplicitGradientDrawRuns }) => {
+    runPolicy, allowImplicitGradientDrawRuns, pacing, explicit }) => {
     const { createFrozenThreeWork, createThreeRenderer, threeAttributes } = await import('/benchmarks/three-frozen.ts');
+    const { createBrowserPacer } = await import('/packages/node/src/pacing.ts');
     const { sampleThree } = await import('/packages/node/three-sampling.mjs');
     const { createThreeContext } = await import('/examples/three-context.ts');
     const canvas = document.createElement('canvas');
@@ -43,7 +44,9 @@ export async function runChromeThree(page, origin, version, scene, core, mode, s
     }, { once: true });
     const readyMs = performance.now() - started;
     const finish = () => hooks ? hooks.device.queue.onSubmittedWorkDone() : gl.finish();
-    const pace = audit ? undefined : () => new Promise(resolve => requestAnimationFrame(resolve));
+    // Legacy Three audit callers did not pace warmup or the repeated pose.
+    // The comparison campaign explicitly requests pacing in both audit lanes.
+    const pace = audit && !explicit ? undefined : createBrowserPacer(pacing);
     const capture = () => {
       const pixels = new Uint8Array(width * height * 4);
       gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
@@ -51,12 +54,12 @@ export async function runChromeThree(page, origin, version, scene, core, mode, s
     };
     const receipt = await sampleThree(gl, renderer, work, warmup, samples, audit,
       () => hooks ? { ...hooks.stats, auditSlot0: window.uniformBindAudit.slot0,
-        auditSlot3: window.uniformBindAudit.slot3, ...window.webGpuIpc } : {}, finish, pace, capture);
+        auditSlot3: window.uniformBindAudit.slot3, ...window.webGpuIpc } : {}, finish, { pacing, pace, capture, paceAuditFrame: explicit });
     const debug = gl.getExtension('WEBGL_debug_renderer_info');
     return { ...receipt, selectedCore: hooks?.core ?? 'native', readyMs, glError: gl.getError(),
       adapter: hooks?.environment.adapter ?? gl.getParameter(debug?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER),
       extensions: gl.getSupportedExtensions(), attributes: gl.getContextAttributes(), errors: hooks?.errors.slice() ?? [] };
-  }, { scene, core, width, height, warmup, samples, audit, combinedUniforms, runPolicy, allowImplicitGradientDrawRuns });
+  }, { scene, core, width, height, warmup, samples, audit, combinedUniforms, runPolicy, allowImplicitGradientDrawRuns, pacing, explicit });
   assert.equal(result.selectedCore, core);
   const assets = Object.fromEntries(await Promise.all([...assetResponses].map(async ([name, response]) => {
     assert(response.ok(), `Could not load frozen ${name}`);

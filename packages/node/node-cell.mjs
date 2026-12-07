@@ -10,6 +10,8 @@ import { FixtureDocument, fixtureComputedStyle, fixtureXMLHttpRequest } from './
 import { assertOpaqueRgba, assetPath, epoch, hash, height, lobbyImages, presentCanvas, seed as initialSeed, source,
   sourceAsset, tickDuration, width } from './fixture.mjs';
 
+import { frameTiming } from './src/pacing.ts';
+
 const [scene, route, policy, mode, stem, w, n, ...flags] = process.argv.slice(2);
 const backend = api.angleBackendForRoute(route);
 const allowImplicitGradientDrawRuns = backend === null &&
@@ -187,13 +189,19 @@ try {
   const readyMs = performance.now() - started;
 
   const cpu = [], completed = [];
+  let timedStart, timedEnd;
   for (let f = 0; f < warmup + samples; f++) {
     const start = performance.now();
     frame();
     const flushed = performance.now();
     gl.finish();
     const done = performance.now();
-    if (!audit && f >= warmup) { cpu.push(flushed - start); completed.push(done - start); }
+    if (!audit && f >= warmup) {
+      timedStart ??= start;
+      timedEnd = done;
+      cpu.push(flushed - start);
+      completed.push(done - start);
+    }
   }
   const timerStart = performance.now();
   let timerNext;
@@ -204,6 +212,7 @@ try {
     node: process.version, v8: process.versions.v8, nodeAbi: process.versions.modules,
     adapter: hooks?.environment.adapter ?? angle.renderer(), warmup, samples, cpu, completed,
     dimensions: [rawWidth, rawHeight], attributes: gl.getContextAttributes?.() ?? attributes,
+    ...frameTiming('unpaced', timedStart === undefined ? null : timedEnd - timedStart, completed),
   };
   if (mode === 'profile') {
     const { profileNodeFrames } = await import('./profile-loop.mjs');

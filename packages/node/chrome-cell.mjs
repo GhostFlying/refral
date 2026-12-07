@@ -7,9 +7,12 @@ import { PNG } from 'pngjs';
 import { describeFace, faceSize } from './cubemap-audit.mjs';
 import { assertOpaqueRgba, assetPath, epoch, hash, height, seed, source, sourceAsset, tickDuration, width } from './fixture.mjs';
 
+import { parseBrowserPacing } from './src/pacing.ts';
+
 const [scene, route, mode, stem, w, n, ...flags] = process.argv.slice(2);
 const warmup = Number(w), samples = Number(n);
 const audit = mode === 'audit';
+const { pacing, explicit } = parseBrowserPacing(flags, process.env.REFRAL_BROWSER_PACING);
 const combinedUniforms = process.env.REFRAL_BROWSER_COMBINED_UNIFORMS === '1';
 const runPolicy = process.env.REFRAL_BROWSER_RUN_POLICY ?? 'auto';
 const input = source(scene);
@@ -85,7 +88,7 @@ try {
   if (input.three) {
     const { runChromeThree } = await import('./three-chrome.mjs');
     await runChromeThree(page, origin, version, scene, core, mode, stem, warmup, samples, input,
-      combinedUniforms, runPolicy, allowImplicitGradientDrawRuns);
+      combinedUniforms, runPolicy, allowImplicitGradientDrawRuns, pacing, explicit);
   } else await runExternal(page, version);
 } finally {
   await browser?.close();
@@ -120,7 +123,9 @@ async function runExternal(page, version) {
     }
   });
   await page.goto(url.href);
-  await page.evaluate(async ({ core, input, seed, epoch, tickDuration, audit, combinedUniforms, runPolicy, allowImplicitGradientDrawRuns }) => {
+  await page.evaluate(async ({ core, input, seed, epoch, tickDuration, audit, combinedUniforms, runPolicy,
+    allowImplicitGradientDrawRuns, pacing, explicit }) => {
+    const { createBrowserPacer, frameTiming } = await import('/packages/node/src/pacing.ts');
     const api = await import('/packages/webgl/src/index.ts');
     const cubeProbe = input.cubemap ? await import('/packages/node/cubemap-audit.mjs') : null;
     const prepare = api.prepareWebGLOnWebGPU ?? api.prepareContextFactory;
@@ -143,7 +148,7 @@ async function runExternal(page, version) {
       }
       return contexts.get(this);
     };
-    const raf = window.requestAnimationFrame.bind(window);
+    const pace = createBrowserPacer(pacing, window.requestAnimationFrame.bind(window));
     const callbacks = new Map();
     let tick = 0, sequence = 0;
     const frameTime = () => epoch + tick * tickDuration;
@@ -196,23 +201,33 @@ async function runExternal(page, version) {
         };
         gl.flush();
         await complete();
+        const statistics = () => hooks ? { ...hooks.stats, auditSlot0: window.uniformBindAudit.slot0,
+          auditSlot3: window.uniformBindAudit.slot3, ...window.webGpuIpc } : {};
         const startup = audit ? { ...hooks?.stats } : null;
+        const beforeWarmup = audit ? statistics() : undefined;
         const cpu = [], completed = [];
+        let timedStart, timedEnd;
         for (let f = 0; f < warmup + samples; f++) {
-          await new Promise(resolve => raf(resolve));
+          await pace();
           const start = performance.now();
           frame();
           const flushed = performance.now();
           await complete();
           const done = performance.now();
-          if (!audit && f >= warmup) { cpu.push(flushed - start); completed.push(done - start); }
+          if (!audit && f >= warmup) {
+            timedStart ??= start;
+            timedEnd = done;
+            cpu.push(flushed - start);
+            completed.push(done - start);
+          }
         }
-        const result = { cpu, completed, width: gl.drawingBufferWidth, height: gl.drawingBufferHeight,
+        const result = { cpu, completed, ...frameTiming(pacing, timedStart === undefined ? null : timedEnd - timedStart, completed),
+          width: gl.drawingBufferWidth, height: gl.drawingBufferHeight,
           attributes: gl.getContextAttributes(), setup: cubeProbe ? cubeProbe.cubeReadiness(gl, window) :
             input.aquarium ? aquariumReadiness(gl) : null, startup };
         if (audit) {
-          const statistics = () => hooks ? { ...hooks.stats, auditSlot0: window.uniformBindAudit.slot0,
-            auditSlot3: window.uniformBindAudit.slot3, ...window.webGpuIpc } : {};
+          const afterWarmup = statistics();
+          if (explicit) await pace();
           const before = statistics();
           let setters = 0;
           const ranges = [];
@@ -230,7 +245,7 @@ async function runExternal(page, version) {
           const raw = new Uint8Array(result.width * result.height * 4);
           gl.readPixels(0, 0, result.width, result.height, gl.RGBA, gl.UNSIGNED_BYTE, raw);
           await complete();
-          Object.assign(result, { before, afterFlush, afterFence: { ...hooks?.stats }, setters, ranges, draws: ranges.length, extraDraws,
+          Object.assign(result, { beforeWarmup, afterWarmup, before, afterFlush, afterFence: statistics(), setters, ranges, draws: ranges.length, extraDraws,
             tick, randomState: seed, raw: raw.toBase64() });
           result.glError = gl.getError();
           if (cube) {
@@ -247,7 +262,8 @@ async function runExternal(page, version) {
       },
     };
   }, { core, input: { canvasId: input.canvasId, aquarium: input.aquarium, cubemap: input.cubemap,
-    indexed: input.indexed }, seed, epoch, tickDuration, audit, combinedUniforms, runPolicy, allowImplicitGradientDrawRuns });
+    indexed: input.indexed }, seed, epoch, tickDuration, audit, combinedUniforms, runPolicy,
+    allowImplicitGradientDrawRuns, pacing, explicit });
   await page.evaluate(html => { document.open(); document.write(html); document.close(); }, input.html);
   await page.waitForFunction(() => window.nativeScene.ready(), undefined, { polling: 50, timeout: 45000 });
   await page.waitForLoadState('networkidle');

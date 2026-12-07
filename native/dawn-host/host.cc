@@ -321,6 +321,7 @@ struct SampledLayout {
 struct Program {
   Executable meta;
   Shader vertex, fragment, run, both_vertex, run_fragment;
+  bool separate_fragment_draws = true;
   bool both_candidate = false;
   GroupLayout ordinary_group, run_group, fragment_group, both_group;
   std::map<uint32_t, SampledLayout> layouts;
@@ -512,6 +513,7 @@ struct Host::State {
   Device& gpu;
   const RunPolicy policy;
   const bool audit;
+  const bool allow_implicit_gradient_draw_runs;
   bool broken = false;
   Stats stats;
   std::string error;
@@ -598,14 +600,19 @@ struct Host::State {
     if (audit) stats.key += (n); \
   } while (false)
 
-  State(Device& d, RunPolicy p, bool a) : gpu(d), policy(p), audit(a) {
+  State(Device& d, Config config)
+      : gpu(d),
+        policy(config.policy),
+        audit(config.audit),
+        allow_implicit_gradient_draw_runs(
+            config.allow_implicit_gradient_draw_runs) {
     empty_layout = Layout({});
     empty_group = MakeGroup(empty_layout.get(), {});
     auto binding =
         LayoutEntry(0, WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
                     WGPUBufferBindingType_Uniform, false, 32);
     driver_layout = Layout({&binding, 1});
-    if (p != RunPolicy::kOrdinary)
+    if (policy != RunPolicy::kOrdinary)
       slab = std::make_unique_for_overwrite<uint8_t[]>(kPageBytes);
   }
   ~State() {
@@ -1628,6 +1635,10 @@ struct Host::State {
   void Install(uint32_t id, Executable executable) {
     Program p;
     p.meta = std::move(executable);
+    const auto uses_gradients = p.meta.fragment_uses_implicit_gradients;
+    p.separate_fragment_draws =
+        !uses_gradients ||
+        (*uses_gradients && !allow_implicit_gradient_draw_runs);
     const std::string_view fragment = p.meta.fragment;
     if (p.meta.sampled.size() > 32)
       throw std::runtime_error("too many native sampled texture elements");
@@ -1663,7 +1674,7 @@ struct Host::State {
     p.both_candidate =
         (policy == RunPolicy::kTwoStage ||
          policy == RunPolicy::kAutoTwoStage) &&
-        !p.meta.separate_fragment_draws && !p.meta.both_vertex.empty() &&
+        !p.separate_fragment_draws && !p.meta.both_vertex.empty() &&
         !p.meta.run_fragment.empty() && p.meta.both_stride == p.meta.v_bytes &&
         p.meta.run_f_stride == p.meta.f_bytes && p.meta.both_stride >= 16 &&
         p.meta.run_f_stride >= 16 && BothCapacity(p) >= kRunCutoff &&
@@ -1671,7 +1682,7 @@ struct Host::State {
         limits.maxDynamicStorageBuffersPerPipelineLayout >= 2 &&
         p.meta.run_locations <= limits.maxInterStageShaderVariables &&
         p.meta.run_variables <= limits.maxInterStageShaderVariables;
-    if (!p.meta.separate_fragment_draws && !p.meta.run.empty() &&
+    if (!p.separate_fragment_draws && !p.meta.run.empty() &&
         p.meta.run_stride == p.meta.v_bytes && p.meta.run_stride >= 16 &&
         p.meta.run_stride <= kPageBytes / kRunCutoff &&
         policy != RunPolicy::kOrdinary && policy != RunPolicy::kRejected &&
@@ -2748,7 +2759,7 @@ struct Host::State {
     if (suppressed) --backoff;
     // Guarded programs do not build a storage executable or have a run
     // stride. Audit denied draw shapes against the ordinary linked V block.
-    if (p.meta.separate_fragment_draws && IsAuto() &&
+    if (p.separate_fragment_draws && IsAuto() &&
         prior_draws >= kRunWindow && d.target.is_default && d.mode == 4 &&
         d.vertex.len >= 16 && d.vertex.len == p.meta.v_bytes &&
         MaxRows(d.vertex.len) >= kRunCutoff)
@@ -3146,8 +3157,8 @@ struct Host::State {
 #undef RF_COUNT
 };
 
-Host::Host(Device& d, RunPolicy policy, bool audit)
-    : state_(std::make_unique<State>(d, policy, audit)) {}
+Host::Host(Device& d, Config config)
+    : state_(std::make_unique<State>(d, config)) {}
 Host::~Host() = default;
 const Stats& Host::stats() const { return state_->stats; }
 const std::string& Host::error() const { return state_->error; }

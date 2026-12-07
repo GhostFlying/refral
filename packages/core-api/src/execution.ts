@@ -195,6 +195,18 @@ export function isDrawMode(mode: number): mode is DrawMode {
 export const DRAW_RUN_POLICIES = ['auto', 'ordinary', 'two-stage', 'auto-two-stage'] as const;
 export type DrawRunPolicy = typeof DRAW_RUN_POLICIES[number];
 
+export interface DrawRunOptions {
+  runPolicy?: DrawRunPolicy;
+  /** Default false. Opt in to possible driver-dependent derivative and implicit LOD rounding changes.
+   * Does not override the ordinary policy or executable certification. */
+  allowImplicitGradientDrawRuns?: boolean;
+}
+
+/** The opt-in relaxes the gradient veto, not the requirement for linked metadata or certification. */
+export function allowsFragmentDrawRuns(usesImplicitGradients: boolean | undefined, allow: boolean): boolean {
+  return usesImplicitGradients === false || (allow && usesImplicitGradients === true);
+}
+
 export interface DrawOperation {
   program: LinkedProgram;
   mode: DrawMode;

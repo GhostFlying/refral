@@ -1,4 +1,4 @@
-import { GL, BLEND_MINMAX, elementIndexBytes, readElementIndex, componentCount, stencilReference, vertexComponentBytes } from "@refral/core-api";
+import { GL, BLEND_MINMAX, allowsFragmentDrawRuns, elementIndexBytes, readElementIndex, componentCount, stencilReference, vertexComponentBytes } from "@refral/core-api";
 import { primitiveIndexBatches } from './primitive-indices.js';
 import { OffscreenDiscard } from './offscreen-discard.js';
 import { QueueCompletion } from './queue-completion.js';
@@ -13,7 +13,7 @@ import type { DrawRunMode, DrawRunTestOptions } from './draw-runs.js';
 import { samplerKey } from './sampler-key.js';
 import type {
   AttributeSnapshot, RasterState, StencilFaceState, TargetSnapshot, TextureCopy, TextureParameters, TextureStorage,
-  LinkedProgram, DrawOperation, DrawRunPolicy, DrawingSurface, SemanticHost, DomTextureCapturePlan, TextureVersion,
+  LinkedProgram, DrawOperation, DrawRunOptions, DrawRunPolicy, DrawingSurface, SemanticHost, DomTextureCapturePlan, TextureVersion,
 } from "@refral/core-api";
 
 export type { TextureBinding, DrawOperation } from "@refral/core-api";
@@ -141,14 +141,13 @@ export interface PreparedHostFactory {
   dispose(): void;
 }
 
-interface HostContextAttributes {
+interface HostContextAttributes extends DrawRunOptions {
   alpha: boolean;
   depth: boolean;
   stencil?: boolean | undefined;
   premultipliedAlpha?: boolean | undefined;
   preserveDrawingBuffer?: boolean | undefined;
   errors?: string[];
-  runPolicy?: DrawRunPolicy | undefined;
 }
 interface RetainedSurface {
   producer: OffscreenCanvas;
@@ -652,6 +651,7 @@ export class BrowserHost implements SemanticHost {
     private readonly ownsDevice = true,
     readonly errors: string[] = [],
     runPolicy: DrawRunPolicy = 'auto',
+    private readonly allowImplicitGradientDrawRuns = false,
   ) {
     this.isDomCanvas = 'ownerDocument' in canvas;
     this.hasFloat32Filterable = device.features.has('float32-filterable');
@@ -665,7 +665,7 @@ export class BrowserHost implements SemanticHost {
       ? OffscreenDiscard.create(device, format, alpha ? 'premultiplied' : 'opaque', this.stats, this.completion) : null;
     this.limits = device.limits;
     this.runOptions = drawRunTesting.get(canvas);
-    this.runPolicy = this.runOptions?.mode === 'ordinary' ? 'ordinary'
+    this.runPolicy = runPolicy === 'ordinary' || this.runOptions?.mode === 'ordinary' ? 'ordinary'
       : this.runOptions?.twoStage ? 'auto-two-stage' : runPolicy;
     this.runWindow = this.runOptions?.mode === 'ready';
     this.runCutoff = Math.max(2, this.runOptions?.cutoff ?? drawRunCutoff);
@@ -688,6 +688,7 @@ export class BrowserHost implements SemanticHost {
     };
     this.environment = {
       runPolicy: this.runPolicy,
+      allowImplicitGradientDrawRuns,
       userAgent: navigator.userAgent,
       adapter: { vendor: adapter.info.vendor, architecture: adapter.info.architecture,
         device: adapter.info.device, description: adapter.info.description,
@@ -759,7 +760,7 @@ export class BrowserHost implements SemanticHost {
       const presentationFormat = attributes.alpha && attributes.premultipliedAlpha === false ? "rgba16float" : format;
       return new BrowserHost(canvas, device, surface.context, presentationFormat, adapter, attributes.alpha, attributes.depth,
         attributes.stencil ?? false, attributes.premultipliedAlpha ?? true, surface.retained, ownsDevice, attributes.errors,
-        attributes.runPolicy);
+        attributes.runPolicy, attributes.allowImplicitGradientDrawRuns === true);
     };
     factory.dispose = () => device.destroy();
     return factory;
@@ -1920,7 +1921,7 @@ export class BrowserHost implements SemanticHost {
     let emitted = 0;
     if ((this.runWindow || total >= this.runBulkMinRows) && !this.runsDiscarded &&
         this.runPolicy !== 'ordinary' && this.runPolicy !== 'two-stage' && this.runSlots >= 1 &&
-        program.fragmentUsesImplicitGradients === false && operation.mode === GL.TRIANGLES &&
+        this.allowsFragmentDrawRuns(program) && operation.mode === GL.TRIANGLES &&
         target === this.defaultTarget && operation.count > 0 &&
         (!indices || operation.attributes.length > 0) && program.buildVertexRunVariant &&
         stride === program.vertexUniformBufferSize && operation.vertexUniforms.byteLength === stride &&
@@ -2003,8 +2004,12 @@ export class BrowserHost implements SemanticHost {
     return true;
   }
 
+  private allowsFragmentDrawRuns(program: LinkedProgram): boolean {
+    return allowsFragmentDrawRuns(program.fragmentUsesImplicitGradients, this.allowImplicitGradientDrawRuns);
+  }
+
   private canTryTwoStage({ program, state }: DrawOperation): boolean {
-    return program.fragmentUsesImplicitGradients === false && !!program.buildTwoStageRunVariant &&
+    return this.allowsFragmentDrawRuns(program) && !!program.buildTwoStageRunVariant &&
       program.fragmentUniformBufferSize > 0 && !state.blend && !state.stencilTest;
   }
 
@@ -2032,7 +2037,7 @@ export class BrowserHost implements SemanticHost {
     const { program, indices } = operation;
     const vEligible = vertex && !!program.buildVertexRunVariant;
     const eligible = !this.runsDiscarded && this.runPolicy !== 'ordinary' && this.runSlots >= 1 &&
-      program.fragmentUsesImplicitGradients === false && (vEligible || both) &&
+      (vEligible || both) && this.allowsFragmentDrawRuns(program) &&
       operation.mode === GL.TRIANGLES && target === this.defaultTarget && operation.count > 0 &&
       (!indices || operation.attributes.length > 0) &&
       program.vertexUniformBufferSize !== 0 && operation.vertexUniforms.byteLength === program.vertexUniformBufferSize &&

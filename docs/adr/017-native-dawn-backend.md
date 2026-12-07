@@ -159,11 +159,16 @@ ABI 137 and V8 `13.6.233.17-node.41` are pinned. The Fast API header pin and
 license are in [Third-party provenance](../../THIRD_PARTY.md). Neither Dawn nor
 V8 links into the portable Rust and C++ ABI checks.
 
-The native Metal policy preserves physical draw boundaries for fragment
+The default native Metal policy preserves physical draw boundaries for fragment
 programs that may use implicit texture gradients. The V-only compiler proof
 does not cover these fragment operations. Task 180's Aquarium captures
 exclude uniform row addressing as the cause of the material pixel deltas.
 The fallback leaves the ordinary shader, GL state and thresholds unchanged.
+[Task 188](../tasks/188-implicit-gradient-run-switch.md) makes that veto
+explicitly opt-out via `allowImplicitGradientDrawRuns: true` on
+`prepareNodeContextFactory`, matching BrowserHost. The option stays in the
+addon and Dawn host, outside the Rust C ABI. `runPolicy: 'ordinary'`
+still prevents all fusion.
 
 `runPolicy: 'two-stage'` selects the optional independent V+F executable
 certified by the shared compiler. The executor holds a bounded owned slab,

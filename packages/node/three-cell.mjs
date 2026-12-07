@@ -9,13 +9,15 @@ import * as api from './index.mjs';
 
 const modelPath = 'artifacts/three-scene-assets/suzanne_buffergeometry.json';
 
-export async function runNodeThree(scene, input, route, backend, policy, mode, stem, warmup, samples) {
+export async function runNodeThree(scene, input, route, backend, policy, mode, stem, warmup, samples,
+  allowImplicitGradientDrawRuns = false) {
   assert.equal(REVISION, '162');
   const audit = mode === 'audit';
   const rust = backend === null;
   const { rawWidth: width, rawHeight: height } = input;
   const addonPath = process.env.REFRAL_NODE_TEST_ADDON;
-  const factory = rust ? await api.prepareNodeContextFactory({ runPolicy: policy, audit, autoFlush: false, addonPath }) : null;
+  const factory = rust ? await api.prepareNodeContextFactory({ runPolicy: policy, allowImplicitGradientDrawRuns,
+    audit, autoFlush: false, addonPath }) : null;
   const canvas = rust ? new api.NodeCanvas(factory, width, height) :
     Object.assign(new EventTarget(), { width, height });
   const started = performance.now();
@@ -80,7 +82,7 @@ export async function runNodeThree(scene, input, route, backend, policy, mode, s
         frame => threeFrame(renderer, gl, work, warmup + 1 + frame % samples), () => gl.finish());
     }
     const errors = hooks?.errors ?? angle.diagnostics();
-    const receipt = { ...result, scene, route: `node-${route}`, policy,
+    const receipt = { ...result, scene, route: `node-${route}`, policy, allowImplicitGradientDrawRuns,
       revision: input.revision, three: REVISION, extensions, assets, errors, glError: gl.getError(),
       angle: angle?.environment(),
       dimensions: [width, height], attributes: gl.getContextAttributes?.() ?? threeAttributes,

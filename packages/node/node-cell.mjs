@@ -10,8 +10,10 @@ import { FixtureDocument, fixtureComputedStyle, fixtureXMLHttpRequest } from './
 import { assertOpaqueRgba, assetPath, epoch, hash, height, lobbyImages, presentCanvas, seed as initialSeed, source,
   sourceAsset, tickDuration, width } from './fixture.mjs';
 
-const [scene, route, policy, mode, stem, w, n] = process.argv.slice(2);
+const [scene, route, policy, mode, stem, w, n, ...flags] = process.argv.slice(2);
 const backend = api.angleBackendForRoute(route);
+const allowImplicitGradientDrawRuns = backend === null &&
+  (flags.includes('--allow-implicit-gradient-runs') || process.env.REFRAL_ALLOW_IMPLICIT_GRADIENT_RUNS === '1');
 const warmup = Number(w), samples = Number(n);
 const audit = mode === 'audit';
 const input = source(scene);
@@ -19,13 +21,14 @@ const { rawWidth, rawHeight } = input;
 mkdirSync(dirname(stem), { recursive: true });
 if (input.three) {
   const { runNodeThree } = await import('./three-cell.mjs');
-  await runNodeThree(scene, input, route, backend, policy, mode, stem, warmup, samples);
+  await runNodeThree(scene, input, route, backend, policy, mode, stem, warmup, samples, allowImplicitGradientDrawRuns);
 } else await runExternal();
 
 async function runExternal() {
 const rust = backend === null;
 const addonPath = process.env.REFRAL_NODE_TEST_ADDON;
-const factory = rust ? await api.prepareNodeContextFactory({ runPolicy: policy, audit, autoFlush: false, addonPath }) : null;
+const factory = rust ? await api.prepareNodeContextFactory({ runPolicy: policy, allowImplicitGradientDrawRuns,
+  audit, autoFlush: false, addonPath }) : null;
 const started = performance.now();
 const url = new URL(`http://refral.local/upstream/${input.file}${input.query}`);
 const assets = {};
@@ -196,7 +199,7 @@ try {
   let timerNext;
   do { timerNext = performance.now(); } while (timerNext === timerStart);
   const result = {
-    timerStep: timerNext - timerStart, scene, route: `node-${route}`, policy, mode,
+    timerStep: timerNext - timerStart, scene, route: `node-${route}`, policy, allowImplicitGradientDrawRuns, mode,
     revision: input.revision, assets, html: hash(input.html), setup, startup, readyMs,
     node: process.version, v8: process.versions.v8, nodeAbi: process.versions.modules,
     adapter: hooks?.environment.adapter ?? angle.renderer(), warmup, samples, cpu, completed,

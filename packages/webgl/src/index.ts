@@ -2,7 +2,7 @@ import { createContextInterface, webglInterfaces } from './interfaces.js';
 import type { ContextDispatch, ContextMethods, ContextSubmission } from './interfaces.js';
 import { createVertexArrayExtension } from './vertex-arrays.js';
 import { GL, SRGB, BLEND_MINMAX, SHADER_EXTENSIONS, DERIVATIVE_HINT_OES, VERTEX_ARRAY_BINDING_OES, allocateContextId, DRAW_RUN_POLICIES, ExecutionResources } from "@refral/core-api";
-import type { BufferSnapshot, CoreKind, DrawingCore, DrawingSurface, DrawRunPolicy } from "@refral/core-api";
+import type { BufferSnapshot, CoreKind, DrawingCore, DrawingSurface, DrawRunOptions } from "@refral/core-api";
 import { createJsDrawingCore } from "@refral/core-js";
 import { prepareRustDrawingCores, prepareRustModule } from "@refral/core-wasm";
 import type { RustCommandBatchStats } from "@refral/core-wasm";
@@ -19,7 +19,7 @@ import type { PlatformImageSource } from './dom-upload.js';
 export type { PlatformImageSource } from './dom-upload.js';
 import { createContextLoss } from './context-loss.js';
 
-export interface ContextOptions extends WebGLContextAttributes {
+export interface ContextOptions extends WebGLContextAttributes, DrawRunOptions {
   version: 1;
   core?: CoreKind;
   coreWasmURL?: string;
@@ -27,7 +27,6 @@ export interface ContextOptions extends WebGLContextAttributes {
   contextAttributes?: WebGLContextAttributes;
   compiler?: Compiler;
   compilerBaseURL?: string;
-  runPolicy?: DrawRunPolicy;
 }
 
 export interface RuntimeTestingHooks {
@@ -394,13 +393,14 @@ export async function createWebGLOnWebGPU(canvas: HTMLCanvasElement | OffscreenC
   } catch (error) { prepared.dispose(); throw error; }
 }
 
-type RuntimeOptions = Pick<ContextOptions, 'core' | 'coreWasmURL' | 'compiler' | 'compilerBaseURL' | 'runPolicy'>;
+type RuntimeOptions = Pick<ContextOptions, 'core' | 'coreWasmURL' | 'compiler' | 'compilerBaseURL'> & DrawRunOptions;
 
 async function prepareRuntime(options: RuntimeOptions) {
   const kind = options.core ?? 'js';
   if (kind !== 'js' && kind !== 'rust') return unsupported('core selection');
   const runPolicy = options.runPolicy ?? 'auto';
   if (!DRAW_RUN_POLICIES.includes(runPolicy)) throw new RangeError('Invalid draw-run policy.');
+  const allowImplicitGradientDrawRuns = options.allowImplicitGradientDrawRuns === true;
   const prepared = await Promise.allSettled([
     options.compiler ?? createCompiler(options.compilerBaseURL), BrowserHost.prepare(),
     kind === 'rust' ? prepareRustModule(options.coreWasmURL) : null,
@@ -422,7 +422,7 @@ async function prepareRuntime(options: RuntimeOptions) {
     const errors: string[] = [];
     let browserHost: BrowserHost;
     return wrapContext(canvas, attributes, () => {
-      const host = browserHost = makeHost(canvas, { alpha: attributes.alpha!, depth: attributes.depth!, stencil: attributes.stencil, premultipliedAlpha: attributes.premultipliedAlpha, preserveDrawingBuffer: attributes.preserveDrawingBuffer, errors, runPolicy });
+      const host = browserHost = makeHost(canvas, { alpha: attributes.alpha!, depth: attributes.depth!, stencil: attributes.stencil, premultipliedAlpha: attributes.premultipliedAlpha, preserveDrawingBuffer: attributes.preserveDrawingBuffer, errors, runPolicy, allowImplicitGradientDrawRuns });
       const registry = createCompilerRegistry(compiler);
       const contextId = allocateContextId();
       const resources = new ExecutionResources(contextId, host);
@@ -459,6 +459,8 @@ export async function prepareContextFactory(options: RuntimeOptions = {}): Promi
   return managedFactory((canvas: HTMLCanvasElement | OffscreenCanvas, attrs, dispose, binding) =>
     prepared.create(canvas, attrs, dispose, binding), prepared.dispose);
 }
+
+export { prepareContextFactory as prepareWebGLOnWebGPU };
 
 /** Construct the shared facade after a non-browser runtime has prepared its services. */
 export function createRuntimeContextFactory(runtime: PreparedFacadeRuntime) {

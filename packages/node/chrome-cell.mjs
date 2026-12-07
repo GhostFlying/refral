@@ -31,30 +31,56 @@ try {
   assert.equal(version, '158.0.8127.108', 'Task 177 requires a fresh exact Chrome reference');
   const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
   if (audit && core !== 'native') await page.addInitScript(() => {
-    // Count uniform encoder calls on both revisions, excluding clear/present
-    // bindings. This instrumentation is never installed for timing.
-    const uniformLayouts = new WeakSet(), uniformGroups = new WeakSet();
-    const device = GPUDevice.prototype;
-    const layout = device.createBindGroupLayout, group = device.createBindGroup;
-    device.createBindGroupLayout = function(descriptor) {
-      const result = layout.call(this, descriptor);
-      if (Array.from(descriptor.entries).some(entry => entry.binding === 0 && entry.visibility === GPUShaderStage.VERTEX))
-        uniformLayouts.add(result);
-      return result;
-    };
-    device.createBindGroup = function(descriptor) {
-      const result = group.call(this, descriptor);
-      if (uniformLayouts.has(descriptor.layout)) uniformGroups.add(result);
-      return result;
-    };
-    const encoder = GPURenderPassEncoder.prototype;
-    const bind = encoder.setBindGroup;
+    // Installed only for off-clock samples. Track swapchain views apart from
+    // sampled/attachment views and keep indexed and nonindexed draws separate.
+    const uniformLayouts = new WeakSet(), uniformGroups = new WeakSet(), storageLayouts = new WeakSet();
     const counts = window.uniformBindAudit = { slot0: 0, slot3: 0 };
-    encoder.setBindGroup = function(slot, group, ...offsets) {
+    const ipc = window.webGpuIpc = {
+      createTexture: 0, createView: 0, createCubeView: 0, swapchainView: 0, createBindGroup: 0,
+      createStorageBindGroup: 0, writeBuffer: 0, setViewport: 0, setScissorRect: 0,
+      setBlendConstant: 0, draw: 0, drawIndexed: 0, clearLoadColor: 0, clearLoadDepth: 0,
+      clearLoadStencil: 0, onSubmittedWorkDone: 0,
+    };
+    function wrap(prototype, method, audit) {
+      const original = prototype[method];
+      prototype[method] = function(...args) {
+        const result = original.apply(this, args);
+        audit(this, args, result);
+        return result;
+      };
+    }
+    function count(prototype, ...methods) {
+      for (const method of methods) wrap(prototype, method, () => ipc[method]++);
+    }
+    const swapchain = new WeakSet();
+    wrap(GPUCanvasContext.prototype, 'getCurrentTexture', (_context, _args, texture) => swapchain.add(texture));
+    wrap(GPUTexture.prototype, 'createView', (texture, [descriptor]) => {
+      ipc.createView++;
+      if (descriptor?.dimension === 'cube') ipc.createCubeView++;
+      if (swapchain.has(texture)) ipc.swapchainView++;
+    });
+    wrap(GPUDevice.prototype, 'createBindGroupLayout', (_device, [descriptor], layout) => {
+      const entries = Array.from(descriptor.entries);
+      if (entries.some(entry => entry.binding === 0 && entry.visibility === GPUShaderStage.VERTEX)) uniformLayouts.add(layout);
+      if (entries.some(entry => entry.buffer?.type === 'read-only-storage')) storageLayouts.add(layout);
+    });
+    wrap(GPUDevice.prototype, 'createBindGroup', (_device, [descriptor], group) => {
+      ipc.createBindGroup++;
+      if (uniformLayouts.has(descriptor.layout)) uniformGroups.add(group);
+      if (storageLayouts.has(descriptor.layout)) ipc.createStorageBindGroup++;
+    });
+    wrap(GPUCommandEncoder.prototype, 'beginRenderPass', (_encoder, [descriptor]) => {
+      for (const attachment of descriptor.colorAttachments) if (attachment?.loadOp === 'clear') ipc.clearLoadColor++;
+      if (descriptor.depthStencilAttachment?.depthLoadOp === 'clear') ipc.clearLoadDepth++;
+      if (descriptor.depthStencilAttachment?.stencilLoadOp === 'clear') ipc.clearLoadStencil++;
+    });
+    wrap(GPURenderPassEncoder.prototype, 'setBindGroup', (_encoder, [slot, group]) => {
       if (slot === 0 && uniformGroups.has(group)) counts.slot0++;
       if (slot === 3) counts.slot3++;
-      return bind.call(this, slot, group, ...offsets);
-    };
+    });
+    count(GPUDevice.prototype, 'createTexture');
+    count(GPUQueue.prototype, 'writeBuffer', 'onSubmittedWorkDone');
+    count(GPURenderPassEncoder.prototype, 'setViewport', 'setScissorRect', 'setBlendConstant', 'draw', 'drawIndexed');
   });
   if (input.three) {
     const { runChromeThree } = await import('./three-chrome.mjs');
@@ -186,7 +212,7 @@ async function runExternal(page, version) {
             input.aquarium ? aquariumReadiness(gl) : null, startup };
         if (audit) {
           const statistics = () => hooks ? { ...hooks.stats, auditSlot0: window.uniformBindAudit.slot0,
-            auditSlot3: window.uniformBindAudit.slot3 } : {};
+            auditSlot3: window.uniformBindAudit.slot3, ...window.webGpuIpc } : {};
           const before = statistics();
           let setters = 0;
           const ranges = [];

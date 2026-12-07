@@ -63,8 +63,7 @@ export function supportsRunInterface(limits: GPUSupportedLimits, required: {
     (legacy === undefined || legacy >= required.components);
 }
 
-export interface StorageSlice { buffer: GPUBuffer; offset: number; size: number }
-interface Page { buffer: GPUBuffer; used: number }
+interface Page { buffer: GPUBuffer; data?: Uint8Array<ArrayBuffer>; used: number }
 
 /** Maintains one CPU slab and a bounded pool of prevalidated GPU pages.
  * Each submitted encoder owns its ranges until queue.submit orders the reads
@@ -81,6 +80,8 @@ export class DrawRunStorage {
   private growing = false;
   private failed = false;
   private idle = 0;
+  vertexOffset = 0;
+  fragmentOffset = 0;
 
   constructor(private readonly device: GPUDevice, options: DrawRunTestOptions | undefined,
     private readonly allocate: (size: number) => GPUBuffer,
@@ -160,26 +161,29 @@ export class DrawRunStorage {
     return this.aligned(page.used);
   }
 
-  reserve(size: number): StorageSlice | null {
+  /** Copy the reusable run slab into a disjoint aligned range owned by this encoder. */
+  stage(data: Uint8Array, start: number, vertexBytes: number, fragmentStart = 0, fragmentBytes = 0): GPUBuffer | null {
     const page = this.pages[this.current];
     if (!page) return null;
     const offset = this.offset(page);
-    if (!this.fits(size, offset)) return null;
-    page.used = offset + size;
-    return { buffer: page.buffer, offset, size };
+    const fragmentOffset = fragmentBytes ? offset + this.aligned(vertexBytes) : 0;
+    if (!this.fits(vertexBytes, offset) || (fragmentBytes && !this.fits(fragmentBytes, fragmentOffset))) return null;
+    const staging = page.data ??= new Uint8Array(this.pageBytes);
+    // Full-slab draws can copy without building a TypedArray view.
+    // Fused ranges usually fill a page; the final and short chunks are exact.
+    staging.set(start === 0 && vertexBytes === data.byteLength ? data : data.subarray(start, start + vertexBytes), offset);
+    if (fragmentBytes) staging.set(data.subarray(fragmentStart, fragmentStart + fragmentBytes), fragmentOffset);
+    page.used = fragmentBytes ? fragmentOffset + fragmentBytes : offset + vertexBytes;
+    this.vertexOffset = offset;
+    this.fragmentOffset = fragmentOffset;
+    return page.buffer;
   }
 
-  reserveBoth(vertexBytes: number, fragmentBytes: number): { vertex: StorageSlice; fragment: StorageSlice } | null {
-    const page = this.pages[this.current];
-    if (!page) return null;
-    const offset = this.offset(page);
-    const fragmentOffset = offset + this.aligned(vertexBytes);
-    if (!this.fits(vertexBytes, offset) || !this.fits(fragmentBytes, fragmentOffset)) return null;
-    page.used = fragmentOffset + fragmentBytes;
-    return {
-      vertex: { buffer: page.buffer, offset, size: vertexBytes },
-      fragment: { buffer: page.buffer, offset: fragmentOffset, size: fragmentBytes },
-    };
+  upload(write: (buffer: GPUBuffer, data: Uint8Array<ArrayBuffer>, bytes: number) => void): void {
+    for (let i = 0; i <= this.current; i++) {
+      const page = this.pages[i];
+      if (page?.used) write(page.buffer, page.data!, page.used);
+    }
   }
 
   private fits(size: number, offset: number): boolean {

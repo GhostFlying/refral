@@ -8,15 +8,16 @@ import { PNG } from 'pngjs';
 import { aquariumRenderAssets, cubemapRenderAssets } from '../../packages/node/fixture.mjs';
 
 const [baseArg, outputArg, strategy] = process.argv.slice(2);
-const strict = strategy === '--strict-base-parity';
-assert(strategy === undefined || strict, 'Expected --strict-base-parity');
-assert(baseArg && outputArg, 'Usage: three-backend.mjs BASE_WORKTREE OUTPUT [--strict-base-parity]');
+const ipc = strategy === '--ipc-overhaul';
+const strict = strategy === '--strict-base-parity' || ipc;
+assert(strategy === undefined || strict, 'Expected --strict-base-parity or --ipc-overhaul');
+assert(baseArg && outputArg, 'Usage: three-backend.mjs BASE_WORKTREE OUTPUT [--strict-base-parity|--ipc-overhaul]');
 const task = process.cwd(), base = resolve(baseArg), out = resolve(outputArg);
 const read = path => JSON.parse(readFileSync(path, 'utf8'));
 const frozen = read('benchmarks/browser-baseline-v1.json');
 const scenes = [...Object.keys(frozen.externalDraws), ...frozen.three];
-const baseLanes = ['base-js', 'base-rust', 'base-dawn', 'base-dawn-guard'];
-const taskLanes = ['task-js', 'task-rust', 'task-dawn', 'task-dawn-guard', 'native', 'metal'];
+const baseLanes = ['base-js', 'base-rust', 'base-dawn', ...(!ipc ? ['base-dawn-guard'] : [])];
+const taskLanes = ['task-js', 'task-rust', 'task-dawn', ...(!ipc ? ['task-dawn-guard'] : []), 'native', 'metal'];
 const run = (cmd, args, cwd = task) => execFileSync(cmd, args, { cwd, encoding: 'utf8' }).trim();
 const hash = data => createHash('sha256').update(data).digest('hex');
 const save = (name, obj) => writeFileSync(resolve(out, name + '.json'), JSON.stringify(obj, null, 2) + '\n');
@@ -31,13 +32,14 @@ const revision = cwd => ({
 });
 const chromium = process.env.CHROMIUM_SRC ?? resolve(process.env.HOME, 'WORKSPACE/chromium/src');
 const environment = {
-  base: revision(base), task: revision(task), frozen, strict, node: process.version, v8: process.versions.v8,
+  base: revision(base), task: revision(task), frozen, strict, ipc, node: process.version, v8: process.versions.v8,
   os: run('sw_vers', []), cpu: run('sysctl', ['-n', 'machdep.cpu.brand_string']), rust: run('rustc', ['-Vv']),
   chromium: Object.fromEntries(['.', 'third_party/dawn', 'third_party/angle'].map(path =>
     [path, run('git', ['rev-parse', 'HEAD'], resolve(chromium, path))])),
   chromeBinary: hash(readFileSync('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')),
 };
 if (!strict) assert.match(environment.base.head, /^5f8f038/);
+if (ipc) assert.match(environment.base.head, /^7d29b50/);
 assert.equal(environment.base.runtimeDiff, hash(''));
 mkdirSync(out, { recursive: true });
 const environmentPath = resolve(out, 'environment.json');
@@ -113,11 +115,17 @@ const drawCounts = row => {
       batchBytes: stats.batch_bytes, batchDrains: stats.batch_drains,
       batchFallbacks: stats.batch_fallbacks, twoStageReplay: stats.two_stage_fallback_rows } : {}) };
 };
-const audits = {}, pixels = [];
+const audits = {}, ipcAudit = {}, pixels = [];
+const auditedScenes = ['cubemap', 'animometer-attrib-256', 'shapes-four', 'aquarium', 'interactive-cubes'];
+const guardLanes = ['base-js-guard', 'base-rust-guard', 'task-js-guard', 'task-rust-guard'];
+const ipcKeys = ['createTexture', 'createView', 'createCubeView', 'swapchainView', 'createBindGroup',
+  'createStorageBindGroup', 'writeBuffer', 'setViewport', 'setScissorRect', 'setBlendConstant', 'draw', 'drawIndexed',
+  'clearLoadColor', 'clearLoadDepth', 'clearLoadStencil', 'onSubmittedWorkDone'];
 for (const scene of scenes) {
   const lanes = [...baseLanes, ...taskLanes];
   const cube = scene === 'interactive-cubes';
   const aquarium = scene === 'aquarium-20k';
+  if (ipc && auditedScenes.includes(scene)) lanes.push(...guardLanes);
   if (!strict && cube) lanes.push('task-js-guard', 'task-rust-guard');
   if (!strict && (cube || aquarium)) for (const core of ['js', 'rust', 'dawn']) {
     lanes.push('task-' + core + '-ordinary', 'task-' + core + '-forced');
@@ -125,6 +133,10 @@ for (const scene of scenes) {
   }
   const audit = Object.fromEntries(lanes.map(lane => [lane, cell(scene, lane, 'audit', `pixels/${scene}-${lane}`)]));
   audits[scene] = Object.fromEntries(lanes.map(lane => [lane, drawCounts(audit[lane])]));
+  if (ipc) ipcAudit[scene] = Object.fromEntries(lanes.filter(lane => /-(js|rust)(-guard)?$/.test(lane)).map(lane => {
+    const row = audit[lane];
+    return [lane, Object.fromEntries(ipcKeys.map(key => [key, row.afterFlush[key] - row.before[key]]))];
+  }));
   const pair = (a, b, expectation) => {
     samePose(scene, audit[a], audit[b]);
     const presentation = audit[a].rgba.canvasOnly && audit[b].rgba.canvasOnly ? 'canvas-only' : 'presented';
@@ -148,8 +160,14 @@ for (const scene of scenes) {
   pair('native', 'metal', 'differential');
   pair('task-js', 'task-rust', 'differential');
   pair('task-js', 'task-dawn', 'differential');
-  pair('base-dawn-guard', 'task-dawn-guard', 'exact');
-  pair('task-dawn', 'task-dawn-guard', 'exact');
+  if (ipc) {
+    if (auditedScenes.includes(scene)) for (const core of ['js', 'rust'])
+      pair('base-' + core + '-guard', 'task-' + core + '-guard', 'exact');
+    save('ipc-audit', ipcAudit);
+  } else {
+    pair('base-dawn-guard', 'task-dawn-guard', 'exact');
+    pair('task-dawn', 'task-dawn-guard', 'exact');
+  }
   save('draw-counts', audits);
   save('pixel-comparison', pixels);
 }
@@ -164,8 +182,9 @@ const rows = {};
 for (let round = 0; round < frozen.rounds; round++) {
   for (const [index, scene] of scenes.entries()) {
     const lanes = [...baseLanes, ...taskLanes];
-    if (strict) lanes.push('task-dawn-aa');
-    else if (scene === 'interactive-cubes') lanes.push('task-js-guard', 'task-rust-guard');
+    if (ipc && scene === 'interactive-cubes') lanes.push(...guardLanes);
+    if (strict && !ipc) lanes.push('task-dawn-aa');
+    else if (!strict && scene === 'interactive-cubes') lanes.push('task-js-guard', 'task-rust-guard');
     for (let i = 0; i < lanes.length; i++) {
       const lane = lanes[(i + round + index) % lanes.length];
       const row = cell(scene, lane, 'measure', `frames/${round + 1}-${scene}-${lane}`);
@@ -188,7 +207,7 @@ for (const [scene, group] of Object.entries(rows)) {
       .map(ref => [ref, Object.fromEntries(clocks.map(clock => [clock, values[clock].map((value, i) => ({
         deltaMs: value - summary[ref][clock][i], ratio: value / summary[ref][clock][i],
       }))]))]))]));
-  if (strict) {
+  if (strict && !ipc) {
     const auto = summary['task-dawn'], aa = summary['task-dawn-aa'], guard = summary['task-dawn-guard'];
     guardNoise[scene] = Object.fromEntries(clocks.map(clock => [clock, [0, 1].map(i => {
       const delta = (left, right) => left[clock][i] - right[clock][i];
@@ -203,6 +222,6 @@ for (const [scene, group] of Object.entries(rows)) {
 }
 save('timing', timing);
 save('ratios', ratios);
-if (strict) save('guard-noise', guardNoise);
+if (strict && !ipc) save('guard-noise', guardNoise);
 assert(pixels.filter(row => row.expectation === 'exact').every(row => row.maxDelta === 0),
   'Unexpected pixel difference in pixel-comparison.json');

@@ -15,12 +15,14 @@ const routes = {};
 for (const policy of ['ordinary', 'ready']) {
   const factory = await prepareNodeContextFactory({ runPolicy: policy, audit: true, autoFlush: false });
   try {
+    // Forced-ready can select a certified instanced template before a
+    // varying range is seen. It must decline and keep exact pixels.
     routes[`node-rust-dawn-${policy}`] = await runGeometryProbes((width, height, attributes) => {
       const gl = new NodeCanvas(factory, width, height).getContext('webgl', attributes);
       const hooks = getNodeTestingHooks(gl);
       return { gl, environment: hooks.environment, stats: () => ({ ...hooks.stats }),
         complete: () => gl.finish(), diagnostics: () => hooks.errors.slice(), dispose: () => hooks.dispose() };
-    });
+    }, { contiguousDraws: policy === 'ready' ? 3 : 1 });
   } finally {
     await factory.dispose();
   }
@@ -115,6 +117,10 @@ for (const [route, cases] of Object.entries(routes)) {
       if (JSON.stringify(row.observations) !== JSON.stringify(expected))
         rejected.push({ key, actual: row.observations, expected });
     }
+    if (name === 'rangeCoalescing' &&
+        JSON.stringify(row.observations) !== JSON.stringify({ contiguous: route.endsWith('ready') ? 3 : 1, gap: 2,
+          overlap: 2, 'trailing vertex': 2, 'dirty V': 2, lines: 2 }))
+      rejected.push({ key, reason: 'Unexpected range coalescing counts', observed: row.observations });
     if (name === 'primitives' && row.observations?.fanPhysicalDraws !== 2)
       rejected.push({ key, fanPhysicalDraws: row.observations?.fanPhysicalDraws });
     if (name === 'fusion') {

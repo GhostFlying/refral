@@ -4,6 +4,8 @@ import { vi } from 'vitest';
 export function observeBatchDraws<T>(create: () => T, options: {
   legacy?: boolean;
   runs?: boolean;
+  ranges?: boolean;
+  rangeRecord?: (records: DataView, offset: number, size: number) => void;
   runRecord?: (records: DataView, offset: number, size: number) => void;
   memory?: (memory: WebAssembly.Memory) => void;
   direct?: boolean;
@@ -18,7 +20,9 @@ export function observeBatchDraws<T>(create: () => T, options: {
   const spy = vi.spyOn(prototype, 'exports', 'get').mockImplementationOnce(function (this: WebAssembly.Instance) {
     const raw: WebAssembly.Exports = getExports.call(this);
     const wrapped = { ...raw };
-    if (!options.runs) delete wrapped.rf_batch_optional_capabilities;
+    const capabilities = raw.rf_batch_optional_capabilities;
+    if (typeof capabilities === 'function')
+      wrapped.rf_batch_optional_capabilities = () => capabilities() & ((options.runs ? 16 : 0) | (options.ranges ? 32 : 0));
     options.memory?.(raw.memory as WebAssembly.Memory);
     if (options.legacy) {
       delete wrapped.rf_batch_run_compact;
@@ -50,6 +54,7 @@ export function observeBatchDraws<T>(create: () => T, options: {
             if (options.editTag) records.setUint32(tagOffset, options.editTag(tag), true);
           }
           if (kind === 6) options.runRecord?.(records, offset, size);
+          if (kind === 7) options.rangeRecord?.(records, offset, size);
           if (options.editSize) records.setUint32(offset + 4, options.editSize(size, kind, offset), true);
           offset += 8 + size;
         }

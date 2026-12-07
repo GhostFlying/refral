@@ -678,13 +678,13 @@ it('keeps unresolved draws ordinary, owns row bytes, aligns the next binding and
   expect(host.stats.physicalDraws).toBe(4);
   host.orderedDrawBarrier();
   expect(pass.draw.mock.lastCall).toEqual([3, 2, 2, 0]);
-  expect(pass.setBindGroup.mock.calls.map(([slot]) => slot)).toEqual([0, 1, 2]);
+  expect(pass.setBindGroup.mock.calls.map(([slot]) => slot)).toEqual([1, 2, 0]);
   expect(storageWrites).toEqual([{ offset: 0, bytes: [...new Array(16).fill(1), ...new Array(16).fill(2)] }]);
 
   pass.setBindGroup.mockClear();
   drawRow(9); drawRow(3); drawRow(4);
   host.orderedDrawBarrier();
-  expect(pass.setBindGroup.mock.calls.map(([slot]) => slot)).toEqual([0, 1, 2, 0, 1, 2]);
+  expect(pass.setBindGroup.mock.calls.map(([slot]) => slot)).toEqual([1, 2, 0, 1, 2, 0]);
   expect(storageWrites[1]).toEqual({ offset: 256, bytes: [...new Array(16).fill(3), ...new Array(16).fill(4)] });
   const range = createBindGroup.mock.calls.find(([descriptor]) =>
     Array.from(descriptor.entries).some(entry => entry.binding === 0 && (entry.resource as GPUBufferBinding).offset === 256));
@@ -1414,4 +1414,71 @@ it('admits only the configured validated bulk length outside the ordinary predic
   host.drawRun(op, new Uint8Array(63 * 16), 16, 63);
   expect(host.stats).toMatchObject({ draws: 191, fusedDraws: 64, physicalDraws: 128 });
   await host.dispose();
+});
+
+const angleFragmentDeclaration =
+  '@group(0) @binding(1) var<uniform> ANGLE_defaultUniformBlock : ANGLE_DefaultUniformBlock;';
+
+it.each([
+  [angleFragmentDeclaration, true],
+  ['/* outer /* nested */\n' + angleFragmentDeclaration + '\n*/\n' + angleFragmentDeclaration, true],
+  ['/* outer /* nested */\n' + angleFragmentDeclaration + '\n*/', false],
+  [angleFragmentDeclaration.replace(' @binding', '  @binding'), false],
+  [angleFragmentDeclaration + '\n' + angleFragmentDeclaration, false],
+  [angleFragmentDeclaration + '\n@group( 3u ) @binding(0) var<uniform> other : vec4f;', false],
+] as const)('chooses the safe uniform layout for generated fragment %s', (fragmentWGSL, split) => {
+  const { host, device, pass } = fixture();
+  const op = { ...operation(), program: { ...program(), fragmentUniformBufferSize: 16, fragmentWGSL },
+    attributes: [attribute()], fragmentUniforms: new Uint8Array(16) };
+  const offsets: [number, number[]][] = [];
+  pass.setBindGroup.mockImplementation((slot, _group, values) => {
+    if (slot === 0 || slot === 3) offsets.push([slot, Array.from(values ?? [])]);
+  });
+  host.draw(op);
+  expect(device.createShaderModule.mock.calls[1]![0].code).toBe(split
+    ? fragmentWGSL.slice(0, fragmentWGSL.lastIndexOf(angleFragmentDeclaration)) +
+      angleFragmentDeclaration.replace('@group(0) @binding(1)', '@group(3) @binding(0)')
+    : fragmentWGSL);
+  expect(offsets.splice(0)).toEqual(split ? [[0, [0]], [3, [0]]] : [[0, [0, 0]]]);
+  const next = new Uint8Array(16).fill(9);
+  host.draw({ ...op, vertexUniforms: next, fragmentUniformUnchanged: true });
+  host.draw({ ...op, vertexUniforms: next, fragmentUniforms: next });
+  expect(offsets.splice(0)).toEqual(split ? [[0, [256]], [3, [256]]] : [[0, [256, 0]], [0, [256, 256]]]);
+
+  host['endPass']();
+  host.draw({ ...op, vertexUniforms: next, fragmentUniforms: next, fragmentUniformUnchanged: true });
+  expect(offsets.splice(0)).toEqual(split ? [[0, [256]], [3, [256]]] : [[0, [256, 256]]]);
+  host.flush();
+  const groups = host.stats.bindGroups;
+  for (let i = 0; i < 3; i++) {
+    host.draw(op);
+    host.draw({ ...op, vertexUniforms: next, fragmentUniformUnchanged: true });
+    host.flush();
+  }
+  expect(host.stats.bindGroups).toBe(groups);
+});
+
+it('declines a wider prefix, reuses covered ranges, and stages only dirty V', () => {
+  const { host, pass } = fixture(true, undefined, { mode: 'ordinary' });
+  const op = { ...operation(), program: { ...program(), fragmentUniformBufferSize: 16, fragmentWGSL: angleFragmentDeclaration },
+    attributes: [attribute()], fragmentUniforms: new Uint8Array(16) };
+  const stage = vi.spyOn(host['uniforms'], 'stage');
+  host.draw(op);
+  host.draw(op); // Admit the exact three-vertex prefix before asking for more.
+  expect(host.drawRangeRepeat(op, 3, 3)).toBe(false);
+  expect(pass.draw).toHaveBeenCalledTimes(2);
+  const expanded = { ...op, first: 3, count: 3, vertexCount: 6, fragmentUniformUnchanged: true };
+  host.draw(expanded);
+  pass.setBindGroup.mockClear();
+  stage.mockClear();
+  expect(host.drawRangeRepeat(expanded, 0, 3)).toBe(true);
+  expect(stage).not.toHaveBeenCalled();
+  expect(pass.setBindGroup).not.toHaveBeenCalled();
+  expect(pass.draw).toHaveBeenLastCalledWith(3, 1, 0, 0);
+  expect(host.drawRangeRepeat(expanded, 1, 4, new Uint8Array(16).fill(2))).toBe(true);
+  expect(pass.draw).toHaveBeenLastCalledWith(4, 1, 1, 0);
+  expect(pass.setBindGroup.mock.calls.map(call => call[0])).toEqual([0]);
+  expect(host.stats).toMatchObject({ rangeRepeats: 2, cleanRangeRepeats: 1, rangePrefixMisses: 1 });
+  host.flush();
+  expect(host.drawRangeRepeat(expanded, 1, 3)).toBe(false);
 });

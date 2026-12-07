@@ -217,6 +217,10 @@ export interface SemanticHost {
    * vertex uniform rows. All other fields, including fragment bytes, are shared.
    */
   drawRun?(template: DrawOperation, extraRows: Uint8Array, stride: number, extraCount: number): void;
+  /** Try an adjacent, validated array draw with the same state and fragment bytes as the anchor.
+   * Undefined vertex bytes mean the preceding draw's V is still current. Consume supplied bytes
+   * synchronously. False leaves the draw unissued, so the caller can submit a full operation. */
+  drawRangeRepeat?(anchor: DrawOperation, first: number, count: number, vertex?: Uint8Array): boolean;
   /** Close deferred execution before a mutation without a resource publication callback. */
   orderedDrawBarrier?(): void;
   /** Drop unencoded draws and suppress pending optional work on a lost context. */

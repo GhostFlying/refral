@@ -1,4 +1,4 @@
-import type { DrawingSurface, LinkedProgram, RasterState, TargetSnapshot, TextureBinding, VertexArrayHandle } from '@refral/core-api';
+import type { DrawOperation, DrawingSurface, LinkedProgram, RasterState, TargetSnapshot, TextureBinding, VertexArrayHandle } from '@refral/core-api';
 import { handle, lists, littleEndian, scalars } from './direct.js';
 import type { DrawGeometry } from './render.js';
 
@@ -48,6 +48,7 @@ export const textureReference = 4;
 export const compactFragmentUniforms = 1 << 3;
 export const drawReferenceMask = rasterReference | geometryReference | textureReference | compactFragmentUniforms;
 export const validatedDrawRuns = 1 << 4;
+export const validatedRangeRepeats = 1 << 5;
 const maxRunRows = 4096;
 const maxRunPayload = 8 * 1024 * 1024;
 
@@ -60,6 +61,8 @@ export interface BatchDrawReferences {
   fragmentToken?: object;
   executable?: { id: number; epoch: number; program: LinkedProgram };
   defaultTarget?: TargetSnapshot;
+  rangeAnchor?: DrawOperation | undefined;
+  rangeVertex?: Uint8Array | undefined;
 }
 
 export class Reader {
@@ -145,6 +148,7 @@ export function drawRunFrame(reader: Reader) {
 export function resetDrawReferences(previous: BatchDrawReferences): void {
   previous.raster = previous.geometry = previous.textures = previous.fragmentUniforms =
     previous.fragmentToken = previous.executable = previous.defaultTarget = undefined;
+  previous.rangeAnchor = previous.rangeVertex = undefined;
 }
 
 type Acknowledge = (accepted: boolean) => void;
@@ -176,7 +180,7 @@ export function createCommandBatch(exports: WebAssembly.Exports,
   const hasState = typeof stateVersion === 'function' && stateVersion() === 1 &&
     typeof stateRun === 'function' && typeof stateFinish === 'function';
   const optional = exports.rf_batch_optional_capabilities;
-  const runSupport = hasState && typeof optional === 'function' ? optional() & validatedDrawRuns : 0;
+  const runSupport = hasState && typeof optional === 'function' ? optional() & (validatedDrawRuns | validatedRangeRepeats) : 0;
   const supported = hasState || typeof compact === 'function' ? drawReferenceMask | runSupport : 0;
   const runBatch = hasState ? stateRun : typeof compact === 'function' ? compact : run;
   const finish = hasState ? stateFinish : undefined;
@@ -231,6 +235,7 @@ export function createCommandBatch(exports: WebAssembly.Exports,
         const consume = () => {
           for (let kind; (kind = reader.nextRecord()) !== undefined;) {
             if (kind === 5) {
+              previous.rangeAnchor = previous.rangeVertex = undefined;
               const callback = acknowledgments?.[acknowledged++];
               if (!callback || reader.remaining !== 4) throw new Error('Invalid Rust VAO acknowledgment.');
               callback(reader.u32() === 1);

@@ -17,6 +17,8 @@ export interface DrawRunTestOptions {
   bindingBytes?: number;
   storageSlots?: number;
   fragmentStorageSlots?: number;
+  /** Hold the pre-split ordinary layout for controlled comparisons. */
+  combinedUniforms?: boolean;
   /** Receives the verdict once an optional pipeline request settles. */
   pipeline?: (status: 'ready' | 'failed' | 'shader' | 'limits', mode: DrawRunMode) => void;
 }

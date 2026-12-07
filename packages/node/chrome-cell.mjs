@@ -10,6 +10,7 @@ import { assertOpaqueRgba, assetPath, epoch, hash, height, seed, source, sourceA
 const [scene, route, mode, stem, w, n] = process.argv.slice(2);
 const warmup = Number(w), samples = Number(n);
 const audit = mode === 'audit';
+const combinedUniforms = process.env.REFRAL_BROWSER_COMBINED_UNIFORMS === '1';
 const input = source(scene);
 const core = route === 'chrome-webgl' ? 'native' : route === 'chrome-refral-js' ? 'js' : 'rust';
 assert(['chrome-webgl', 'chrome-refral-js', 'chrome-refral-rust-wasm'].includes(route));
@@ -26,9 +27,35 @@ try {
   const version = browser.version();
   assert.equal(version, '158.0.8127.108', 'Task 177 requires a fresh exact Chrome reference');
   const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
+  if (audit && core !== 'native') await page.addInitScript(() => {
+    // Count uniform encoder calls on both revisions, excluding clear/present
+    // bindings. This instrumentation is never installed for timing.
+    const uniformLayouts = new WeakSet(), uniformGroups = new WeakSet();
+    const device = GPUDevice.prototype;
+    const layout = device.createBindGroupLayout, group = device.createBindGroup;
+    device.createBindGroupLayout = function(descriptor) {
+      const result = layout.call(this, descriptor);
+      if (Array.from(descriptor.entries).some(entry => entry.binding === 0 && entry.visibility === GPUShaderStage.VERTEX))
+        uniformLayouts.add(result);
+      return result;
+    };
+    device.createBindGroup = function(descriptor) {
+      const result = group.call(this, descriptor);
+      if (uniformLayouts.has(descriptor.layout)) uniformGroups.add(result);
+      return result;
+    };
+    const encoder = GPURenderPassEncoder.prototype;
+    const bind = encoder.setBindGroup;
+    const counts = window.uniformBindAudit = { slot0: 0, slot3: 0 };
+    encoder.setBindGroup = function(slot, group, ...offsets) {
+      if (slot === 0 && uniformGroups.has(group)) counts.slot0++;
+      if (slot === 3) counts.slot3++;
+      return bind.call(this, slot, group, ...offsets);
+    };
+  });
   if (input.three) {
     const { runChromeThree } = await import('./three-chrome.mjs');
-    await runChromeThree(page, origin, version, scene, core, mode, stem, warmup, samples, input);
+    await runChromeThree(page, origin, version, scene, core, mode, stem, warmup, samples, input, combinedUniforms);
   } else await runExternal(page, version);
 } finally {
   await browser?.close();
@@ -63,10 +90,11 @@ async function runExternal(page, version) {
     }
   });
   await page.goto(url.href);
-  await page.evaluate(async ({ core, input, seed, epoch, tickDuration, audit }) => {
+  await page.evaluate(async ({ core, input, seed, epoch, tickDuration, audit, combinedUniforms }) => {
     const api = await import('/packages/webgl/src/index.ts');
     const cubeProbe = input.cubemap ? await import('/packages/node/cubemap-audit.mjs') : null;
     const factory = core === 'native' ? null : await api.prepareContextFactory({ core });
+    const testing = combinedUniforms ? (await import('/packages/browser-host/src/draw-runs.ts')).drawRunTesting : null;
     const original = HTMLCanvasElement.prototype.getContext;
     const contexts = new Map();
     let cube;
@@ -75,6 +103,7 @@ async function runExternal(page, version) {
       if (kind !== 'webgl' && kind !== 'experimental-webgl') return original.call(this, kind, attributes);
       if (!contexts.has(this)) {
         const requested = { ...attributes, antialias: false };
+        testing?.set(this, { combinedUniforms: true });
         const gl = factory ? factory(this, requested) : original.call(this, kind, requested);
         contexts.set(this, gl);
         if (gl && audit && cubeProbe) cube = cubeProbe.installCubeAudit(gl);
@@ -149,7 +178,9 @@ async function runExternal(page, version) {
           attributes: gl.getContextAttributes(), setup: cubeProbe ? cubeProbe.cubeReadiness(gl, window) :
             input.aquarium ? aquariumReadiness(gl) : null, startup };
         if (audit) {
-          const before = { ...hooks?.stats };
+          const statistics = () => hooks ? { ...hooks.stats, auditSlot0: window.uniformBindAudit.slot0,
+            auditSlot3: window.uniformBindAudit.slot3 } : {};
+          const before = statistics();
           let setters = 0;
           const ranges = [];
           const method = input.indexed ? 'drawElements' : 'drawArrays';
@@ -162,7 +193,7 @@ async function runExternal(page, version) {
           gl.uniform1f = function(location, value) { setters++; return uniform.call(this, location, value); };
           cube?.beginFrame();
           frame();
-          const afterFlush = { ...hooks?.stats };
+          const afterFlush = statistics();
           const raw = new Uint8Array(result.width * result.height * 4);
           gl.readPixels(0, 0, result.width, result.height, gl.RGBA, gl.UNSIGNED_BYTE, raw);
           await complete();
@@ -183,7 +214,7 @@ async function runExternal(page, version) {
       },
     };
   }, { core, input: { canvasId: input.canvasId, aquarium: input.aquarium, cubemap: input.cubemap,
-    indexed: input.indexed }, seed, epoch, tickDuration, audit });
+    indexed: input.indexed }, seed, epoch, tickDuration, audit, combinedUniforms });
   await page.evaluate(html => { document.open(); document.write(html); document.close(); }, input.html);
   await page.waitForFunction(() => window.nativeScene.ready(), undefined, { polling: 50, timeout: 45000 });
   await page.waitForLoadState('networkidle');

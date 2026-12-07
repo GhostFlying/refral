@@ -16,6 +16,10 @@ BrowserHost and DawnHost. Only `auto-two-stage` requires changing
 fragment bytes before requesting a V+F pipeline. The default remains
 V-only when admitted. The compiler classifies derivative and implicit
 sampling calls in finalized fragment WGSL. Both hosts use the linked
-flag to retain ordinary draw boundaries for those shaders under every
-policy. The distinction is physical draw admission, not a GLSL or
-WebGL validation rule.
+flag to retain ordinary draw boundaries for those shaders by default.
+[Task 188](../tasks/188-implicit-gradient-run-switch.md) adds
+`allowImplicitGradientDrawRuns: true` to relax that host veto in exchange
+for possible driver-level derivative or implicit-LOD rounding differences.
+It leaves `ordinary`, missing metadata, and all certificate and readiness
+checks intact. It does not extend the compiler's V+F proof. The distinction
+is physical draw admission, not a GLSL or WebGL validation rule.

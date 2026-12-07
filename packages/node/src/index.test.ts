@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { GL } from '@refral/core-api';
-import type { Compiler, LogicalHandle } from '@refral/core-api';
+import type { Compiler, LinkedProgram, LogicalHandle } from '@refral/core-api';
 import { getRuntimeTestingHooks } from '@refral/webgl';
 import {
   angleBackendForRoute, createAngleContext, makeNodeImageClass, NodeCanvas, NodeImageData,
@@ -20,7 +20,7 @@ it('selects distinct verification routes in the requested order without loading 
   expect(() => createAngleContext(0, 1, { backend: 'metal' })).toThrow(/target dimensions/);
 });
 
-function recordingBinding() {
+function recordingBinding(recordLinks = false) {
   const contexts: { contextId: number; calls: unknown[][]; disposed: boolean }[] = [];
   const binding: NativeBinding = {
     prepare: () => ({ abi: 7, deviceGeneration: 1, adapter: 'recording-only', maxBufferSize: 4096, maxTextureDimension2D: 128, float32Filterable: false, depthClipControl: false }),
@@ -65,6 +65,7 @@ function recordingBinding() {
           if (op === 'createProgram') return handle('program');
           if (op === 'createShader') return handle('shader');
           if (op === 'prepareCompileShader') return [1, args[0], GL.VERTEX_SHADER, 'test shader', 0];
+          if (op === 'prepareLinkProgram' && recordLinks) return [1, args[0], 1, 2, []];
           if (op === 'createFramebuffer') return handle('framebuffer');
           if (op === 'bindFramebuffer') framebuffer = args[1] as LogicalHandle | null;
           if (op === 'getParameter' && args[0] === GL.FRAMEBUFFER_BINDING) return framebuffer;
@@ -98,7 +99,10 @@ function recordingBinding() {
         uniform3fvList(owner, slot, generation, values) {
           record.calls.push(['u3list', owner, slot, generation, Array.from(values)]);
         },
-        commit() { record.calls.push(['commit']); return false; },
+        commit(...args) {
+          record.calls.push(recordLinks ? ['commit', ...args] : ['commit']);
+          return recordLinks;
+        },
         releaseArtifact() {},
         uniform1f(owner, slot, generation, value) { record.calls.push(['u1', owner, slot, generation, value]); },
         uniform1i(owner, slot, generation, value) { record.calls.push(['u1i', owner, slot, generation, value]); },
@@ -151,6 +155,51 @@ describe('portable Node facade runtime', () => {
     const old = binding.prepare();
     binding.prepare = () => ({ ...old, abi: 0 });
     expect(() => prepareNodeRuntime(binding, compiler)).toThrow(/ABI 7/);
+  });
+
+  it.each([
+    { gradient: true, allow: undefined, policy: 'auto', passesVariant: false },
+    { gradient: true, allow: false, policy: 'auto', passesVariant: false },
+    { gradient: true, allow: true, policy: 'auto', passesVariant: true },
+    { gradient: true, allow: true, policy: 'ordinary', passesVariant: false },
+    { gradient: false, allow: false, policy: 'auto', passesVariant: true },
+    { gradient: false, allow: true, policy: 'auto', passesVariant: true },
+    { gradient: undefined, allow: true, policy: 'auto', passesVariant: false },
+  ] as const)('sends only admitted vertex executables (gradient=$gradient allow=$allow policy=$policy)', async ({
+    gradient, allow, policy, passesVariant,
+  }) => {
+    const { binding, contexts } = recordingBinding(true);
+    const create = vi.spyOn(binding, 'create');
+    const variant = { wgsl: 'certified vertex', entryPoint: 'vs', stride: 16 };
+    const linked: LinkedProgram = {
+      success: true, log: '', attributes: [], uniforms: [], samplers: [], vertexWGSL: '', fragmentWGSL: '',
+      vertexEntryPoint: 'vs', fragmentEntryPoint: 'fs', driverUniformBufferSize: 0,
+      vertexUniformBufferSize: 16, fragmentUniformBufferSize: 0, fragmentUsesImplicitGradients: gradient,
+      buildVertexRunVariant: vi.fn(() => variant),
+    };
+    const factory = prepareNodeRuntime(binding, {
+      compile(source, stage) {
+        return { success: true, log: '', source, stage, version: 1, wgsl: '',
+          attributes: [], uniforms: [], varyings: [], outputs: [], uniformBufferSize: 0 };
+      },
+      link: () => linked,
+    }, { autoFlush: false, runPolicy: policy, allowImplicitGradientDrawRuns: allow });
+    try {
+      const gl = new NodeCanvas(factory, 8, 8).getContext('webgl')!;
+      const program = gl.createProgram()!;
+      for (const stage of [GL.VERTEX_SHADER, GL.FRAGMENT_SHADER]) {
+        const shader = gl.createShader(stage)!;
+        gl.compileShader(shader);
+        gl.attachShader(program, shader);
+      }
+      gl.linkProgram(program);
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({
+        policy, allowImplicitGradientDrawRuns: allow ?? false,
+      }));
+      expect(linked.buildVertexRunVariant).toHaveBeenCalledTimes(passesVariant ? 1 : 0);
+      const commit = contexts[0]!.calls.find(row => row[0] === 'commit' && row[1] === true);
+      expect(commit?.slice(7)).toEqual([linked, passesVariant ? variant : null, null]);
+    } finally { await factory.dispose(); }
   });
 
   it('reuses facade identity, conversion, binding scope, and generation disposal', async () => {

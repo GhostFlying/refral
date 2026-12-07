@@ -308,16 +308,21 @@ for (const lod of ['explicit', 'implicit'] as const) test(
     const { drawRunTesting } = await import(hostURL) as typeof import('../../packages/browser-host/src/draw-runs.js');
     const { createWebGLOnWebGPU, getTestingHooks } = await import(runtimeURL) as typeof import('../../packages/webgl/src/index.js');
     const results = [];
-    for (const route of ['native', 'ordinary-js', 'ordinary-rust', 'ready-js', 'ready-rust'] as Route[]) {
+    const routes = ['native', 'ordinary-js', 'ordinary-rust', 'ready-js', 'ready-rust'];
+    if (lod === 'implicit') routes.push('opt-in-js', 'opt-in-rust', 'opt-in-ordinary-js', 'opt-in-ordinary-rust');
+    for (const route of routes) {
       const canvas = document.createElement('canvas');
       canvas.width = canvas.height = 4;
-      const native = route === 'native', ready = route.startsWith('ready');
+      const native = route === 'native', optIn = route.startsWith('opt-in'), ordinary = route.includes('ordinary');
+      const ready = route.startsWith('ready') || optIn;
+      const expectFusion = !ordinary && (optIn || (ready && lod === 'explicit'));
       const verdicts: string[] = [];
       if (!native) drawRunTesting.set(canvas, { mode: ready ? 'ready' : 'ordinary', cutoff: 2,
         pipeline: status => verdicts.push(status) });
       const attributes = { antialias: false, depth: false, preserveDrawingBuffer: true };
       const context = native ? canvas.getContext('webgl', attributes)!
-        : await createWebGLOnWebGPU(canvas, { version: 1, core: route.endsWith('rust') ? 'rust' : 'js', ...attributes });
+        : await createWebGLOnWebGPU(canvas, { version: 1, core: route.endsWith('rust') ? 'rust' : 'js',
+          runPolicy: ordinary ? 'ordinary' : 'auto', allowImplicitGradientDrawRuns: optIn, ...attributes });
       const gl = context as WebGLRenderingContext;
       const hooks = native ? null : getTestingHooks(context as Awaited<ReturnType<typeof createWebGLOnWebGPU>>);
       const program = gl.createProgram()!;
@@ -368,9 +373,11 @@ for (const lod of ['explicit', 'implicit'] as const) test(
         return [...out];
       };
       draw(); gl.flush();
-      if (ready && lod === 'explicit')
+      if (expectFusion)
         for (let i = 0; i < 100 && !verdicts.length; i++) await new Promise(resolve => setTimeout(resolve, 10));
       const before = hooks?.stats.fusedDraws ?? 0;
+      const beforePhysical = hooks?.stats.physicalDraws ?? 0;
+      const beforeLogical = hooks?.stats.draws ?? 0;
       const pixels = [];
       draw();
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 4, 4, gl.RGBA, gl.UNSIGNED_BYTE, fill(0, 255, 0));
@@ -391,6 +398,8 @@ for (const lod of ['explicit', 'implicit'] as const) test(
       draw();
       await new Promise<void>(resolve => queueMicrotask(resolve));
       const stage = hooks?.stats.fusedDraws ?? 0;
+      const physical = (hooks?.stats.physicalDraws ?? 0) - beforePhysical;
+      const logical = (hooks?.stats.draws ?? 0) - beforeLogical;
       const pixelCanvas = document.createElement('canvas');
       pixelCanvas.width = pixelCanvas.height = 4;
       const twoD = pixelCanvas.getContext('2d')!;
@@ -399,7 +408,7 @@ for (const lod of ['explicit', 'implicit'] as const) test(
       pixels.push(read());
       const errors = hooks ? [...hooks.errors] : [];
       await hooks?.dispose();
-      results.push({ route, verdicts, pixels, feedback, errors, fused: stage - before });
+      results.push({ route, verdicts, pixels, feedback, errors, fused: stage - before, physical, logical, expectFusion });
     }
     return results;
   }, lod);
@@ -409,9 +418,15 @@ for (const lod of ['explicit', 'implicit'] as const) test(
     ]);
     expect(result.feedback, result.route).toBe(0x0502);
     expect(result.errors, result.route).toEqual([]);
-    if (result.route.startsWith('ready') && lod === 'explicit') expect(result.fused, result.route).toBeGreaterThanOrEqual(8);
-    else expect(result.fused, result.route).toBe(0);
-    if (lod === 'implicit') expect(result.verdicts, result.route).toEqual([]);
+    if (result.expectFusion) {
+      expect(result.verdicts, result.route).toEqual(['ready']);
+      expect(result.fused, result.route).toBeGreaterThanOrEqual(8);
+      expect(result.physical, result.route).toBeLessThan(result.logical);
+    } else {
+      expect(result.verdicts, result.route).toEqual([]);
+      expect(result.fused, result.route).toBe(0);
+      expect(result.physical, result.route).toBe(result.logical);
+    }
   }
 });
 

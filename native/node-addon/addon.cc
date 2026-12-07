@@ -297,13 +297,13 @@ struct Context {
   std::array<std::array<uint64_t, 2>, kHotNames.size()> binding_calls{};
 #endif
 
-  Context(Environment& e, const RfContextOptions& o, RunPolicy p, bool audit)
+  Context(Environment& e, const RfContextOptions& o, Host::Config config)
       : env(e),
         device(e.device),
-        host(std::make_unique<Host>(*device, p, audit))
+        host(std::make_unique<Host>(*device, config))
 #ifdef REFRAL_V8_FAST_API
         ,
-        audit_bindings(audit)
+        audit_bindings(config.audit)
 #endif
   {
     auto executor = host->Executor();
@@ -942,8 +942,9 @@ void Commit(const Call& args) {
       exec.v_bytes = Uint(Get(i, p, "vertexUniformBufferSize"));
       exec.f_bytes = Uint(Get(i, p, "fragmentUniformBufferSize"));
       exec.driver_bytes = Uint(Get(i, p, "driverUniformBufferSize"));
-      exec.separate_fragment_draws =
-          !Get(i, p, "fragmentUsesImplicitGradients")->IsFalse();
+      const auto uses_gradients = Get(i, p, "fragmentUsesImplicitGradients");
+      if (uses_gradients->IsBoolean())
+        exec.fragment_uses_implicit_gradients = uses_gradients->IsTrue();
       layout = {attributes.rows.data(), uniforms.rows.data(),
                 attributes.rows.size(), uniforms.rows.size(),
                 exec.v_bytes,           exec.f_bytes,
@@ -1122,14 +1123,18 @@ void Create(const Call& args) {
       throw std::invalid_argument("native context exceeds Dawn limits");
     auto p = Utf8(i, Get(i, o, "policy"));
     const auto policy = p == "auto-two-stage" ? RunPolicy::kAutoTwoStage
-                        : p == "ordinary"    ? RunPolicy::kOrdinary
-                        : p == "two-stage" ? RunPolicy::kTwoStage
-                        : p == "pending"   ? RunPolicy::kPending
-                        : p == "rejected"  ? RunPolicy::kRejected
-                        : p == "ready"     ? RunPolicy::kReady
-                                           : RunPolicy::kAuto;
-    auto c = std::make_unique<Context>(env, config, policy,
-                                       Bool(Get(i, o, "audit")));
+                        : p == "ordinary"     ? RunPolicy::kOrdinary
+                        : p == "two-stage"    ? RunPolicy::kTwoStage
+                        : p == "pending"      ? RunPolicy::kPending
+                        : p == "rejected"     ? RunPolicy::kRejected
+                        : p == "ready"        ? RunPolicy::kReady
+                                              : RunPolicy::kAuto;
+    Host::Config host_config{
+        .policy = policy,
+        .audit = Bool(Get(i, o, "audit")),
+        .allow_implicit_gradient_draw_runs =
+            Get(i, o, "allowImplicitGradientDrawRuns")->IsTrue()};
+    auto c = std::make_unique<Context>(env, config, host_config);
     Local<Object> object;
     if (!env.type.Get(i)
              ->InstanceTemplate()

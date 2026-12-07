@@ -3,9 +3,9 @@ import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { COMPILER_LIMITS, createCompiler, createCompilerRegistry } from '@refral/compiler';
-import { DRAW_RUN_POLICIES, GL, allocateContextId } from '@refral/core-api';
+import { DRAW_RUN_POLICIES, GL, allocateContextId, allowsFragmentDrawRuns } from '@refral/core-api';
 import type {
-  BufferHandle, BufferSnapshot, Compiler, DrawingCore, DrawRunPolicy, LinkedProgram, LogicalHandle, PixelUpload,
+  BufferHandle, BufferSnapshot, Compiler, DrawingCore, DrawRunOptions, DrawRunPolicy, LinkedProgram, LogicalHandle, PixelUpload,
   TargetSnapshot, TextureHandle, TwoStageRunVariant, VertexArrayHandle, VertexRunVariant,
 } from '@refral/core-api';
 import { createRuntimeContextFactory } from '@refral/webgl';
@@ -101,10 +101,11 @@ export interface NativeBinding {
   create(options: {
     width: number; height: number; alpha: boolean; depth: boolean; stencil: boolean; contextId: number;
     attributeLimit: number; maxBufferSize: number; policy: RunPolicy; audit: boolean;
+    allowImplicitGradientDrawRuns?: boolean;
   }): NativeContext;
 }
 
-export interface NodeContextOptions {
+export interface NodeContextOptions extends Omit<DrawRunOptions, 'runPolicy'> {
   compiler?: Compiler;
   compilerBaseURL?: string;
   addonPath?: string;
@@ -177,6 +178,7 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
   const policy = options.runPolicy ?? 'auto';
   if (![...DRAW_RUN_POLICIES, 'pending', 'rejected', 'ready'].includes(policy))
     throw new RangeError('Invalid native draw-run policy.');
+  const allowImplicitGradientDrawRuns = options.allowImplicitGradientDrawRuns === true;
   let poll: ReturnType<typeof setInterval> | undefined;
   let replaceDevice = false;
   function observeLoss(generation: number) {
@@ -216,7 +218,8 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
       let rawWidth = canvas.width, rawHeight = canvas.height;
       let width = dimension(rawWidth), height = dimension(rawHeight);
       const native = binding.create({ width, height, alpha, depth, stencil: attributes.stencil ?? false, contextId,
-        attributeLimit: COMPILER_LIMITS.vertexAttributes, maxBufferSize, policy, audit: options.audit ?? false });
+        attributeLimit: COMPILER_LIMITS.vertexAttributes, maxBufferSize, policy, audit: options.audit ?? false,
+        allowImplicitGradientDrawRuns });
       const registry = createCompilerRegistry(compiler);
       const batch = createNativeBatch(native, release, options.audit);
       let disposed = false, scheduled = false;
@@ -274,7 +277,7 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
           } else {
             const { artifactId, result } = registry.link(vertex, fragment, new Map(bindings));
             const supported = result.success;
-            const runSafe = supported && result.fragmentUsesImplicitGradients === false;
+            const runSafe = supported && allowsFragmentDrawRuns(result.fragmentUsesImplicitGradients, allowImplicitGradientDrawRuns);
             const both = runSafe && (policy === 'two-stage' || policy === 'auto-two-stage')
               ? result.buildTwoStageRunVariant?.(result) : null;
             const run = runSafe && policy !== 'ordinary' && policy !== 'two-stage'
@@ -462,6 +465,7 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
         },
         get errors() { batch.drain(); return native.diagnostics(); },
         environment: { route: NODE_DAWN_ROUTE, adapter: limits.adapter, abi: limits.abi, runPolicy: policy,
+          allowImplicitGradientDrawRuns,
           float32Filterable: limits.float32Filterable, depthClipControl: limits.depthClipControl },
         async capture(t) {
           batch.drain();

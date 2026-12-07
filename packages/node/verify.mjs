@@ -19,15 +19,24 @@ const { values } = parseArgs({ options: {
   'repeat-audit': { type: 'boolean', default: false },
   'no-correctness': { type: 'boolean', default: false },
   'strict-pixels': { type: 'boolean', default: false },
+  'allow-implicit-gradient-runs': { type: 'boolean', default: false },
+  'implicit-gradient-crossover': { type: 'boolean', default: false },
 }});
 const selected = values.scenes.split(','), routes = parseVerificationRoutes(values.routes);
 const rounds = Number(values.rounds), warmup = Number(values.warmup), samples = Number(values.samples);
 assert([rounds, warmup, samples].every(n => Number.isSafeInteger(n) && n > 0));
 assert(selected.length && selected.every(s => scenes.includes(s)) && new Set(selected).size === selected.length);
 const nativeComparison = routes.includes('angle-metal');
-const artifactRoot = resolve('artifacts/node-dawn');
+const crossover = values['implicit-gradient-crossover'];
+const allowImplicitGradientDrawRuns = values['allow-implicit-gradient-runs'] ||
+  process.env.REFRAL_ALLOW_IMPLICIT_GRADIENT_RUNS === '1';
+if (crossover) {
+  assert.deepEqual(selected, ['aquarium-20k'], 'The switch crossover uses the frozen Aquarium 20K workload.');
+  assert(routes.includes('rust-dawn') && nativeComparison, 'The crossover needs rust-dawn and angle-metal.');
+}
+const artifactRoot = resolve('artifacts');
 const output = resolve(values.output);
-assert(output.startsWith(artifactRoot + '/'), 'Keep verification output under artifacts/node-dawn/');
+assert(output.startsWith(artifactRoot + '/'), 'Keep verification output under artifacts/');
 mkdirSync(output, { recursive: true });
 const binaries = ['artifacts/node-dawn/refral.node',
   ...(routes.some(angleBackendForRoute) ? ['artifacts/node-dawn/angle.node', 'artifacts/node-dawn/libprobe_angle.dylib'] : [])];
@@ -55,6 +64,7 @@ const environment = {
   macOS: execFileSync('sw_vers', { encoding: 'utf8' }).trim(),
   hardware: execFileSync('sysctl', ['-n', 'machdep.cpu.brand_string'], { encoding: 'utf8' }).trim(),
   selected, routes, rounds, warmup, samples, digests, dylibs,
+  allowImplicitGradientDrawRuns, implicitGradientCrossover: crossover,
   clock: 'ms, frozen virtual frame time, render and explicit flush, then covering GPU completion in the same frame',
   timingScope: 'CPU includes callback collection, scene input preparation and submission; presentation and allocation audits are off-clock. Browser cells wait for real rAF before starting each sample.',
   chromium: '77a6c69fa3d914688d149bfa4f427f9be4bcc1cb',
@@ -62,26 +72,38 @@ const environment = {
   angle: 'd1c0f87e4626e19a4803cda526afa7eeffbe109a',
 };
 write(join(output, 'environment.json'), environment);
-function run(file, ...args) {
-  const cmd = spawnSync(process.execPath, [`packages/node/${file}`, ...args.map(String)], { stdio: 'inherit' });
+function run(file, args = [], env = process.env) {
+  const cmd = spawnSync(process.execPath, [`packages/node/${file}`, ...args.map(String)], { stdio: 'inherit', env });
   if (cmd.error) throw cmd.error;
   assert.equal(cmd.status, 0, `${file} ${args.join(' ')} failed (${cmd.signal || cmd.status})`);
 }
-const chrome = nativeComparison ? ['chrome-webgl'] : ['chrome-webgl', 'chrome-refral-js', 'chrome-refral-rust-wasm'];
+const browserRefral = ['chrome-refral-js', 'chrome-refral-rust-wasm'];
+const isBrowser = route => route.startsWith('chrome-');
+const isRefral = route => route === 'rust-dawn' || browserRefral.includes(route);
+const chrome = nativeComparison && !crossover ? ['chrome-webgl'] : ['chrome-webgl', ...browserRefral];
 const node = routes.flatMap(route => (route === 'rust-dawn' ? ['auto', 'ordinary'] : ['auto']).map(policy => ({ route, policy })));
-const cells = [...node, ...chrome.map(route => ({ route }))];
-const measureCells = nativeComparison ? node : cells;
-environment.auditCells = cells.map(c => c.policy ? `${c.route}-${c.policy}` : c.route);
-environment.measureCells = measureCells.map(c => c.policy ? `${c.route}-${c.policy}` : c.route);
-const label = ({ route, policy }) => policy ? `${route}-${policy}` : route;
+const defaultCells = [...node, ...chrome.map(route => ({ route }))];
+const pairedCells = defaultCells.filter(c => c.policy !== 'ordinary').flatMap(c =>
+  isRefral(c.route) ? [c, { ...c, implicitGradients: true }] : [c]);
+const cells = crossover ? [...pairedCells, ...['rust-dawn', ...browserRefral].map(route => ({ route, policy: 'ordinary' }))]
+  : defaultCells.map(c => ({ ...c, implicitGradients: isRefral(c.route) && allowImplicitGradientDrawRuns }));
+const measureCells = crossover ? pairedCells : nativeComparison ? cells.filter(c => c.policy) : cells;
+const label = ({ route, policy, implicitGradients }) =>
+  route + (policy ? `-${policy}` : '') + (implicitGradients ? '-implicit-gradients' : '');
+environment.auditCells = cells.map(label);
+environment.measureCells = measureCells.map(label);
+const enabledAutoCells = new Set(cells.filter(c => c.implicitGradients && c.policy !== 'ordinary').map(label));
 function cell(scene, c, mode, stem) {
   const receipt = stem + '.json';
   for (const suffix of ['.json', '-raw.png', '-presented.png', '-canvas-only.png', ...faceNames.map(face => `-face-${face}.png`)])
     rmSync(stem + suffix, { force: true });
   let runnerFailure;
   try {
-    if (c.policy) run('node-cell.mjs', scene, c.route, c.policy, mode, stem, warmup, samples);
-    else run('chrome-cell.mjs', scene, c.route, mode, stem, warmup, samples);
+    const browser = isBrowser(c.route);
+    const env = { ...process.env, REFRAL_ALLOW_IMPLICIT_GRADIENT_RUNS: c.implicitGradients ? '1' : '0' };
+    if (crossover && browser) env.REFRAL_BROWSER_RUN_POLICY = c.policy ?? 'auto';
+    const routeArgs = browser ? [scene, c.route] : [scene, c.route, c.policy];
+    run(browser ? 'chrome-cell.mjs' : 'node-cell.mjs', [...routeArgs, mode, stem, warmup, samples], env);
   } catch (error) {
     if (mode !== 'audit' || !existsSync(receipt)) throw error;
     runnerFailure = String(error);
@@ -128,6 +150,16 @@ function compare(a, b, heatmap) {
     leftSha256: hash(left), rightSha256: hash(right) };
 }
 
+function drawCounts(row) {
+  const stats = row.stats ?? Object.fromEntries(Object.entries(row.afterFlush ?? {})
+    .map(([key, value]) => [key, value - (row.before[key] ?? 0)]));
+  const logical = stats.draws ?? stats.logical_draws ?? row.auditWork?.[1] ??
+    (row.ranges ? row.ranges.length + (row.extraDraws ?? 0) : null);
+  // Native reference lanes have one API draw per command and no Refral fusion counters.
+  return { logical, physical: stats.physicalDraws ?? stats.physical_draws ?? logical,
+    fused: stats.fusedDraws ?? stats.fused_rows ?? 0 };
+}
+
 const failures = [];
 function fail(metadata, error) {
   failures.push({ ...metadata, failure: String(error) });
@@ -164,6 +196,8 @@ function mismatchStatus(row) {
   if (row.scene === 'animometer' && row.pixels <= 3 && row.alpha === 0 && Math.max(...row.max) <= 1)
     return 'known-animometer-rounding';
   if (row.scene.startsWith('aquarium')) {
+    if (!hasControl && [row.left, row.right].some(name => enabledAutoCells.has(name)))
+      return 'implicit-gradient-opt-in-delta';
     if (row.kind === 'canvas-only' && nodeVsChrome && row.alpha === 0 && Math.max(...row.max) <= 1)
       return 'compositor-rounding';
     if (row.kind === 'canvas-only' && !hasControl) return 'unexpected';
@@ -324,13 +358,26 @@ for (const scene of selected) {
         } else if (scene === 'aquarium' || c.policy === 'ordinary') {
           assert.equal(stats.physical_draws, scene === 'aquarium' ? 610 : 20_110);
           assert.equal(stats.fused_rows, 0);
-        } else {
+        } else if (!c.implicitGradients) {
           // The frozen Aquarium fragment programs sample with implicit LOD.
           // Their physical draw boundaries are correctness-critical on Metal.
           assert(stats.run_derivative_denied > 0);
           assert.deepEqual([stats.logical_draws, stats.physical_draws, stats.fused_rows], [20_110, 20_110, 0]);
         }
       return true;
+    });
+    if (!invalidCapture && crossover) attempt(metadata, () => {
+      assert.equal(audit.allowImplicitGradientDrawRuns, c.implicitGradients === true);
+      assert.equal(audit.policy ?? audit.runPolicy, c.policy ?? 'auto');
+      if (typeof audit.adapter === 'string') assert.match(audit.adapter, /Apple M6.*Metal|Metal.*Apple M6/i);
+      else {
+        assert.equal(audit.adapter.isFallbackAdapter, false);
+        assert.match(JSON.stringify(audit.adapter), /apple/i);
+      }
+      const { logical, physical, fused } = drawCounts(audit);
+      assert.equal(logical, 20_110);
+      if (c.implicitGradients) assert(physical < logical && fused > 0);
+      else assert.deepEqual([physical, fused], [logical, 0]);
     });
     const workSignature = row => three ? [row.revision, row.work, row.views, row.assets] : [row.tick, row.randomState, row.html, hash(JSON.stringify(row.ranges ?? [])), row.setters,
       row.cubeWork?.draws, row.cubeWork?.clears];
@@ -362,6 +409,7 @@ for (const scene of selected) {
     });
     if (audit.rgba?.raw && audit.rgba?.presented) work.push({ ...c, invalidCapture, cubeFaces: audit.cubeFaces });
     auditRows.push({ scene, route: label(c), invalidCapture, attributes: audit.attributes, setup: audit.setup,
+      allowImplicitGradientDrawRuns: audit.allowImplicitGradientDrawRuns, drawCounts: drawCounts(audit),
       angle: audit.angle, extensions: audit.extensions,
       readyMs: audit.readyMs, startup: audit.startup, stats: audit.stats, before: audit.before,
       afterFlush: audit.afterFlush, afterFence: audit.afterFence, adapter: audit.adapter, rgba: audit.rgba,
@@ -376,15 +424,17 @@ for (const scene of selected) {
       const left = label(a), right = label(b);
       const row = { scene, kind, left, right, invalidCapture, ...compare(join(folder, `${left}-${kind}.png`),
         join(folder, `${right}-${kind}.png`), join(folder, 'diff', `${left}-${right}-${kind}.png`)) };
-      if (scene === 'aquarium-20k' && kind === 'raw' && left === 'rust-dawn-auto' && right === 'rust-dawn-ordinary')
+      if (scene === 'aquarium-20k' && kind === 'raw' &&
+          (left === 'rust-dawn-auto' && right === 'rust-dawn-ordinary' ||
+           crossover && [a, b].every(c => isRefral(c.route) && !c.implicitGradients)))
         attempt({ scene, route: left, mode: 'pixel-parity' }, () => assert(row.rgbaExact));
       row.nativeTolerance = nativeTolerance(row);
       picture.push({ ...row, status: mismatchStatus(row) });
     }
-    if ((aquarium || cubemap) && (!a.policy || !b.policy)) {
+    if ((aquarium || cubemap) && (isBrowser(a.route) || isBrowser(b.route))) {
       const folder = join(output, 'audit', scene);
       const left = label(a), right = label(b), kind = 'canvas-only';
-      const leftKind = a.policy ? 'presented' : kind, rightKind = b.policy ? 'presented' : kind;
+      const leftKind = isBrowser(a.route) ? kind : 'presented', rightKind = isBrowser(b.route) ? kind : 'presented';
       const row = { scene, kind, left, right, invalidCapture, ...compare(join(folder, `${left}-${leftKind}.png`),
         join(folder, `${right}-${rightKind}.png`), join(folder, 'diff', `${left}-${right}-${kind}.png`)) };
       row.nativeTolerance = nativeTolerance(row);
@@ -430,6 +480,7 @@ if (values.measure) {
           const row = cell(scene, c, 'measure', stem);
           assert.equal(row.cpu.length, samples);
           assert.equal(row.completed.length, samples);
+          assert.equal(row.allowImplicitGradientDrawRuns, c.implicitGradients === true);
           if (isThreeScene(scene)) assert.deepEqual(row.work, threeWork.get(scene));
           return row;
         });

@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -29,7 +30,7 @@ struct Executable {
   std::string both_vertex, both_vertex_entry, run_fragment, run_fragment_entry;
   uint32_t v_bytes = 0, f_bytes = 0, driver_bytes = 0, run_stride = 0;
   uint32_t both_stride = 0, run_f_stride = 0, run_locations = 0, run_variables = 0;
-  bool separate_fragment_draws = true;
+  std::optional<bool> fragment_uses_implicit_gradients;
   std::vector<SampledElement> sampled;
 };
 
@@ -126,7 +127,12 @@ struct Stats {
 
 class Host {
  public:
-  Host(Device& device, RunPolicy policy, bool audit);
+  struct Config {
+    RunPolicy policy = RunPolicy::kAuto;
+    bool audit = false;
+    bool allow_implicit_gradient_draw_runs = false;
+  };
+  Host(Device& device, Config config);
   ~Host();
   Host(const Host&) = delete;
   Host& operator=(const Host&) = delete;

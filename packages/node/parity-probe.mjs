@@ -70,7 +70,58 @@ async function event(target, name) {
   } finally { clearTimeout(deadline); }
 }
 
+async function implicitGradientRuns() {
+  const lanes = [];
+  for (const [runPolicy, allowImplicitGradientDrawRuns] of [['ready', false], ['ready', true], ['ordinary', true]]) {
+    const factory = await prepareNodeContextFactory({ addonPath, runPolicy, allowImplicitGradientDrawRuns,
+      audit: true, autoFlush: false });
+    try {
+      const gl = new NodeCanvas(factory, 4, 4).getContext('webgl', { depth: false });
+      const hooks = getNodeTestingHooks(gl);
+      const program = gl.createProgram();
+      gl.attachShader(program, shader(gl, gl.VERTEX_SHADER, `
+        attribute vec2 p; uniform vec4 tint; varying vec4 c; varying vec2 uv;
+        void main(){c=tint;uv=(p+1.)*.5;gl_Position=vec4(p,0.,1.);}`));
+      gl.attachShader(program, shader(gl, gl.FRAGMENT_SHADER, `
+        precision mediump float; varying vec4 c; varying vec2 uv; uniform sampler2D image;
+        void main(){gl_FragColor=c*texture2D(image,uv);}`));
+      gl.linkProgram(program);
+      assert(gl.getProgramParameter(program, gl.LINK_STATUS), gl.getProgramInfoLog(program));
+      gl.useProgram(program);
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+      const p = gl.getAttribLocation(program, 'p');
+      gl.vertexAttribPointer(p, 2, gl.FLOAT, false, 0, 0);
+      gl.enableVertexAttribArray(p);
+      initializedTexture(gl);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
+      const tint = gl.getUniformLocation(program, 'tint');
+      for (let i = 0; i < 64; i++) {
+        gl.uniform4f(tint, i === 63 ? 0 : 1, i === 63 ? 1 : 0, 0, 1);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      }
+      gl.finish();
+      const pixel = read(gl);
+      assert.deepEqual(pixel, [0, 255, 0, 255]);
+      error(gl);
+      assert.deepEqual(hooks.errors, []);
+      const { logical_draws, physical_draws, fused_rows, two_stage_rows } = hooks.stats;
+      assert.equal(logical_draws, 64);
+      assert.equal(two_stage_rows, 0);
+      if (runPolicy === 'ready' && allowImplicitGradientDrawRuns) {
+        assert(physical_draws < logical_draws);
+        assert(fused_rows > 0);
+      } else assert.deepEqual([physical_draws, fused_rows], [logical_draws, 0]);
+      lanes.push({ runPolicy, allowImplicitGradientDrawRuns, logical_draws, physical_draws, fused_rows, pixel });
+    } finally {
+      await factory.dispose();
+    }
+  }
+  return { name: 'implicit-gradient draw runs opt-in and ordinary override', lanes, pass: true };
+}
+
 try {
+  result.phases.push(await implicitGradientRuns());
   // Check the signed addon callbacks separately from the public WebGL
   // receiver and value-list conversions.
   const raw = addon.create({ width: 1, height: 1, alpha: true, depth: false, stencil: false,

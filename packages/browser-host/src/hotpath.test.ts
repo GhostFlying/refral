@@ -38,7 +38,7 @@ function deferred<T>() {
 }
 
 function fixture(float32Filterable = true, canvas: object = { width: 4, height: 4 },
-  options?: DrawRunTestOptions, runPolicy?: DrawRunPolicy) {
+  options?: DrawRunTestOptions, runPolicy?: DrawRunPolicy, allowImplicitGradientDrawRuns?: boolean) {
   if (options) drawRunTesting.set(canvas as OffscreenCanvas, options);
   const pass = {
     end: vi.fn(), setPipeline: vi.fn(), setViewport: vi.fn(), setScissorRect: vi.fn(), setBlendConstant: vi.fn(),
@@ -80,7 +80,8 @@ function fixture(float32Filterable = true, canvas: object = { width: 4, height: 
   const MockHost = BrowserHost as unknown as new (...args: unknown[]) => BrowserHost;
   const createHost = (surface = canvas, ownsDevice = true, alpha = true, depth = false, stencil = false) =>
     new MockHost(surface, device, context, 'bgra8unorm',
-      { info: {}, features: new Set() }, alpha, depth, stencil, true, null, ownsDevice, undefined, runPolicy);
+      { info: {}, features: new Set() }, alpha, depth, stencil, true, null, ownsDevice, undefined, runPolicy,
+      allowImplicitGradientDrawRuns);
   const host = createHost();
   return { host, createHost, loss, device, pass, encoder, createBindGroup, hasFeature };
 }
@@ -1340,6 +1341,39 @@ it.each(['auto', 'two-stage', 'auto-two-stage'] as const)(
     expect(host.stats).toMatchObject({ draws: 11, physicalDraws: 11, fusedDraws: 0, twoStageRows: 0 });
     await host.dispose();
   });
+
+it.each([
+  { gradient: true, allow: undefined, policy: 'auto', fuses: false },
+  { gradient: true, allow: false, policy: 'auto', fuses: false },
+  { gradient: true, allow: true, policy: 'auto', fuses: true },
+  { gradient: true, allow: true, policy: 'ordinary', fuses: false },
+  { gradient: false, allow: false, policy: 'auto', fuses: true },
+  { gradient: false, allow: true, policy: 'auto', fuses: true },
+  { gradient: undefined, allow: true, policy: 'auto', fuses: false },
+] as const)('admits certified V-only rows (gradient=$gradient allow=$allow policy=$policy)', async ({
+  gradient, allow, policy, fuses,
+}) => {
+  const { host, device } = fixture(true, undefined, { mode: 'ready', cutoff: 2 }, policy, allow);
+  const op = { ...pairedOperation(), program: { ...certified(), fragmentUsesImplicitGradients: gradient } };
+  for (let i = 0; i < 4; i++) host.draw(op);
+  host.flush();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(device.createRenderPipelineAsync).toHaveBeenCalledTimes(fuses ? 1 : 0);
+
+  const before = { ...host.stats };
+  for (let i = 0; i < 4; i++) host.draw(op);
+  host.flush();
+  expect(host.stats.physicalDraws - before.physicalDraws).toBe(fuses ? 2 : 4);
+  expect(host.stats.fusedDraws - before.fusedDraws).toBe(fuses ? 3 : 0);
+
+  const beforeBulk = { ...host.stats };
+  host.drawRun(op, new Uint8Array(3 * 16), 16, 3);
+  host.flush();
+  expect(host.stats.physicalDraws - beforeBulk.physicalDraws).toBe(fuses ? 1 : 4);
+  expect(host.stats.fusedDraws - beforeBulk.fusedDraws).toBe(fuses ? 4 : 0);
+  expect(host.stats.twoStageRows).toBe(0);
+  await host.dispose();
+});
 
 it('promotes on a varying fragment streak, snapshots both rows and falls back once after a fused prefix', async () => {
   const verdict = deferred<string>();

@@ -218,6 +218,8 @@ RfContext* rf_native_create(const RfContextOptions*, const RfExecutorV1*);
 void rf_native_drop(RfContext*);
 RfStatus rf_native_invoke(RfContext*, RfBytes, const RfValue*, size_t,
                           RfReplyFn, void*);
+/* ABI 7 little-endian FIFO. Borrowed writable slab; VAO replies are in place. */
+RfStatus rf_native_drain_batch(RfContext*, uint8_t*, size_t);
 RfStatus rf_native_commit(RfContext*, uint32_t link, RfHandle, uint32_t request,
                           uint32_t artifact, uint32_t success, RfBytes log,
                           const RfLayout*, RfReplyFn, void*);

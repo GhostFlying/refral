@@ -178,3 +178,14 @@ receives a full plan, including live source bytes even when the geometry
 adjacency hint is set. The hint does not certify the size of a packed GPU
 buffer. Native ABI layout verification still uses only Rust and C++.
 Measurements and limitations are in the [Task 180 report](../tasks/180-native-fast-bindings-release.md).
+
+## Task 184 native command transport
+
+Native ABI 7 adds a Node-only FIFO of normalized commands. One fixed,
+non-shared ArrayBuffer per context is bound to the addon, then drained by
+byte length. Rust borrows that prefix synchronously and invokes the same
+core and executor paths as direct calls. A drain consumes the command bytes
+without submitting or waiting for GPU work. The facade drains before every
+direct native call and before changing the default target. The executor
+vtable layout and browser Wasm protocol are unchanged. See
+[Task 184](../tasks/184-native-command-batch.md) for the wire and evidence.

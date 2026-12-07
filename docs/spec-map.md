@@ -339,3 +339,12 @@ unpack flags once. Node does not perform compositor-driven default-buffer
 discard. Real Dawn loss can recreate a device after a canceled loss event,
 whereas a simulated loss still requires the extension's asynchronous
 restore. [Task 179](tasks/179-native-webgl1-parity-cts.md)
+
+[Task 184](tasks/184-native-command-batch.md) changes only the Node
+transport. Fixed float lists are consumed by value at the public call.
+Logical handle ownership, linked uniform types, matrix transpose, and
+draw range and mode errors are still validated by the core in FIFO
+order. Queries, resource updates, context loss and resize cannot overtake
+that FIFO. A queued draw retains the program, bindings and default target
+dimensions at its position in the API sequence. Original uniform, VAO,
+draw and error CTS identities remain unchanged.

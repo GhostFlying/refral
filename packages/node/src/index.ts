@@ -14,6 +14,7 @@ import { inspectNodeImage } from './images.ts';
 import { inspectNodeCanvas, nodeCanvasRevision, registerNodeCanvasCapture } from './canvas.ts';
 import { inspectNodeImageData } from './image-data.ts';
 import type { PlatformImageSource } from '@refral/webgl';
+import { BatchOp, createNativeBatch } from './batch.ts';
 
 export const NODE_DAWN_ROUTE = 'node-rust-dawn';
 export { angleBackendForRoute, createAngleContext, parseVerificationRoutes, verificationRoutes } from './angle.ts';
@@ -51,7 +52,9 @@ type TextureCall = (...args: [...TextureNumbers, data: Uint8Array | null, flags:
 
 export interface NativeContext extends Partial<Record<NormalizedOperation, (...args: unknown[]) => unknown>> {
   invoke(operation: string, args: readonly unknown[]): unknown;
-  takeReleases(): number[];
+  setBatchBuffer(buffer: ArrayBuffer): void;
+  drainBatch(byteLength: number): void;
+  takeReleases(): number[] | null;
   bindBuffer(target: number, buffer: BufferHandle | null): void;
   bindTexture(target: number, texture: TextureHandle | null): void;
   bindVertexArrayOES(handle: VertexArrayHandle | null): boolean | null;
@@ -157,7 +160,7 @@ type Inspect = [BufferHandle, number, number, number, number, Uint8Array];
 /** Internal dependency-injection entry used by portable tests and the package factory. */
 export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, options: NodeContextOptions = {}) {
   const limits = binding.prepare();
-  if (limits.abi !== 6) throw new Error('The Node Dawn addon requires native ABI 6. Rebuild with pnpm native:build.');
+  if (limits.abi !== 7) throw new Error('The Node Dawn addon requires native ABI 7. Rebuild with pnpm native:build.');
   const maxBufferSize = Math.min(limits.maxBufferSize, Number.MAX_SAFE_INTEGER);
   const { maxTextureDimension2D } = limits;
   const capabilities = new Map<number, unknown>([
@@ -217,6 +220,7 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
       const native = binding.create({ width, height, alpha, depth, stencil: attributes.stencil ?? false, contextId,
         attributeLimit: COMPILER_LIMITS.vertexAttributes, maxBufferSize, policy, audit: options.audit ?? false });
       const registry = createCompilerRegistry(compiler);
+      const batch = createNativeBatch(native, release, options.audit);
       let disposed = false, scheduled = false;
       function syncSurface() {
         if (revision) {
@@ -225,6 +229,7 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
         }
         const w = canvas.width, h = canvas.height;
         if (w === rawWidth && h === rawHeight) return;
+        batch.drain();
         rawWidth = w;
         rawHeight = h;
         width = dimension(w);
@@ -236,10 +241,9 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
         scheduled = true;
         queueMicrotask(() => {
           scheduled = false;
-          if (!disposed && !core.isContextLost()) {
-            try { native.flush(); }
-            catch { /* Native execution records the loss/diagnostic. */ }
-          }
+          if (disposed) return;
+          try { if (!core.isContextLost()) native.flush(); }
+          catch { /* Native execution records the loss/diagnostic. */ }
         });
       }
       function target(w: number, h: number, isDefault: boolean): TargetSnapshot {
@@ -250,6 +254,7 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
       }
       function release() {
         const ids = native.takeReleases();
+        if (!ids?.length) return;
         for (const id of ids) native.releaseArtifact(id);
         registry.release(ids);
       }
@@ -259,6 +264,8 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
           if (!prepared) return;
           const [request, shader, stage, source, extensions] = prepared;
           const { artifactId, result } = registry.compile(source, stage === GL.VERTEX_SHADER ? 'vertex' : 'fragment', extensions);
+          // A supplied compiler can invoke GL while preparing its result.
+          batch.drain();
           if (!native.commit(false, shader, request, artifactId, result.success, result.log)) registry.release([artifactId]);
         } else {
           const prepared = native.invoke('prepareLinkProgram', args) as Link | null;
@@ -271,101 +278,113 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
             const supported = result.success;
             const both = supported && policy === 'two-stage' ? result.buildTwoStageRunVariant?.(result) : null;
             const run = supported && policy !== 'two-stage' ? result.buildVertexRunVariant?.(result) : both?.vertex;
+            batch.drain();
             if (!native.commit(true, program, request, artifactId, supported, result.log, result, run, both) || !supported)
               registry.release([artifactId]);
           }
         }
         release();
       }
+      function invoke(op: string, args: readonly unknown[]) {
+        batch.drain();
+        return native.invoke(op, args);
+      }
+      function vector(op: BatchOp.Uniform3fv | BatchOp.Uniform4fv | BatchOp.Matrix3fv | BatchOp.Matrix4fv,
+        location: LogicalHandle | null, value: Float32Array, transpose = false) {
+        if (batch.vector(op, location, value, transpose)) return;
+        batch.fallback();
+        const owner = location?.contextId ?? 0, slot = location?.slot ?? 0, gen = location?.generation ?? 0;
+        switch (op) {
+          case BatchOp.Uniform3fv: native.uniform3fvList(owner, slot, gen, value); break;
+          case BatchOp.Uniform4fv: native.uniform4fv(owner, slot, gen, value); break;
+          case BatchOp.Matrix3fv: native.uniformMatrix3fv(owner, slot, gen, transpose, value); break;
+          case BatchOp.Matrix4fv: native.uniformMatrix4fv(owner, slot, gen, transpose, value); break;
+        }
+      }
       const core: DrawingCore = {
         kind: 'rust', contextId, maxBufferBytes: maxBufferSize,
-        createBuffer: () => native.invoke('createBuffer', []) as BufferHandle | null,
-        bindBuffer(t, h) { native.bindBuffer(t, h); },
+        createBuffer: () => invoke('createBuffer', []) as BufferHandle | null,
+        bindBuffer(t, h) { batch.bind(BatchOp.BindBuffer, t, h); },
         bufferData(t, data, u) {
-          native.invoke('bufferData', [t,
+          invoke('bufferData', [t,
             data instanceof Uint8Array ? safeBytes(data) : data, u]);
         },
-        bufferSubData(t, offset, data) { native.bufferSubData(t, offset, safeBytes(data)); },
-        getBufferParameter: (t, p) => native.invoke('getBufferParameter', [t, p]) as number | null,
-        getBinding: p => native.invoke('getBufferBinding', [p]) as BufferHandle | null,
-        deleteBuffer(h) { native.invoke('deleteBuffer', [h]); },
-        isBuffer: h => native.invoke('isBuffer', [h]) === true,
-        getError: () => native.invoke('getError', []) as number,
-        markLost: () => native.invoke('markLost', []) === true,
-        isContextLost: () => disposed || native.invoke('isContextLost', []) === true,
+        bufferSubData(t, offset, data) { batch.drain(); native.bufferSubData(t, offset, safeBytes(data)); },
+        getBufferParameter: (t, p) => invoke('getBufferParameter', [t, p]) as number | null,
+        getBinding: p => invoke('getBufferBinding', [p]) as BufferHandle | null,
+        deleteBuffer(h) { invoke('deleteBuffer', [h]); },
+        isBuffer: h => invoke('isBuffer', [h]) === true,
+        getError: () => invoke('getError', []) as number,
+        markLost: () => invoke('markLost', []) === true,
+        isContextLost: () => disposed || invoke('isContextLost', []) === true,
         inspectBuffer(h) {
-          const r = native.invoke('inspectBuffer', [h]) as Inspect | null;
+          const r = invoke('inspectBuffer', [h]) as Inspect | null;
           return r ? { handle: r[0], byteLength: r[1], usage: r[2], storageGeneration: r[3], contentVersion: r[4], data: r[5] } satisfies BufferSnapshot : null;
         },
-        uniform1f(location, value) {
-          native.uniform1f(location?.contextId ?? 0, location?.slot ?? 0, location?.generation ?? 0, value);
-        },
-        uniform3fv(location, value) {
-          native.uniform3fv(location?.contextId ?? 0, location?.slot ?? 0, location?.generation ?? 0, value);
-        },
-        uniform1i(location, value) { native.uniform1i(location?.contextId ?? 0, location?.slot ?? 0, location?.generation ?? 0, value); },
-        uniform3fvList(location, value) { native.uniform3fvList(location?.contextId ?? 0, location?.slot ?? 0, location?.generation ?? 0, value); },
-        uniform4fv(location, value) { native.uniform4fv(location?.contextId ?? 0, location?.slot ?? 0, location?.generation ?? 0, value); },
-        uniformMatrix3fv(location, transpose, value) { native.uniformMatrix3fv(location?.contextId ?? 0, location?.slot ?? 0, location?.generation ?? 0, transpose, value); },
-        uniformMatrix4fv(location, transpose, value) { native.uniformMatrix4fv(location?.contextId ?? 0, location?.slot ?? 0, location?.generation ?? 0, transpose, value); },
-        uniform3f(location, x, y, z) { native.uniform3f(location, x, y, z); },
-        bindTexture(target, texture) { native.bindTexture(target, texture); },
-        activeTexture(texture) { native.activeTexture(texture); },
-        depthMask(enabled) { native.depthMask(enabled); },
-        colorMask(r, g, b, a) { native.colorMask(r, g, b, a); },
-        enable(capability) { native.enable(capability); },
-        disable(capability) { native.disable(capability); },
-        viewport(x, y, width, height) { native.viewport(x, y, width, height); },
-        scissor(x, y, width, height) { native.scissor(x, y, width, height); },
-        blendFunc(source, destination) { native.blendFunc(source, destination); },
-        depthFunc(func) { native.depthFunc(func); },
-        cullFace(mode) { native.cullFace(mode); },
-        frontFace(mode) { native.frontFace(mode); },
-        bindVertexArrayOES(handle) {
+        uniform1f: batch.uniform1f,
+        uniform1i: batch.uniform1i,
+        uniform3f: batch.uniform3f,
+        uniform3fv(location, value) { batch.vector(BatchOp.Uniform3fv, location, value); },
+        uniform3fvList(location, value) { vector(BatchOp.Uniform3fv, location, value); },
+        uniform4fv(location, value) { vector(BatchOp.Uniform4fv, location, value); },
+        uniformMatrix3fv(location, transpose, value) { vector(BatchOp.Matrix3fv, location, value, transpose); },
+        uniformMatrix4fv(location, transpose, value) { vector(BatchOp.Matrix4fv, location, value, transpose); },
+        bindTexture(target, texture) { batch.bind(BatchOp.BindTexture, target, texture); },
+        activeTexture(texture) { batch.word(BatchOp.ActiveTexture, texture); },
+        depthMask(enabled) { batch.word(BatchOp.DepthMask, +enabled); },
+        colorMask(r, g, b, a) { batch.word(BatchOp.ColorMask, +r | (+g << 1) | (+b << 2) | (+a << 3)); },
+        enable(capability) { batch.word(BatchOp.Enable, capability); },
+        disable(capability) { batch.word(BatchOp.Disable, capability); },
+        viewport(x, y, width, height) { batch.rect(BatchOp.Viewport, x, y, width, height); },
+        scissor(x, y, width, height) { batch.rect(BatchOp.Scissor, x, y, width, height); },
+        blendFunc: batch.blendFunc,
+        depthFunc(func) { batch.word(BatchOp.DepthFunc, func); },
+        cullFace(mode) { batch.word(BatchOp.CullFace, mode); },
+        frontFace(mode) { batch.word(BatchOp.FrontFace, mode); },
+        enqueueVertexArrayBind(handle, acknowledged) {
           // An extension object can outlive its context generation.
-          return !disposed && native.bindVertexArrayOES(handle) === true;
+          if (!disposed) batch.bindVertexArray(handle, acknowledged);
+          return true;
         },
-        useProgram(program) {
-          native.useProgram(program);
-          release();
-        },
+        useProgram: batch.useProgram,
         clear(mask) {
           syncSurface();
-          native.clear(mask);
+          batch.word(BatchOp.Clear, mask);
           schedule();
         },
         drawArrays(mode, first, count) {
           syncSurface();
-          native.drawArrays(mode, first, count);
+          batch.drawArrays(mode, first, count);
           schedule();
         },
         drawElements(mode, count, type, offset) {
           syncSurface();
-          native.drawElements(mode, count, type, offset);
+          batch.drawElements(mode, count, type, offset);
           schedule();
         },
-        flush() { native.flush(); },
-        finish() { native.finish(); },
+        flush() { batch.drain(); native.flush(); },
+        finish() { batch.drain(); native.finish(); },
         captureTarget() {
           syncSurface();
-          return target(...native.invoke('captureTarget', []) as TargetInfo);
+          return target(...invoke('captureTarget', []) as TargetInfo);
         },
         prepareReadPixels(r) {
           syncSurface();
-          const p = native.invoke('prepareReadPixels',
+          const p = invoke('prepareReadPixels',
             [r.x, r.y, r.width, r.height, r.format, r.type, r.viewType, r.byteLength]) as ReadPlan | null;
           return p && { target: target(p[7], p[8], p[9]), sourceX: p[0], sourceY: p[1], copyWidth: p[2], copyHeight: p[3],
             destinationOffset: p[4], destinationStride: p[5], requiredBytes: p[6] };
         },
         prepareDomTextureUpload(r) {
-          const p = native.invoke('prepareDomTextureUpload',
+          const p = invoke('prepareDomTextureUpload',
             [r.operation === 'texSubImage2D', r.target, r.level, r.internalFormat, r.x, r.y, r.width, r.height,
               r.format, r.type, r.sourceValid, r.sourceContextLost ?? false, r.closedVideoFrame ?? false]) as Int32Array | null;
           return p && { flipY: p[0] === 1, premultiplyAlpha: p[1] === 1, colorSpaceConversion: p[2]! };
         },
         invoke(op, args) {
-          if (op === 'compileShader' || op === 'linkProgram') { linkOrCompile(op, args); return; }
           if (op === 'commandBatchStatsForTesting') return null;
+          batch.drain();
+          if (op === 'compileShader' || op === 'linkProgram') { linkOrCompile(op, args); return; }
           if (op === 'getTranslatedShaderSource') {
             if (disposed) return '';
             const id = native.invoke('getTranslatedShaderArtifact', args);
@@ -409,6 +428,7 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
       const unregister = (options.registerCanvasCapture ?? registerNodeCanvasCapture)(canvas, {
         snapshot() {
           syncSurface();
+          batch.drain();
           const pixels = flipRows(native.read(0, 0, width, height, true), width, height);
           if (alpha && attributes.premultipliedAlpha) {
             for (let i = 0; i < pixels.length; i += 4) {
@@ -432,18 +452,27 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
         inspectImage: options.inspectImage ?? (value => inspectNodeImageData(value) ?? inspectNodeCanvas(value) ?? inspectNodeImage(value)),
         lost,
         recoverDevice: true,
-        releaseLost() { native.releaseLostHost?.(); },
-        get stats() { return native.stats(); },
-        get errors() { return native.diagnostics(); },
+        releaseLost() { batch.drain(); native.releaseLostHost?.(); },
+        get stats() {
+          batch.drain();
+          const stats = native.stats();
+          return options.audit ? { ...stats, ...batch.stats() } : stats;
+        },
+        get errors() { batch.drain(); return native.diagnostics(); },
         environment: { route: NODE_DAWN_ROUTE, adapter: limits.adapter, abi: limits.abi, runPolicy: policy,
           float32Filterable: limits.float32Filterable, depthClipControl: limits.depthClipControl },
         async capture(t) {
+          batch.drain();
           return { width: t.width, height: t.height, data: flipRows(native.read(0, 0, t.width, t.height), t.width, t.height) };
         },
         captureCanvas(t, r = { x: 0, y: 0, width: t.width, height: t.height }) {
+          batch.drain();
           return { width: r.width, height: r.height, data: native.read(r.x, r.y, r.width, r.height) };
         },
-        async dispose() { unregister(); native.dispose(); },
+        async dispose() {
+          try { batch.drain(); }
+          finally { unregister(); native.dispose(); }
+        },
       };
       return { core, host, releaseResources: () => registry.dispose() };
     },

@@ -47,6 +47,29 @@ function recordingBinding() {
           if (op === 'getParameter' && args[0] === GL.UNPACK_COLORSPACE_CONVERSION_WEBGL) return GL.BROWSER_DEFAULT_WEBGL;
           return null;
         },
+        takeReleases() { return []; },
+        bindBuffer(t, h) { record.calls.push(['bindBuffer', t, h]); },
+        bindTexture(t, h) { record.calls.push(['bindTexture', t, h]); },
+        bindVertexArrayOES(h) { record.calls.push(['bindVertexArrayOES', h]); return true; },
+        useProgram(h) { record.calls.push(['useProgram', h]); },
+        uniform3f(h, x, y, z) { record.calls.push(['u3f', h, x, y, z]); },
+        activeTexture(t) { record.calls.push(['activeTexture', t]); },
+        depthMask(on) { record.calls.push(['depthMask', on]); },
+        colorMask(r, g, b, a) { record.calls.push(['colorMask', r, g, b, a]); },
+        enable(c) { record.calls.push(['enable', c]); },
+        disable(c) { record.calls.push(['disable', c]); },
+        viewport(x, y, w, h) { record.calls.push(['viewport', x, y, w, h]); },
+        scissor(x, y, w, h) { record.calls.push(['scissor', x, y, w, h]); },
+        clear(m) { record.calls.push(['clear', m]); },
+        blendFunc(s, d) { record.calls.push(['blendFunc', s, d]); },
+        depthFunc(f) { record.calls.push(['depthFunc', f]); },
+        cullFace(m) { record.calls.push(['cullFace', m]); },
+        frontFace(m) { record.calls.push(['frontFace', m]); },
+        flush() { record.calls.push(['flush']); },
+        finish() { record.calls.push(['finish']); },
+        uniform3fvList(owner, slot, generation, values) {
+          record.calls.push(['u3list', owner, slot, generation, Array.from(values)]);
+        },
         commit: () => false,
         releaseArtifact() {},
         uniform1f(owner, slot, generation, value) { record.calls.push(['u1', owner, slot, generation, value]); },
@@ -129,7 +152,7 @@ describe('portable Node facade runtime', () => {
     vector.fill(9);
     expect(contexts[0]!.calls.at(-1)).toMatchObject(['u3', contexts[0]!.contextId, 3, 1, [1, 2, 3]]);
     gl.uniform3fv(loc, [3, 2, 1]);
-    expect(contexts[0]!.calls.at(-1)).toEqual(['u3', contexts[0]!.contextId, 3, 1, [3, 2, 1]]);
+    expect(contexts[0]!.calls.at(-1)).toEqual(['u3list', contexts[0]!.contextId, 3, 1, [3, 2, 1]]);
     gl.uniform1i(loc, true as unknown as number);
     expect(contexts[0]!.calls.at(-1)).toEqual(['u1i', contexts[0]!.contextId, 3, 1, 1]);
     const matrix = Float32Array.from({ length: 11 }, (_, i) => i);
@@ -142,6 +165,44 @@ describe('portable Node facade runtime', () => {
     await factory.dispose();
     expect(contexts.map(c => c.disposed)).toEqual([true, true]);
     expect(() => factory(canvas)).toThrow(/disposed/);
+  });
+
+  it('keeps synchronous resize and falls back to polling structural canvases', async () => {
+    const { binding, contexts } = recordingBinding();
+    const factory = prepareNodeRuntime(binding, compiler, { autoFlush: false });
+    try {
+      const tracked = new NodeCanvas(factory, 8, 6);
+      const gl = tracked.getContext('webgl')!;
+      const first = contexts[0]!.calls;
+      first.length = 0;
+      tracked.width = { valueOf: () => {
+        tracked.height = 10;
+        gl.drawArrays(GL.TRIANGLES, 0, 3);
+        return 12;
+      } } as unknown as number;
+      tracked.width = 12;
+      gl.clear(GL.COLOR_BUFFER_BIT);
+      expect(first.filter(([name]) => name === 'resize')).toEqual([['resize', 8, 10], ['resize', 12, 10]]);
+      expect(first).toContainEqual(['clear', GL.COLOR_BUFFER_BIT]);
+      expect(gl.drawingBufferWidth).toBe(12);
+
+      let width = 8, reads = 0;
+      class CustomCanvas extends EventTarget {
+        get width() { reads++; return width; }
+        height = 4;
+      }
+      const custom = factory(new CustomCanvas());
+      const second = contexts[1]!.calls;
+      reads = 0;
+      custom.clear(GL.COLOR_BUFFER_BIT);
+      width = 0;
+      custom.drawElements(GL.TRIANGLES, 3, GL.UNSIGNED_SHORT, 0);
+      width = 200;
+      custom.drawArrays(GL.TRIANGLES, 0, 3);
+      expect(reads).toBe(3);
+      expect(second.slice(-5)).toEqual([['clear', GL.COLOR_BUFFER_BIT], ['resize', 1, 4],
+        ['indexed', GL.TRIANGLES, 3, GL.UNSIGNED_SHORT, 0], ['resize', 128, 4], ['draw', GL.TRIANGLES, 0, 3]]);
+    } finally { await factory.dispose(); }
   });
 
   it('keeps caller-owned destination bytes and validates before capture', async () => {

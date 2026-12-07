@@ -1,5 +1,5 @@
 import { createContextInterface, webglInterfaces } from './interfaces.js';
-import type { ContextDispatch, ContextMethods } from './interfaces.js';
+import type { ContextDispatch, ContextMethods, ContextSubmission } from './interfaces.js';
 import { createVertexArrayExtension } from './vertex-arrays.js';
 import { GL, SRGB, BLEND_MINMAX, SHADER_EXTENSIONS, DERIVATIVE_HINT_OES, VERTEX_ARRAY_BINDING_OES, allocateContextId, ExecutionResources } from "@refral/core-api";
 import type { BufferSnapshot, CoreKind, DrawingCore, DrawingSurface } from "@refral/core-api";
@@ -199,7 +199,12 @@ function createGeneration(realm: typeof globalThis, host: FacadeRuntimeHost, cor
       isContextLost: () => core.isContextLost(),
       readPixels: (args: unknown[]) => readPixels(core, host, args),
     });
-  return { core, host, interfaces, bufferFacade, programFacade, resourceFacade, methods, releaseGPU,
+  const submission: ContextSubmission = {
+    ...programFacade.submission, ...resourceFacade.submission, bindBuffer: bufferFacade.bindBuffer,
+    flush() { return core.flush ? core.flush() : core.invoke('flush', []); },
+    finish() { return core.finish ? core.finish() : core.invoke('finish', []); },
+  };
+  return { core, host, interfaces, bufferFacade, programFacade, resourceFacade, methods, submission, releaseGPU,
     supportsArrays, supportsFloat, supportsSrgb,
     coreExtensionNames: Object.values(coreExtensions).map(extension => extension.name),
     enableCoreExtension(name: string): object | null {
@@ -295,7 +300,7 @@ function wrapContext(canvas: RuntimeCanvas, attributes: WebGLContextAttributes,
         current = create();
         observeDeviceLoss(current.host.lost, new WeakRef(lost));
         dispatch.methods = current.methods;
-        dispatch.submission = current.programFacade.submission;
+        dispatch.submission = current.submission;
         current.resourceFacade.domUploads.colorSpace = previous.resourceFacade.domUploads.colorSpace;
         await previous.dispose();
         return true;
@@ -352,11 +357,11 @@ function wrapContext(canvas: RuntimeCanvas, attributes: WebGLContextAttributes,
     return core.invoke(property, args);
   };
   const dispatch: ContextDispatch = {
-    methods: current.methods, submission: current.programFacade.submission, fallback,
+    methods: current.methods, submission: current.submission, fallback,
     queryResult: binding && ((name, result) => binding.queryResult(name, result)),
   };
-  const proxy = createContextInterface(interfaces.context, dispatch);
-  hooks.set(proxy, {
+  const context = createContextInterface(interfaces.context, dispatch);
+  hooks.set(context, {
     core: current.core.kind, route,
     inspectBuffer: buffer => current.bufferFacade.inspect(buffer),
     capture: () => current.host.capture(current.core.captureTarget()),
@@ -376,7 +381,7 @@ function wrapContext(canvas: RuntimeCanvas, attributes: WebGLContextAttributes,
       return disposed;
     },
   });
-  return proxy as unknown as WebGL1PrototypeContext;
+  return context as unknown as WebGL1PrototypeContext;
 }
 
 export async function createWebGLOnWebGPU(canvas: HTMLCanvasElement | OffscreenCanvas,

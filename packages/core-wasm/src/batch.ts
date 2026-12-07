@@ -34,6 +34,14 @@ function isU32(value: unknown): value is number {
   return typeof value === 'number' && value === (value >>> 0);
 }
 
+// Typed call sites use the same wire descriptors as generic enqueue.
+const activeTextureState = stateCommands.get('activeTexture')!;
+const colorMaskState = stateCommands.get('colorMask')!;
+const depthMaskState = stateCommands.get('depthMask')!;
+const depthFuncState = stateCommands.get('depthFunc')!;
+const blendFuncState = stateCommands.get('blendFunc')!;
+const cullFaceState = stateCommands.get('cullFace')!;
+
 export const rasterReference = 1;
 export const geometryReference = 2;
 export const textureReference = 4;
@@ -176,8 +184,8 @@ export function createCommandBatch(exports: WebAssembly.Exports,
   const numericMax = exports.rf_batch_numeric_opcode_max;
   const scalarOpcode = exports.rf_batch_uniform1f_opcode;
   const narrowScalar = typeof scalarOpcode === 'function' && scalarOpcode() === uniform1fOpcode;
-  const numericCommands = typeof numericMax === 'function' && numericMax() >= frontFaceOpcode
-    ? extendedNumericCommands : baseNumericCommands;
+  const hasFrontFace = typeof numericMax === 'function' && numericMax() >= frontFaceOpcode;
+  const numericCommands = hasFrontFace ? extendedNumericCommands : baseNumericCommands;
   const pointer = open() as number;
   if (!pointer) return null;
   let bytes = memory(pointer, capacity);
@@ -263,6 +271,37 @@ export function createCommandBatch(exports: WebAssembly.Exports,
 
   function writeNumbers(start: number, args: unknown[], first: number): void {
     for (let i = 0; i < 4; i++) view.setFloat64(start + 8 * i, (args[first + i] as number | undefined) ?? 0, true);
+  }
+
+  function writeNumeric(opcode: number, x: number, y = 0, z = 0, w = 0): boolean {
+    const start = begin(36, opcode);
+    view.setFloat64(start, x, true);
+    view.setFloat64(start + 8, y, true);
+    view.setFloat64(start + 16, z, true);
+    view.setFloat64(start + 24, w, true);
+    return true;
+  }
+
+  function writeState(state: typeof activeTextureState, x: number, y?: number, z?: number, w?: number): boolean {
+    if (!hasState) return false;
+    const start = begin(state.length, state.opcode);
+    view.setUint32(start, x, true);
+    if (y !== undefined) view.setUint32(start + 4, y, true);
+    if (z !== undefined) view.setUint32(start + 8, z, true);
+    if (w !== undefined) view.setUint32(start + 12, w, true);
+    return true;
+  }
+
+  function writeScalar(opcode: number, location: unknown, x: number, y = 0, z = 0): boolean {
+    const object = handle(location, 'uniform-location');
+    if (!object) return false;
+    const start = begin(48, opcode);
+    writeHandle(start, object);
+    view.setFloat64(start + 12, x, true);
+    view.setFloat64(start + 20, y, true);
+    view.setFloat64(start + 28, z, true);
+    view.setFloat64(start + 36, 0, true);
+    return true;
   }
 
   function scalarArgs(args: unknown[], first: number, count: number): boolean {
@@ -392,13 +431,23 @@ export function createCommandBatch(exports: WebAssembly.Exports,
   }
 
   function enqueueList(list: number, args: unknown[]): boolean {
-    const object = handle(args[0], 'uniform-location');
     const matrix = list >= 8;
     const integer = list >= 4 && list < 8;
     const transpose = matrix ? args[1] : false;
     const values = args[matrix ? 2 : 1];
-    if (!object || typeof transpose !== 'boolean' || !(values instanceof (integer ? Int32Array : Float32Array))
-      || values.byteLength + 24 > capacity) return false;
+    if (typeof transpose !== 'boolean' || !(values instanceof (integer ? Int32Array : Float32Array))) return false;
+    return writeList(list, args[0], transpose, values);
+  }
+
+  function writeList(list: number, location: unknown, transpose: boolean, values: Float32Array | Int32Array): boolean {
+    const object = handle(location, 'uniform-location');
+    if (!object || values.byteLength + 24 > capacity) return false;
+    const integer = list >= 4 && list < 8;
+    // Matrices can still reference caller storage. A full arena drains and
+    // may run JavaScript before returning the writable command region.
+    if (list >= 8 && cursor + 24 + values.byteLength > capacity) {
+      values = new Float32Array(values);
+    }
     const start = begin(24 + values.byteLength, 8 + list);
     writeHandle(start, object);
     view.setUint32(start + 12, Number(transpose), true);
@@ -416,6 +465,12 @@ export function createCommandBatch(exports: WebAssembly.Exports,
     uniform3fv,
     writeUniform1f,
     writeUniform3fv,
+    writeUniform1i: (location: unknown, x: number) => writeScalar(4, location, x),
+    writeUniform3f: (location: unknown, x: number, y: number, z: number) => writeScalar(2, location, x, y, z),
+    writeUniform3fvList: (location: unknown, values: Float32Array) => writeList(2, location, false, values),
+    writeUniform4fv: (location: unknown, values: Float32Array) => writeList(3, location, false, values),
+    writeUniformMatrix3fv: (location: unknown, transpose: boolean, values: Float32Array) => writeList(9, location, transpose, values),
+    writeUniformMatrix4fv: (location: unknown, transpose: boolean, values: Float32Array) => writeList(10, location, transpose, values),
     writeDrawArrays,
     writeDrawElements,
     uniform4fv: (args: unknown[]) => enqueueList(3, args),
@@ -445,6 +500,27 @@ export function createCommandBatch(exports: WebAssembly.Exports,
     bindBuffer(target: number, value: unknown): boolean {
       return hasState && bindState(bindBufferOpcode, 'buffer', target, value);
     },
+    bindTexture(target: number, value: unknown): boolean {
+      return hasState && bindState(bindTextureOpcode, 'texture', target, value);
+    },
+    useProgram(value: unknown): boolean {
+      const object = handle(value, 'program');
+      if (!object) return false;
+      writeHandle(begin(16, 20), object);
+      return true;
+    },
+    clear: (mask: number) => writeNumeric(23, mask),
+    viewport: (x: number, y: number, width: number, height: number) => writeNumeric(24, x, y, width, height),
+    scissor: (x: number, y: number, width: number, height: number) => writeNumeric(25, x, y, width, height),
+    enable: (capability: number) => writeNumeric(26, capability),
+    disable: (capability: number) => writeNumeric(27, capability),
+    frontFace: (mode: number) => hasFrontFace && writeNumeric(frontFaceOpcode, mode),
+    activeTexture: (unit: number) => writeState(activeTextureState, unit),
+    colorMask: (r: boolean, g: boolean, b: boolean, a: boolean) => writeState(colorMaskState, +r, +g, +b, +a),
+    depthMask: (enabled: boolean) => writeState(depthMaskState, +enabled),
+    depthFunc: (func: number) => writeState(depthFuncState, func),
+    blendFunc: (src: number, dst: number) => writeState(blendFuncState, src, dst),
+    cullFace: (mode: number) => writeState(cullFaceState, mode),
     enqueue(operation: string, args: unknown[]): boolean {
       if (operation === 'drawArrays') return drawArrays(args);
       if (operation === 'drawElements') return drawElements(args);

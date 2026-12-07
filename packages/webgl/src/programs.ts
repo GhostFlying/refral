@@ -1,11 +1,11 @@
 import type { ContextMethods, ContextSubmission } from "./interfaces.js";
-import { interfaceRecord, webglInterfaces } from './interfaces.js';
+import { createWrapperSlot, interfaceRecord, webglInterfaces } from './interfaces.js';
 import { GL } from '@refral/core-api';
 import type { BufferHandle, DrawingCore, LogicalHandle } from '@refral/core-api';
 import { requireArguments, toEnum, toSize } from './buffers.js';
 
 type ObjectKind = 'shader' | 'program' | 'uniform-location';
-const objects = new WeakMap<object, LogicalHandle>();
+const objects = createWrapperSlot<LogicalHandle>();
 const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
 const typedArrayTag = Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag)!.get!;
 const typedArrayBuffer = Object.getOwnPropertyDescriptor(typedArrayPrototype, 'buffer')!.get!;
@@ -26,8 +26,7 @@ const matrixViews = new WeakMap<object, Float32Array>();
 
 function unwrap(value: unknown, kind: ObjectKind, nullable = false): LogicalHandle | null {
   if (nullable && (value === null || value === undefined)) return null;
-  const handle = value !== null && (typeof value === 'object' || typeof value === 'function')
-    ? objects.get(value) : undefined;
+  const handle = objects.get(value);
   if (!handle || handle.kind !== kind) throw new TypeError(`Expected a Refral WebGL ${kind}.`);
   return handle;
 }
@@ -163,7 +162,7 @@ export function createProgramFacade(core: DrawingCore, interfaces = webglInterfa
   for (const name of ['linkProgram', 'validateProgram', 'getProgramInfoLog']) {
     method(name, 1, args => [program(args[0])]);
   }
-  for (const name of ['deleteProgram', 'isProgram', 'useProgram']) {
+  for (const name of ['deleteProgram', 'isProgram']) {
     method(name, 1, args => [program(args[0], true)]);
   }
   for (const name of ['attachShader', 'detachShader']) {
@@ -194,12 +193,12 @@ export function createProgramFacade(core: DrawingCore, interfaces = webglInterfa
       (args: unknown[]) => [location(args[0]), convert(args[1]), convert(args[2]), convert(args[3]), convert(args[4])],
     ];
     for (let width = 1; width <= 4; width++) {
-      if (integral || width !== 1) method(`uniform${width}${type}`, width + 1, scalars[width - 1]!);
-      if (integral || width !== 3) method(`uniform${width}${type}v`, 2, args => [location(args[0]), list(args[1], integral)]);
+      if (integral ? width !== 1 : width !== 1 && width !== 3) method(`uniform${width}${type}`, width + 1, scalars[width - 1]!);
+      if (integral || (width !== 3 && width !== 4)) method(`uniform${width}${type}v`, 2, args => [location(args[0]), list(args[1], integral)]);
     }
   }
   for (let width = 1; width <= 4; width++) {
-    if (width >= 2) method(`uniformMatrix${width}fv`, 3, args => [
+    if (width === 2) method('uniformMatrix2fv', 3, args => [
       location(args[0]), Boolean(args[1]), list(args[2], false, true),
     ]);
     method(`vertexAttrib${width}f`, width + 1, args => [
@@ -212,7 +211,7 @@ export function createProgramFacade(core: DrawingCore, interfaces = webglInterfa
   for (const name of ['enableVertexAttribArray', 'disableVertexAttribArray']) {
     method(name, 1, args => [toEnum(args[0])]);
   }
-  const submission: ContextSubmission = {
+  const submission = {
     uniform1f(length, wrapper, x) {
       checkArity('uniform1f', length, 2);
       const loc = location(wrapper);
@@ -220,11 +219,51 @@ export function createProgramFacade(core: DrawingCore, interfaces = webglInterfa
       if (core.uniform1f) core.uniform1f(loc, value);
       else return core.invoke('uniform1f', [loc, value]);
     },
+    uniform1i(length, wrapper, x) {
+      checkArity('uniform1i', length, 2);
+      const loc = location(wrapper), value = integer(x);
+      if (core.uniform1i) core.uniform1i(loc, value);
+      else return core.invoke('uniform1i', [loc, value]);
+    },
+    uniform3f(length, wrapper, x, y, z) {
+      checkArity('uniform3f', length, 4);
+      const loc = location(wrapper), a = float(x), b = float(y), c = float(z);
+      if (core.uniform3f) core.uniform3f(loc, a, b, c);
+      else return core.invoke('uniform3f', [loc, a, b, c]);
+    },
     uniform3fv(length, wrapper, x) {
       checkArity('uniform3fv', length, 2);
       const loc = location(wrapper);
       if (core.uniform3fv && isFixedVec3(x)) core.uniform3fv(loc, x);
-      else return core.invoke('uniform3fv', [loc, list(x, false)]);
+      else {
+        const values = list(x, false) as Float32Array;
+        if (core.uniform3fvList) core.uniform3fvList(loc, values);
+        else return core.invoke('uniform3fv', [loc, values]);
+      }
+    },
+    uniform4fv(length, wrapper, input) {
+      checkArity('uniform4fv', length, 2);
+      const loc = location(wrapper), values = list(input, false) as Float32Array;
+      if (core.uniform4fv) core.uniform4fv(loc, values);
+      else return core.invoke('uniform4fv', [loc, values]);
+    },
+    uniformMatrix3fv(length, wrapper, inputTranspose, input) {
+      checkArity('uniformMatrix3fv', length, 3);
+      const loc = location(wrapper), transpose = Boolean(inputTranspose), values = list(input, false, true) as Float32Array;
+      if (core.uniformMatrix3fv) core.uniformMatrix3fv(loc, transpose, values);
+      else return core.invoke('uniformMatrix3fv', [loc, transpose, values]);
+    },
+    uniformMatrix4fv(length, wrapper, inputTranspose, input) {
+      checkArity('uniformMatrix4fv', length, 3);
+      const loc = location(wrapper), transpose = Boolean(inputTranspose), values = list(input, false, true) as Float32Array;
+      if (core.uniformMatrix4fv) core.uniformMatrix4fv(loc, transpose, values);
+      else return core.invoke('uniformMatrix4fv', [loc, transpose, values]);
+    },
+    useProgram(length, wrapper) {
+      checkArity('useProgram', length, 1);
+      const handle = program(wrapper, true);
+      if (core.useProgram) core.useProgram(handle);
+      else return core.invoke('useProgram', [handle]);
     },
     drawArrays(length, mode, first, count) {
       checkArity('drawArrays', length, 3);
@@ -238,13 +277,31 @@ export function createProgramFacade(core: DrawingCore, interfaces = webglInterfa
       if (core.drawElements) core.drawElements(m, n, t, o);
       else return core.invoke('drawElements', [m, n, t, o]);
     },
-  };
+    viewport(length, x, y, width, height) {
+      checkArity('viewport', length, 4);
+      const a = integer(x), b = integer(y), w = integer(width), h = integer(height);
+      if (core.viewport) core.viewport(a, b, w, h);
+      else return core.invoke('viewport', [a, b, w, h]);
+    },
+    clear(length, mask) {
+      checkArity('clear', length, 1);
+      const value = toEnum(mask);
+      if (core.clear) core.clear(value);
+      else return core.invoke('clear', [value]);
+    },
+  } satisfies Partial<ContextSubmission>;
   methods.uniform1f = args => submission.uniform1f(args.length, args[0], args[1]);
+  methods.uniform1i = args => submission.uniform1i(args.length, args[0], args[1]);
+  methods.uniform3f = args => submission.uniform3f(args.length, args[0], args[1], args[2], args[3]);
   methods.uniform3fv = args => submission.uniform3fv(args.length, args[0], args[1]);
+  methods.uniform4fv = args => submission.uniform4fv(args.length, args[0], args[1]);
+  methods.uniformMatrix3fv = args => submission.uniformMatrix3fv(args.length, args[0], args[1], args[2]);
+  methods.uniformMatrix4fv = args => submission.uniformMatrix4fv(args.length, args[0], args[1], args[2]);
+  methods.useProgram = args => submission.useProgram(args.length, args[0]);
   methods.drawArrays = args => submission.drawArrays(args.length, args[0], args[1], args[2]);
   methods.drawElements = args => submission.drawElements(args.length, args[0], args[1], args[2], args[3]);
-  method('viewport', 4, args => args.slice(0, 4).map(integer));
-  method('clear', 1, args => [toEnum(args[0])]);
+  methods.viewport = args => submission.viewport(args.length, args[0], args[1], args[2], args[3]);
+  methods.clear = args => submission.clear(args.length, args[0]);
   method('clearColor', 4, args => args.slice(0, 4).map(float));
   method('clearDepth', 1, args => [float(args[0])]);
   method('getVertexAttrib', 2, args => [toEnum(args[0]), toEnum(args[1])],

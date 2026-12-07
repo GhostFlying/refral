@@ -11,6 +11,7 @@ const extensions = ['EXT_blend_minmax', 'EXT_depth_clamp', 'EXT_frag_depth', 'EX
   'OES_standard_derivatives', 'OES_texture_float', 'OES_texture_float_linear',
   'OES_vertex_array_object', 'WEBGL_debug_shaders', 'WEBGL_lose_context'];
 const addonPath = process.env.REFRAL_NODE_TEST_ADDON ?? resolve('artifacts/node-dawn/refral.node');
+const addon = createRequire(import.meta.url)(addonPath);
 const factory = await prepareNodeContextFactory({ audit: true, autoFlush: false, addonPath });
 const canvas = new NodeCanvas(factory, 8, 8);
 const gl = canvas.getContext('webgl', { stencil: true });
@@ -70,6 +71,55 @@ async function event(target, name) {
 }
 
 try {
+  // Check the signed addon callbacks separately from the public WebGL
+  // receiver and value-list conversions.
+  const raw = addon.create({ width: 1, height: 1, alpha: true, depth: false, stencil: false,
+    contextId: 0xffff_fffe, attributeLimit: 16, maxBufferSize: 4096, policy: 'ordinary', audit: false });
+  const rawPeer = addon.create({ width: 1, height: 1, alpha: true, depth: false, stencil: false,
+    contextId: 0xffff_ffff, attributeLimit: 16, maxBufferSize: 4096, policy: 'ordinary', audit: false });
+  try {
+    const draw = raw.drawArrays, matrix = raw.uniformMatrix4fv, active = raw.activeTexture;
+    for (const receiver of [null, {}, Object.create(raw), new Proxy(raw, {})]) {
+      assert.throws(() => draw.call(receiver, 4, 0, 0), TypeError);
+      assert.throws(() => active.call(receiver, 0x84c0), TypeError);
+    }
+    assert.throws(() => new draw(), TypeError);
+    assert.throws(() => new active(), TypeError);
+    assert.throws(() => draw.call(new raw.constructor(), 4, 0, 0), TypeError);
+    active.call(rawPeer, 0x84c1);
+    assert.equal(rawPeer.getParameter(0x84e0), 0x84c1);
+    assert.equal(raw.getParameter(0x84e0), 0x84c0);
+
+    const offset = new Float32Array(new ArrayBuffer(72), 8, 16);
+    const exact = offset.subarray(13, 16);
+    raw.uniform3fv(0, 0, 0, exact);
+    raw.uniform4fv(0, 0, 0, offset.subarray(12));
+    matrix.call(raw, 0, 0, 0, false, offset);
+    raw.uniform4fv(0, 0, 0, new Float32Array(0));
+    raw.uniform4fv(0, 0, 0, offset.subarray(16));
+    assert.throws(() => raw.uniform3fv(0, 0, 0, offset), TypeError);
+    const detached = new Float32Array(16);
+    structuredClone(detached.buffer, { transfer: [detached.buffer] });
+    const resizable = new ArrayBuffer(64, { maxByteLength: 128 });
+    const outOfBounds = new Float32Array(resizable, 8, 3);
+    resizable.resize(0);
+    for (const invalid of [detached, new Float32Array(new SharedArrayBuffer(64)),
+      new Float32Array(new ArrayBuffer(64, { maxByteLength: 128 }), 4, 3), outOfBounds]) {
+      assert.throws(() => raw.uniform3fv(0, 0, 0, invalid), /attached, fixed, non-shared/);
+      assert.throws(() => raw.uniform4fv(0, 0, 0, invalid), /attached, fixed, non-shared/);
+      assert.throws(() => matrix.call(raw, 0, 0, 0, false, invalid), /attached, fixed, non-shared/);
+    }
+    assert.equal(raw.invoke('getError', []), 0);
+    raw.dispose();
+    raw.dispose();
+    assert.throws(() => draw.call(raw, 4, 0, 0), { name: 'TypeError', message: /disposed/ });
+    assert.throws(() => active.call(raw, 0x84c0), { name: 'TypeError', message: /disposed/ });
+    assert.equal(rawPeer.getParameter(0x84e0), 0x84c1);
+    result.phases.push({ name: 'signed receivers, disposal, subviews and invalid native storage', pass: true });
+  } finally {
+    raw.dispose();
+    rawPeer.dispose();
+  }
   assert.deepEqual(gl.getSupportedExtensions().toSorted(), extensions.toSorted());
   error(gl);
   assert.equal(gl.isEnabled(0x864f), false);
@@ -219,7 +269,7 @@ try {
   const deviceLost = event(canvas, 'webglcontextlost');
   const otherLost = event(reference, 'webglcontextlost');
   const deviceRestored = event(canvas, 'webglcontextrestored');
-  createRequire(import.meta.url)(addonPath).forceDeviceLossForTesting();
+  addon.forceDeviceLossForTesting();
   const real = await deviceLost;
   assert.match(real.statusMessage, /Refral loss probe/);
   await otherLost;

@@ -44,7 +44,12 @@ function storage(value: unknown): { value: ArrayBufferLike; length: number; vari
 
 export function requireArguments(name: string, args: ArrayLike<unknown>, minimum: number,
   ErrorType: TypeErrorConstructor = TypeError): void {
-  if (args.length < minimum) throw new ErrorType(`${name} requires at least ${minimum} arguments.`);
+  requireArity(name, args.length, minimum, ErrorType);
+}
+
+export function requireArity(name: string, length: number, minimum: number,
+  ErrorType: TypeErrorConstructor = TypeError): void {
+  if (length < minimum) throw new ErrorType(`${name} requires at least ${minimum} arguments.`);
 }
 
 export function toEnum(value: unknown): number {
@@ -119,6 +124,10 @@ export function createBufferFacade(core: BufferCore, interfaces = webglInterface
     return wrapper;
   }
 
+  function bindBuffer(length: number, target: unknown, buffer: unknown) {
+    requireArity('bindBuffer', length, 2);
+    core.bindBuffer(toEnum(target), unwrap(buffer));
+  }
   const methods: ContextMethods = {
     createBuffer: () => {
       if (core.isContextLost()) {
@@ -130,10 +139,7 @@ export function createBufferFacade(core: BufferCore, interfaces = webglInterface
       }
       return wrap(core.createBuffer());
     },
-    bindBuffer: args => {
-      requireArguments('bindBuffer', args, 2);
-      core.bindBuffer(toEnum(args[0]), unwrap(args[1]));
-    },
+    bindBuffer: args => bindBuffer(args.length, args[0], args[1]),
     bufferData: args => {
       requireArguments('bufferData', args, 3);
       const target = toEnum(args[0]);
@@ -164,6 +170,7 @@ export function createBufferFacade(core: BufferCore, interfaces = webglInterface
 
   return {
     methods,
+    bindBuffer,
     wrap,
     binding: (parameter: number) => wrap(core.getBinding(parameter)),
     inspect: (buffer: WebGLBuffer) => {

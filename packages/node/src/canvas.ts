@@ -8,6 +8,17 @@ interface CanvasSnapshot {
 }
 
 const surfaces = new WeakMap<object, { capture?: CanvasSnapshot }>();
+const revisions = new WeakMap<object, { value: number }>();
+
+export function nodeCanvasRevision(canvas: RuntimeCanvas): Readonly<{ value: number }> | undefined {
+  // Structural canvases and subclasses may implement dimensions with their own
+  // getters. The built-in setters are the only source of tracked revisions.
+  const revision = revisions.get(canvas);
+  if (revision && Object.getPrototypeOf(canvas) === NodeCanvas.prototype &&
+      !Object.hasOwn(canvas, 'width') && !Object.hasOwn(canvas, 'height') &&
+      Object.getOwnPropertyDescriptor(NodeCanvas.prototype, 'width')?.get === widthGetter &&
+      Object.getOwnPropertyDescriptor(NodeCanvas.prototype, 'height')?.get === heightGetter) return revision;
+}
 
 export function registerNodeCanvasCapture(canvas: RuntimeCanvas, capture: CanvasSnapshot) {
   const entry = surfaces.get(canvas);
@@ -42,6 +53,7 @@ export function createNodeCanvasContext(canvas: RuntimeCanvas, factory: NodeCont
 export class NodeCanvas extends EventTarget implements RuntimeCanvas {
   #width: number;
   #height: number;
+  readonly #revision = { value: 0 };
   readonly factory: NodeContextFactory;
   readonly #acquire: ReturnType<typeof createNodeCanvasContext>;
   constructor(factory: NodeContextFactory, width = 300, height = 150) {
@@ -50,10 +62,22 @@ export class NodeCanvas extends EventTarget implements RuntimeCanvas {
     this.#width = width >>> 0;
     this.#height = height >>> 0;
     this.#acquire = createNodeCanvasContext(this, factory);
+    revisions.set(this, this.#revision);
   }
   get width() { return this.#width; }
-  set width(value: number) { this.#width = value >>> 0; notifyNodeCanvasResize(this); }
+  set width(value: number) {
+    this.#width = value >>> 0;
+    this.#revision.value++;
+    notifyNodeCanvasResize(this);
+  }
   get height() { return this.#height; }
-  set height(value: number) { this.#height = value >>> 0; notifyNodeCanvasResize(this); }
+  set height(value: number) {
+    this.#height = value >>> 0;
+    this.#revision.value++;
+    notifyNodeCanvasResize(this);
+  }
   getContext(kind: string, attributes?: WebGLContextAttributes) { return this.#acquire(kind, attributes); }
 }
+
+const widthGetter = Object.getOwnPropertyDescriptor(NodeCanvas.prototype, 'width')!.get;
+const heightGetter = Object.getOwnPropertyDescriptor(NodeCanvas.prototype, 'height')!.get;

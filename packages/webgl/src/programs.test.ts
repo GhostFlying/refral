@@ -1,4 +1,5 @@
 import { runInNewContext } from 'node:vm';
+import { types } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import { GL } from '@refral/core-api';
 import type { DrawingCore, LogicalHandle } from '@refral/core-api';
@@ -52,6 +53,25 @@ describe('program facade boundary', () => {
     expect(() => first.methods.attachShader!([foreign])).toThrow(TypeError);
     first.methods.useProgram!([null]);
     expect(first.invoke).toHaveBeenLastCalledWith('useProgram', [null]);
+  });
+
+  it('brands frozen uniform locations without reflective properties or Proxy access', () => {
+    const { methods, invoke, location } = setup();
+    const program = Object.seal(methods.createProgram!([]) as object);
+    const uniform = Object.freeze(methods.getUniformLocation!([program, 'v']) as object);
+    expect(Reflect.ownKeys(uniform)).toEqual([]);
+    const poisoned = Proxy.revocable(uniform, {
+      get() { throw new Error('a brand check must not invoke user code'); },
+      getOwnPropertyDescriptor() { throw new Error('a brand check must not inspect public properties'); },
+    });
+    for (const invalid of [Object.create(uniform), poisoned.proxy]) {
+      expect(() => methods.uniform1i!([invalid, 1])).toThrow(/uniform-location/);
+    }
+    poisoned.revoke();
+    expect(() => methods.uniform1i!([poisoned.proxy, 1])).toThrow(/uniform-location/);
+    const foreignRealm = runInNewContext('(call, wrapper) => call([wrapper, 2])');
+    foreignRealm(methods.uniform1i, uniform);
+    expect(invoke).toHaveBeenLastCalledWith('uniform1i', [location, 2]);
   });
 
   it('preserves DOMString code units and unrestricted float payloads', () => {
@@ -294,6 +314,46 @@ it.each([
   expect(Reflect.apply(operation, context, args)).toEqual({ value: args });
   expect(fallback).toHaveBeenCalledExactlyOnceWith(name, args);
   expect(() => Reflect.apply(operation, new Proxy(context, {}), args)).toThrow(/receiver/);
+});
+
+it.each([false, true])('preserves the interface with hidden browser keys = %s', hidden => {
+  class Parent {}
+  if (hidden) Object.assign(Parent.prototype, { browserOnly: () => undefined });
+  const fallback = vi.fn((_name, args: unknown[]) => args);
+  const gl = createContextInterface(Parent.prototype, { methods: {}, fallback }) as WebGLRenderingContext;
+  expect(types.isProxy(gl)).toBe(hidden);
+  expect(Object.getPrototypeOf(Object.getPrototypeOf(gl))).toBe(Parent.prototype);
+  expect(gl).toBeInstanceOf(Parent);
+  expect(Reflect.ownKeys(gl)).toEqual([]);
+  expect(Object.keys(gl)).toEqual([]);
+  expect('browserOnly' in gl).toBe(false);
+  expect('clear' in gl).toBe(true);
+  const inherited: string[] = [];
+  for (const key in gl) inherited.push(key);
+  expect(inherited).toContain('clear');
+  expect(inherited).not.toContain('browserOnly');
+  Object.defineProperty(gl, 'browserOnly', { value: 11, enumerable: true });
+  expect('browserOnly' in gl).toBe(true);
+  expect(Object.keys(gl)).toEqual(['browserOnly']);
+  Object.freeze(gl);
+  gl.clear(7);
+  expect(fallback).toHaveBeenLastCalledWith('clear', [7]);
+  const proxy = new Proxy(gl, { get() { throw new Error('unexpected receiver property access'); } });
+  expect(() => Reflect.apply(gl.clear, proxy, [7])).toThrow(/receiver/);
+  expect(() => Reflect.apply(gl.clear, Object.create(gl), [7])).toThrow(/receiver/);
+});
+
+it('borrows fixed methods between plain and proxied contexts', () => {
+  const plainSubmit = vi.fn(), proxySubmit = vi.fn();
+  const plain = createContextInterface({}, { methods: {}, fallback: vi.fn(),
+    submission: { clear: plainSubmit } }) as WebGLRenderingContext;
+  const proxy = createContextInterface({ browserOnly: 0 }, { methods: {}, fallback: vi.fn(),
+    submission: { clear: proxySubmit } }) as WebGLRenderingContext;
+  const boundPlain = plain.clear, boundProxy = proxy.clear;
+  boundPlain.call(proxy, 1);
+  boundProxy.call(plain, 2);
+  expect(proxySubmit).toHaveBeenCalledExactlyOnceWith(1, 1);
+  expect(plainSubmit).toHaveBeenCalledExactlyOnceWith(1, 2);
 });
 
 it('converts null and foreign locations in order even when conversion replaces the live dispatch', () => {

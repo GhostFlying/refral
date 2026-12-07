@@ -57,7 +57,9 @@ export function createVertexArrayExtension(core: DrawingCore, bufferPrototype: o
       if (core.enqueueVertexArrayBind?.(handle, accepted => {
         if (accepted) bound = value ?? null;
       })) return;
-      if (core.invoke('bindVertexArrayOES', [handle])) bound = handle ? wrap(handle) : null;
+      const accepted = core.bindVertexArrayOES
+        ? core.bindVertexArrayOES(handle) : core.invoke('bindVertexArrayOES', [handle]);
+      if (accepted) bound = value ?? null;
     },
     deleteVertexArrayOES(value: WebGLVertexArrayObjectOES | null) {
       if (this !== extension) throw new ErrorType('Expected an OES_vertex_array_object receiver.');

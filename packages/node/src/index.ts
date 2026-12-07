@@ -6,12 +6,12 @@ import { COMPILER_LIMITS, createCompiler, createCompilerRegistry } from '@refral
 import { GL, allocateContextId } from '@refral/core-api';
 import type {
   BufferHandle, BufferSnapshot, Compiler, DrawingCore, LinkedProgram, LogicalHandle, PixelUpload,
-  TargetSnapshot, TwoStageRunVariant, VertexRunVariant,
+  TargetSnapshot, TextureHandle, TwoStageRunVariant, VertexArrayHandle, VertexRunVariant,
 } from '@refral/core-api';
 import { createRuntimeContextFactory } from '@refral/webgl';
 import type { FacadeRuntimeHost } from '@refral/webgl';
 import { inspectNodeImage } from './images.ts';
-import { inspectNodeCanvas, registerNodeCanvasCapture } from './canvas.ts';
+import { inspectNodeCanvas, nodeCanvasRevision, registerNodeCanvasCapture } from './canvas.ts';
 import { inspectNodeImageData } from './image-data.ts';
 import type { PlatformImageSource } from '@refral/webgl';
 
@@ -21,29 +21,28 @@ export type { AngleBackend, AngleContext, AngleContextOptions, AngleEnvironment,
 export type RunPolicy = 'auto' | 'ordinary' | 'pending' | 'rejected' | 'ready' | 'two-stage';
 
 const normalizedOperations = [
-  'activeTexture', 'bindTexture', 'texParameteri', 'generateMipmap', 'pixelStorei', 'enable', 'disable',
-  'blendFunc', 'blendFuncSeparate', 'blendEquation', 'blendEquationSeparate', 'blendColor',
-  'depthFunc', 'depthMask', 'depthRange', 'cullFace', 'frontFace', 'colorMask', 'viewport',
+  'texParameteri', 'generateMipmap', 'pixelStorei',
+  'blendFuncSeparate', 'blendEquation', 'blendEquationSeparate', 'blendColor',
+  'depthRange',
   'getParameter', 'getActiveAttrib', 'getActiveUniform', 'getShaderInfoLog', 'getProgramInfoLog',
   'getShaderPrecisionFormat', 'lineWidth',
-  'createVertexArrayOES', 'bindVertexArrayOES', 'deleteVertexArrayOES', 'isVertexArrayOES',
+  'createVertexArrayOES', 'deleteVertexArrayOES', 'isVertexArrayOES',
   'vertexAttrib1f', 'vertexAttrib2f', 'vertexAttrib3f', 'vertexAttrib4f',
   'vertexAttrib1fv', 'vertexAttrib2fv', 'vertexAttrib3fv', 'vertexAttrib4fv',
   'createFramebuffer', 'bindFramebuffer', 'framebufferTexture2D', 'framebufferRenderbuffer',
   'checkFramebufferStatus', 'deleteFramebuffer', 'isFramebuffer', 'getFramebufferAttachmentParameter',
   'createRenderbuffer', 'bindRenderbuffer', 'renderbufferStorage', 'deleteRenderbuffer', 'isRenderbuffer',
   'getRenderbufferParameter', 'copyTexImage2D', 'copyTexSubImage2D',
-  'clear', 'clearColor', 'clearDepth', 'clearStencil', 'scissor', 'isEnabled',
+  'clearColor', 'clearDepth', 'clearStencil', 'isEnabled',
   'stencilMask', 'stencilMaskSeparate', 'stencilFunc', 'stencilFuncSeparate', 'stencilOp', 'stencilOpSeparate',
   'bindAttribLocation', 'createProgram', 'createShader', 'attachShader', 'detachShader', 'deleteShader',
   'deleteProgram', 'isShader', 'isProgram', 'getShaderSource', 'getShaderParameter', 'getProgramParameter',
-  'getAttachedShaders', 'getAttribLocation', 'getUniformLocation', 'getUniform', 'validateProgram', 'useProgram',
+  'getAttachedShaders', 'getAttribLocation', 'getUniformLocation', 'getUniform', 'validateProgram',
   'createTexture', 'deleteTexture', 'isTexture', 'getTexParameter', 'texParameterf', 'hint',
   'sampleCoverage', 'polygonOffset', 'polygonOffsetClampEXT', 'compressedTexImage2D', 'compressedTexSubImage2D', 'vertexAttribPointer',
-  'getVertexAttrib', 'getVertexAttribOffset', 'enableVertexAttribArray', 'disableVertexAttribArray', 'uniform2f', 'uniform3f',
+  'getVertexAttrib', 'getVertexAttribOffset', 'enableVertexAttribArray', 'disableVertexAttribArray', 'uniform2f',
   'uniform4f', 'uniform2i', 'uniform3i', 'uniform4i', 'uniform1fv', 'uniform2fv',
-  'uniform1iv', 'uniform2iv', 'uniform3iv', 'uniform4iv', 'uniformMatrix2fv', 'finish',
-  'flush',
+  'uniform1iv', 'uniform2iv', 'uniform3iv', 'uniform4iv', 'uniformMatrix2fv',
 ] as const;
 type NormalizedOperation = typeof normalizedOperations[number];
 const normalized = new Set<string>(normalizedOperations);
@@ -52,12 +51,33 @@ type TextureCall = (...args: [...TextureNumbers, data: Uint8Array | null, flags:
 
 export interface NativeContext extends Partial<Record<NormalizedOperation, (...args: unknown[]) => unknown>> {
   invoke(operation: string, args: readonly unknown[]): unknown;
+  takeReleases(): number[];
+  bindBuffer(target: number, buffer: BufferHandle | null): void;
+  bindTexture(target: number, texture: TextureHandle | null): void;
+  bindVertexArrayOES(handle: VertexArrayHandle | null): boolean | null;
+  useProgram(program: LogicalHandle | null): void;
+  uniform3f(location: LogicalHandle | null, x: number, y: number, z: number): void;
+  activeTexture(texture: number): void;
+  depthMask(enabled: boolean): void;
+  colorMask(r: boolean, g: boolean, b: boolean, a: boolean): void;
+  enable(capability: number): void;
+  disable(capability: number): void;
+  viewport(x: number, y: number, width: number, height: number): void;
+  scissor(x: number, y: number, width: number, height: number): void;
+  clear(mask: number): void;
+  blendFunc(source: number, destination: number): void;
+  depthFunc(func: number): void;
+  cullFace(mode: number): void;
+  frontFace(mode: number): void;
+  flush(): void;
+  finish(): void;
   commit(link: boolean, handle: LogicalHandle, request: number, artifact: number, success: boolean,
     log: string, program?: LinkedProgram, run?: VertexRunVariant | null, both?: TwoStageRunVariant | null): boolean;
   releaseArtifact(id: number): void;
   uniform1f(contextId: number, slot: number, generation: number, value: number): void;
   uniform1i(contextId: number, slot: number, generation: number, value: number): void;
   uniform3fv(contextId: number, slot: number, generation: number, value: Float32Array): void;
+  uniform3fvList(contextId: number, slot: number, generation: number, value: Float32Array): void;
   uniform4fv(contextId: number, slot: number, generation: number, value: Float32Array): void;
   uniformMatrix3fv(contextId: number, slot: number, generation: number, transpose: boolean, value: Float32Array): void;
   uniformMatrix4fv(contextId: number, slot: number, generation: number, transpose: boolean, value: Float32Array): void;
@@ -190,6 +210,8 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
       };
       const contextId = allocateContextId();
       const alpha = attributes.alpha ?? true, depth = attributes.depth ?? true;
+      const revision = nodeCanvasRevision(canvas);
+      let seenRevision = revision?.value;
       let rawWidth = canvas.width, rawHeight = canvas.height;
       let width = dimension(rawWidth), height = dimension(rawHeight);
       const native = binding.create({ width, height, alpha, depth, stencil: attributes.stencil ?? false, contextId,
@@ -197,6 +219,10 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
       const registry = createCompilerRegistry(compiler);
       let disposed = false, scheduled = false;
       function syncSurface() {
+        if (revision) {
+          if (seenRevision === revision.value) return;
+          seenRevision = revision.value;
+        }
         const w = canvas.width, h = canvas.height;
         if (w === rawWidth && h === rawHeight) return;
         rawWidth = w;
@@ -211,7 +237,7 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
         queueMicrotask(() => {
           scheduled = false;
           if (!disposed && !core.isContextLost()) {
-            try { native.invoke('flush', []); }
+            try { native.flush(); }
             catch { /* Native execution records the loss/diagnostic. */ }
           }
         });
@@ -223,7 +249,7 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
           depthGeneration: 0, colorOpaque: isDefault && !alpha };
       }
       function release() {
-        const ids = native.invoke('takeReleases', []) as number[];
+        const ids = native.takeReleases();
         for (const id of ids) native.releaseArtifact(id);
         registry.release(ids);
       }
@@ -254,7 +280,7 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
       const core: DrawingCore = {
         kind: 'rust', contextId, maxBufferBytes: maxBufferSize,
         createBuffer: () => native.invoke('createBuffer', []) as BufferHandle | null,
-        bindBuffer(t, h) { native.invoke('bindBuffer', [t, h]); },
+        bindBuffer(t, h) { native.bindBuffer(t, h); },
         bufferData(t, data, u) {
           native.invoke('bufferData', [t,
             data instanceof Uint8Array ? safeBytes(data) : data, u]);
@@ -277,6 +303,37 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
         uniform3fv(location, value) {
           native.uniform3fv(location?.contextId ?? 0, location?.slot ?? 0, location?.generation ?? 0, value);
         },
+        uniform1i(location, value) { native.uniform1i(location?.contextId ?? 0, location?.slot ?? 0, location?.generation ?? 0, value); },
+        uniform3fvList(location, value) { native.uniform3fvList(location?.contextId ?? 0, location?.slot ?? 0, location?.generation ?? 0, value); },
+        uniform4fv(location, value) { native.uniform4fv(location?.contextId ?? 0, location?.slot ?? 0, location?.generation ?? 0, value); },
+        uniformMatrix3fv(location, transpose, value) { native.uniformMatrix3fv(location?.contextId ?? 0, location?.slot ?? 0, location?.generation ?? 0, transpose, value); },
+        uniformMatrix4fv(location, transpose, value) { native.uniformMatrix4fv(location?.contextId ?? 0, location?.slot ?? 0, location?.generation ?? 0, transpose, value); },
+        uniform3f(location, x, y, z) { native.uniform3f(location, x, y, z); },
+        bindTexture(target, texture) { native.bindTexture(target, texture); },
+        activeTexture(texture) { native.activeTexture(texture); },
+        depthMask(enabled) { native.depthMask(enabled); },
+        colorMask(r, g, b, a) { native.colorMask(r, g, b, a); },
+        enable(capability) { native.enable(capability); },
+        disable(capability) { native.disable(capability); },
+        viewport(x, y, width, height) { native.viewport(x, y, width, height); },
+        scissor(x, y, width, height) { native.scissor(x, y, width, height); },
+        blendFunc(source, destination) { native.blendFunc(source, destination); },
+        depthFunc(func) { native.depthFunc(func); },
+        cullFace(mode) { native.cullFace(mode); },
+        frontFace(mode) { native.frontFace(mode); },
+        bindVertexArrayOES(handle) {
+          // An extension object can outlive its context generation.
+          return !disposed && native.bindVertexArrayOES(handle) === true;
+        },
+        useProgram(program) {
+          native.useProgram(program);
+          release();
+        },
+        clear(mask) {
+          syncSurface();
+          native.clear(mask);
+          schedule();
+        },
         drawArrays(mode, first, count) {
           syncSurface();
           native.drawArrays(mode, first, count);
@@ -287,6 +344,8 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
           native.drawElements(mode, count, type, offset);
           schedule();
         },
+        flush() { native.flush(); },
+        finish() { native.finish(); },
         captureTarget() {
           syncSurface();
           return target(...native.invoke('captureTarget', []) as TargetInfo);
@@ -328,15 +387,6 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
           if (op === 'drawingBufferStorage') {
             if (core.isContextLost()) return;
             throw new DOMException('drawingBufferStorage is outside the native WebGL1 profile', 'NotSupportedError');
-          }
-          if (op === 'uniform1i' || (op === 'uniform3fv' && (args[1] as Float32Array).length === 3) ||
-              op === 'uniform4fv' || op === 'uniformMatrix3fv' || op === 'uniformMatrix4fv') {
-            const h = args[0] as LogicalHandle | null;
-            const ids = [h?.contextId ?? 0, h?.slot ?? 0, h?.generation ?? 0] as const;
-            if (op === 'uniform1i') native.uniform1i(...ids, args[1] as number);
-            else if (op === 'uniform3fv' || op === 'uniform4fv') native[op](...ids, args[1] as Float32Array);
-            else native[op](...ids, args[1] as boolean, args[2] as Float32Array);
-            return;
           }
           if (op === 'getParameter' && !core.isContextLost()) {
             const p = args[0] as number;

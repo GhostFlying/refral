@@ -8,6 +8,7 @@ import type { VertexPrefix } from './geometry-cache.js';
 import { UniformArena } from './uniform-arena.js';
 import { ClearParameters } from './clear-parameters.js';
 import { DrawRunStorage, drawRunCutoff, drawRunTesting, drawRunWindowDraws, scopedOptional, supportsRunInterface } from './draw-runs.js';
+import { splitFragmentUniforms } from './ordinary-uniforms.js';
 import type { DrawRunMode, DrawRunTestOptions } from './draw-runs.js';
 import { samplerKey } from './sampler-key.js';
 import type {
@@ -114,6 +115,11 @@ interface DrawRunStats {
   fusedRuns: number;
   runStorageBytes: number;
   runFallbacks: number;
+  slot0Binds: number;
+  slot3Binds: number;
+  rangeRepeats: number;
+  cleanRangeRepeats: number;
+  rangePrefixMisses: number;
 }
 
 interface CanvasResizeStats {
@@ -230,6 +236,7 @@ function sameTextureBindings(a: DrawOperation['textures'], b: DrawOperation['tex
 }
 
 interface PassDraw {
+  anchor: DrawOperation | null;
   pass: GPURenderPassEncoder;
   target: Target;
   program: LinkedProgram;
@@ -244,7 +251,6 @@ interface PassDraw {
   vertexCount: number;
   bindings: DrawBindings;
   resources: ProgramResources;
-  uniformLayout: GPUBindGroupLayout;
   textures: DrawOperation['textures'] | null;
   textureWriteEpoch: number;
 }
@@ -346,6 +352,7 @@ interface ProgramResources {
   layout: GPUPipelineLayout;
   sampledElements: { type: number; samplerBinding: number; textureBinding: number }[];
   groups: [GPUBindGroupLayout, GPUBindGroupLayout, GPUBindGroupLayout];
+  fragmentLayout: GPUBindGroupLayout | undefined;
   vertex: GPUShaderModule;
   fragment: GPUShaderModule;
   lastVertexLayout?: PreparedVertexLayout | undefined;
@@ -385,6 +392,8 @@ interface PassBindings {
   uniformOffsetCount: number;
   uniformOffset0: number | undefined;
   uniformOffset1: number | undefined;
+  fragmentGroup: GPUBindGroup | null;
+  fragmentOffset: number | undefined;
   pipeline: GPURenderPipeline | null;
   textureGroup: GPUBindGroup | null;
   driverGroup: GPUBindGroup | null;
@@ -502,6 +511,7 @@ export class BrowserHost implements SemanticHost {
   readonly stats: HostStats & CanvasResizeStats & DrawRunStats = {
     draws: 0, physicalDraws: 0, ordinaryDraws: 0, fusedDraws: 0, fusedRuns: 0, runStorageBytes: 0,
     runFallbacks: 0, passes: 0, submits: 0, copies: 0, uploadedBytes: 0,
+    slot0Binds: 0, slot3Binds: 0, rangeRepeats: 0, cleanRangeRepeats: 0, rangePrefixMisses: 0,
     pipelines: 0, bindGroups: 0, allocatedBufferBytes: 0, allocatedTextureBytes: 0,
     peakAllocatedBufferBytes: 0, peakAllocatedTextureBytes: 0,
     offscreenDiscardProbes: 0, offscreenDiscards: 0, offscreenDiscardIndeterminate: 0,
@@ -541,6 +551,7 @@ export class BrowserHost implements SemanticHost {
   private readonly runCutoff: number;
   private readonly passBindings: PassBindings = {
     uniformLayout: null, uniformGroup: null, uniformOffsetCount: 0, uniformOffset0: undefined, uniformOffset1: undefined,
+    fragmentGroup: null, fragmentOffset: undefined,
     pipeline: null, textureGroup: null, driverGroup: null, vertexBuffers: [],
     indexBuffer: null, indexFormat: null, viewport: null, depthRange: null,
     blendColor: null, stencilReference: -1,
@@ -1218,6 +1229,7 @@ export class BrowserHost implements SemanticHost {
     this.lastPassDraw = null;
     const bindings = this.passBindings;
     bindings.uniformGroup = bindings.uniformLayout = null;
+    bindings.fragmentGroup = null;
     bindings.pipeline = bindings.textureGroup = bindings.driverGroup = null;
     bindings.vertexBuffers.length = 0;
     bindings.indexBuffer = bindings.indexFormat = null;
@@ -1293,9 +1305,16 @@ export class BrowserHost implements SemanticHost {
   }
 
   private createProgramResources(program: LinkedProgram, unfilterableFloatSlots: string): ProgramResources {
+    const split = program.fragmentUniformBufferSize > 0 && this.limits.maxBindGroups >= 4 &&
+      !this.runOptions?.combinedUniforms && splitFragmentUniforms(program.vertexWGSL, program.fragmentWGSL);
+    const fragmentLayout = split ? this.device.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: {
+        type: 'uniform', hasDynamicOffset: true, minBindingSize: program.fragmentUniformBufferSize,
+      } },
+    ] }) : undefined;
     const uniformLayout = this.device.createBindGroupLayout({ entries: [
       { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform", hasDynamicOffset: true } },
-      ...(program.fragmentUniformBufferSize === 0 ? [] : [{ binding: 1, visibility: GPUShaderStage.FRAGMENT,
+      ...(program.fragmentUniformBufferSize === 0 || split ? [] : [{ binding: 1, visibility: GPUShaderStage.FRAGMENT,
         buffer: { type: 'uniform' as const, hasDynamicOffset: true } }]),
     ] });
     const textureEntries: GPUBindGroupLayoutEntry[] = [];
@@ -1318,9 +1337,11 @@ export class BrowserHost implements SemanticHost {
     ] });
     const groups: [GPUBindGroupLayout, GPUBindGroupLayout, GPUBindGroupLayout] =
       [uniformLayout, textureLayout, driverLayout];
-    return { groups, sampledElements, layout: this.device.createPipelineLayout({ bindGroupLayouts: groups }),
+    return { groups, sampledElements, fragmentLayout, layout: this.device.createPipelineLayout({
+      bindGroupLayouts: fragmentLayout ? [...groups, fragmentLayout] : groups,
+    }),
       vertex: this.device.createShaderModule({ code: program.vertexWGSL }),
-      fragment: this.device.createShaderModule({ code: program.fragmentWGSL }),
+      fragment: this.device.createShaderModule({ code: split || program.fragmentWGSL }),
       pipelines: new Map() };
   }
 
@@ -1654,17 +1675,19 @@ export class BrowserHost implements SemanticHost {
     const fragment = program.fragmentUniformBufferSize;
     const fragmentStride = pair?.fragment.stride ?? 0;
     const uniformFragment = both ? 0 : fragment;
+    const fragmentLayout = both ? undefined : resources.fragmentLayout;
+    const groupCount = fragmentLayout ? 4 : 3;
     const sampled = resources.sampledElements.length;
     if (!descriptor?.fragment || vertex.stride !== program.vertexUniformBufferSize ||
         (both && (!pair || !fragmentStride || fragmentStride !== fragment || !supportsRunInterface(l, pair))) ||
         this.runStorage.capacity(vertex.stride, this.runStorage.pageBytes, fragmentStride) < this.runCutoff ||
-        l.maxBindGroups < 3 || l.maxBindingsPerBindGroup < Math.max(sampled * 2, fragment ? 2 : 1) ||
+        l.maxBindGroups < groupCount || l.maxBindingsPerBindGroup < Math.max(sampled * 2, fragment && !fragmentLayout ? 2 : 1) ||
         l.maxDynamicUniformBuffersPerPipelineLayout < (uniformFragment ? 1 : 0) ||
         l.maxUniformBuffersPerShaderStage < (uniformFragment ? 2 : 1) ||
         l.maxUniformBufferBindingSize < Math.max(uniformFragment, program.driverUniformBufferSize) ||
         l.maxSamplersPerShaderStage < sampled || l.maxSampledTexturesPerShaderStage < sampled ||
         seed.operation.attributes.length > Math.min(l.maxVertexBuffers, l.maxVertexAttributes) ||
-        3 + seed.operation.attributes.length > (l.maxBindGroupsPlusVertexBuffers ?? Infinity) ||
+        groupCount + seed.operation.attributes.length > (l.maxBindGroupsPlusVertexBuffers ?? Infinity) ||
         descriptor.vertex.buffers && [...descriptor.vertex.buffers].some(buffer => buffer &&
           (buffer.arrayStride > l.maxVertexBufferArrayStride ||
             [...buffer.attributes].some(attribute => attribute.shaderLocation >= l.maxVertexAttributes)))) {
@@ -1681,7 +1704,7 @@ export class BrowserHost implements SemanticHost {
     void scopedOptional(this.device, () => {
       const layout = this.device.createBindGroupLayout({ entries: [
         { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage', minBindingSize: vertex.stride } },
-        ...(fragment ? [{ binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: both
+        ...(fragment && !fragmentLayout ? [{ binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: both
           ? { type: 'read-only-storage' as const, minBindingSize: fragmentStride }
           : { type: 'uniform' as const, hasDynamicOffset: true, minBindingSize: fragment } }] : []),
       ] });
@@ -1694,7 +1717,9 @@ export class BrowserHost implements SemanticHost {
         fragmentStage = { ...fragmentDescriptor, module, entryPoint: pair.fragment.entryPoint };
       }
       const pending = this.device.createRenderPipelineAsync({ ...descriptor,
-        layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout, resources.groups[1], resources.groups[2]] }),
+        layout: this.device.createPipelineLayout({ bindGroupLayouts: fragmentLayout
+          ? [layout, resources.groups[1], resources.groups[2], fragmentLayout]
+          : [layout, resources.groups[1], resources.groups[2]] }),
         vertex: { ...descriptor.vertex, module, entryPoint: vertex.entryPoint }, fragment: fragmentStage });
       return Promise.all([pending, ...info]).then(([compiled, ...diagnostics]): ReadyRun | null =>
         diagnostics.some(info => info.messages.some(message => message.type === 'error'))
@@ -1708,7 +1733,10 @@ export class BrowserHost implements SemanticHost {
     });
   }
 
-  orderedDrawBarrier(): void { this.flushDrawRun('mutation'); }
+  orderedDrawBarrier(): void {
+    this.flushDrawRun('mutation');
+    if (this.lastPassDraw) this.lastPassDraw.anchor = null;
+  }
 
   discardDrawRun(): void {
     if (this.runsDiscarded) return;
@@ -1734,15 +1762,12 @@ export class BrowserHost implements SemanticHost {
     // resolved template and ordinary bindings without observing the canvas.
     this.useDrawLayout(false);
     this.lastPassDraw = null;
-    const layout = seed.resources.groups[0];
+    this.bindDrawState(pass, operation.state, target, bindings.pipeline, bindings);
     for (let i = 0; i < count; i++) {
       const vertex = data.subarray(i * variant.stride, (i + 1) * variant.stride);
       const at = fragmentStart + i * variant.fragmentStride;
       const rowFragment = variant.fragmentStride ? data.subarray(at, at + variant.fragmentStride) : fragment;
-      const group = this.uniforms.stage(layout, vertex, rowFragment, !variant.fragmentStride && i !== 0);
-      const offsets = this.uniforms.dynamicOffsets(!!rowFragment);
-      if (!i) this.bindDrawState(pass, operation.state, target, bindings.pipeline, bindings, layout, group, offsets);
-      else this.bindUniforms(pass, layout, group, offsets);
+      this.bindOrdinaryUniforms(pass, seed.resources, vertex, rowFragment, !variant.fragmentStride && i !== 0);
       if (operation.indices) pass.drawIndexed(operation.count, 1, operation.indices.offset / elementIndexBytes(operation.indices.type));
       else pass.draw(operation.count, 1, operation.first);
     }
@@ -1769,7 +1794,7 @@ export class BrowserHost implements SemanticHost {
       } else {
         const slice = this.runStorage.reserve(bytes);
         if (!slice) return false;
-        uniforms = this.uniforms.stageRun(variant.layout, slice, fragment);
+        uniforms = this.uniforms.stageRun(variant.layout, slice, fragment, seed.resources.fragmentLayout);
         this.device.queue.writeBuffer(slice.buffer, slice.offset, data as Uint8Array<ArrayBuffer>, start, bytes);
       }
       this.completion.markIssued();
@@ -1780,7 +1805,11 @@ export class BrowserHost implements SemanticHost {
     this.stats.uploadedBytes += bytes + fragmentBytes;
     this.stats.runStorageBytes += bytes + fragmentBytes;
     this.useDrawLayout(true);
-    this.bindDrawState(pass, operation.state, target, variant.pipeline, bindings, variant.layout, uniforms.group, uniforms.offsets);
+    this.bindDrawState(pass, operation.state, target, variant.pipeline, bindings);
+    this.bindUniforms(pass, variant.layout, uniforms.group, uniforms.offsets);
+    // A layout transition invalidates arena adjacency, so keep the staged slot
+    // explicitly for the draw that caused the transition.
+    if (uniforms.fragmentGroup) this.bindFragmentUniforms(pass, uniforms.fragmentGroup);
     if (operation.indices) pass.drawIndexed(operation.count, count,
       operation.indices.offset / elementIndexBytes(operation.indices.type), 0, 0);
     else pass.draw(operation.count, count, operation.first, 0);
@@ -1819,6 +1848,42 @@ export class BrowserHost implements SemanticHost {
     const pending = this.pendingRun;
     if (pending && this.continueDrawRun(pending, operation)) return;
     this.drawChecked(operation);
+  }
+
+  drawRangeRepeat(anchor: DrawOperation, first: number, count: number, vertex?: Uint8Array): boolean {
+    const previous = this.lastPassDraw;
+    if (!previous || previous.anchor !== anchor || this.pendingRun || previous.pass !== this.pass ||
+        previous.geometry.kind !== 'array' || anchor.indices || previous.mode !== GL.TRIANGLES ||
+        this.passBindings.pipeline !== previous.bindings.pipeline) return false;
+    const end = first + count;
+    if (!Number.isInteger(first) || first < 0 || !Number.isInteger(count) || count <= 0 ||
+        count > 0x7fff_ffff || end > 0x8000_0000) return false;
+    if (end > previous.geometry.capacityVertices) {
+      this.stats.rangePrefixMisses++;
+      return false;
+    }
+    if (this.offscreenDiscard || this.lastPresentedTexture) this.resolveTarget(anchor.target);
+    else if (this.sizeObserver && this.batchReplayDepth === 0 && !this.replayingBeforeResize) this.pollCanvasSize();
+    if (this.lastPassDraw !== previous || previous.anchor !== anchor || this.pendingRun) return false;
+    const { pass, resources } = previous;
+    if (vertex) {
+      const fragment = !resources.fragmentLayout && anchor.program.fragmentUniformBufferSize ? anchor.fragmentUniforms : null;
+      const layout = resources.groups[0];
+      const group = this.uniforms.stage(layout, vertex, fragment, true, undefined, !!resources.fragmentLayout);
+      this.bindUniforms(pass, layout, group, this.uniforms.dynamicOffsets(!!fragment));
+    } else this.stats.cleanRangeRepeats++;
+    this.runSeed = undefined;
+    previous.first = first;
+    previous.count = count;
+    previous.vertexCount = end;
+    this.advanceResidentPrefix(end);
+    pass.draw(count, 1, first, 0);
+    this.stats.rangeRepeats++;
+    this.stats.draws++;
+    this.stats.physicalDraws++;
+    this.stats.ordinaryDraws++;
+    this.defaultDirty = true;
+    return true;
   }
 
   drawRun(operation: DrawOperation, extraRows: Uint8Array, stride: number, extraCount: number): void {
@@ -2024,8 +2089,7 @@ export class BrowserHost implements SemanticHost {
         (!previous.textures || (previous.textureWriteEpoch === this.textureWriteEpoch &&
           sameTextureBindings(previous.textures, operation.textures)))) {
       const pass = previous.pass;
-      const group = this.uniforms.stage(previous.uniformLayout, operation.vertexUniforms, fragment, operation.fragmentUniformUnchanged);
-      this.bindUniforms(pass, previous.uniformLayout, group, this.uniforms.dynamicOffsets(!!fragment));
+      this.bindOrdinaryUniforms(pass, previous.resources, operation.vertexUniforms, fragment, operation.fragmentUniformUnchanged);
       if (indices) pass.drawIndexed(operation.count, 1, previous.firstIndex);
       else {
         this.advanceResidentPrefix(operation.vertexCount);
@@ -2041,6 +2105,7 @@ export class BrowserHost implements SemanticHost {
         previous.count = operation.count;
         previous.vertexCount = operation.vertexCount;
       }
+      previous.anchor = operation;
       this.stats.draws++;
       this.stats.physicalDraws++;
       this.stats.ordinaryDraws++;
@@ -2052,9 +2117,8 @@ export class BrowserHost implements SemanticHost {
     const { pipeline, indexBuffer } = draw;
     const pass = this.beginPass(target);
     const bindings = this.passBindings;
-    const uniformLayout = resources.groups[0];
-    const group = this.uniforms.stage(uniformLayout, operation.vertexUniforms, fragment, operation.fragmentUniformUnchanged);
-    this.bindDrawState(pass, state, target, pipeline, draw, uniformLayout, group, this.uniforms.dynamicOffsets(!!fragment));
+    this.bindDrawState(pass, state, target, pipeline, draw);
+    this.bindOrdinaryUniforms(pass, resources, operation.vertexUniforms, fragment, operation.fragmentUniformUnchanged);
     let firstIndex = 0;
     if (points) {
       pass.draw(4, operation.count, 0, indices ? 0 : operation.first);
@@ -2073,10 +2137,9 @@ export class BrowserHost implements SemanticHost {
       pass.drawIndexed(operation.count, 1, firstIndex);
     } else pass.draw(operation.count, 1, operation.first);
     if (canReusePass && geometry && geometry === this.residentGeometry) {
-      this.lastPassDraw = { pass, target, program, state, mode, geometry, attributes: operation.attributes,
+      this.lastPassDraw = { anchor: operation, pass, target, program, state, mode, geometry, attributes: operation.attributes,
         indexOffset: indices?.offset ?? 0, count: operation.count, firstIndex,
         first: operation.first, vertexCount: operation.vertexCount, bindings: draw, resources,
-        uniformLayout: resources.groups[0],
         textures: resources.sampledElements.length ? operation.textures : null, textureWriteEpoch: this.textureWriteEpoch };
     }
     if (!needsIndexExpansion) {
@@ -2230,6 +2293,7 @@ export class BrowserHost implements SemanticHost {
         bindings.uniformOffset0 === first && bindings.uniformOffset1 === second) return;
     if (Array.isArray(offsets)) pass.setBindGroup(0, group, offsets);
     else pass.setBindGroup(0, group, offsets, 0, count);
+    this.stats.slot0Binds++;
     bindings.uniformGroup = group;
     bindings.uniformLayout = layout;
     bindings.uniformOffsetCount = count;
@@ -2237,9 +2301,28 @@ export class BrowserHost implements SemanticHost {
     bindings.uniformOffset1 = second;
   }
 
+  private bindFragmentUniforms(pass: GPURenderPassEncoder, group: GPUBindGroup): void {
+    const bindings = this.passBindings;
+    const offsets = this.uniforms.fragmentOffset;
+    const offset = offsets[0];
+    if (bindings.fragmentGroup === group && bindings.fragmentOffset === offset) return;
+    pass.setBindGroup(3, group, offsets, 0, 1);
+    bindings.fragmentGroup = group;
+    bindings.fragmentOffset = offset;
+    this.stats.slot3Binds++;
+  }
+
+  private bindOrdinaryUniforms(pass: GPURenderPassEncoder, resources: ProgramResources,
+    vertex: Uint8Array, fragment: Uint8Array | null, unchanged = false): void {
+    const layout = resources.groups[0];
+    const fragmentLayout = resources.fragmentLayout;
+    const group = this.uniforms.stage(layout, vertex, fragment, unchanged, fragmentLayout);
+    this.bindUniforms(pass, layout, group, this.uniforms.dynamicOffsets(!!fragment && !fragmentLayout));
+    if (fragmentLayout) this.bindFragmentUniforms(pass, this.uniforms.fragmentGroup!);
+  }
+
   private bindDrawState(pass: GPURenderPassEncoder, state: RasterState, target: Target,
-    pipeline: GPURenderPipeline, draw: DrawBindings, uniformLayout: GPUBindGroupLayout, uniformGroup: GPUBindGroup,
-    uniformOffsets: number[] | Uint32Array<ArrayBuffer>): void {
+    pipeline: GPURenderPipeline, draw: DrawBindings): void {
     const [x, y, width, height] = state.viewport;
     const depthRange = state.depthRange;
     const { textureGroup, driverGroup, vertexBuffers, indexBuffer, indexFormat } = draw;
@@ -2249,6 +2332,7 @@ export class BrowserHost implements SemanticHost {
       bindings.pipeline = pipeline;
       // Do not rely on bindings surviving a pipeline compatibility change.
       bindings.uniformGroup = null;
+      bindings.fragmentGroup = null;
     }
     const viewport = bindings.viewport;
     if (!viewport || viewport[0] !== x || viewport[1] !== y || viewport[2] !== width || viewport[3] !== height ||
@@ -2276,7 +2360,6 @@ export class BrowserHost implements SemanticHost {
       bindings.blendColor = usesConstantAlphaRGB ? [r, g, b, blendAlpha] : state.blendColor;
       pass.setBlendConstant(bindings.blendColor);
     }
-    this.bindUniforms(pass, uniformLayout, uniformGroup, uniformOffsets);
     if (bindings.textureGroup !== textureGroup) {
       pass.setBindGroup(1, textureGroup);
       bindings.textureGroup = textureGroup;

@@ -1277,3 +1277,59 @@ it.each([true, false])("retains logical handle and draw semantics with typed dis
     foreign.core.dispose();
   }
 });
+
+it('keeps one validated array proof through prefix decline and covered changes', () => {
+  const f = repeatFixture();
+  const range = vi.fn<NonNullable<SemanticHost['drawRangeRepeat']>>()
+    .mockReturnValueOnce(false).mockReturnValue(true);
+  Object.assign(f.host, { drawRangeRepeat: range });
+  try {
+    f.draw(false, 0, 1);
+    const first = f.last(), proof = f.internal.lastDrawProof;
+    f.draw(false, 0, 3);
+    expect(range).toHaveBeenLastCalledWith(first, 0, 3, undefined);
+    const expanded = f.last();
+    expect(expanded).toMatchObject({ first: 0, count: 3, vertexCount: 3 });
+    expect(expanded.attributes).toBe(first.attributes);
+    f.draw(false, 1, 2);
+    expect(range).toHaveBeenLastCalledWith(expanded, 1, 2, undefined);
+    expect(f.host.draw).toHaveBeenCalledTimes(2);
+    expect(f.internal.lastDrawProof).toBe(proof);
+    f.draw(false, 1, 3);
+    expect(f.core.getError()).toBe(GL.INVALID_OPERATION);
+    f.draw(false, 0x7fff_ffff, 2);
+    expect(f.core.getError()).toBe(GL.INVALID_OPERATION);
+    f.draw(false, 0, -1);
+    expect(f.core.getError()).toBe(GL.INVALID_VALUE);
+    f.draw(false, 0x7fff_ffff, 0);
+    expect(f.core.getError()).toBe(GL.NO_ERROR);
+    expect(range).toHaveBeenCalledTimes(2);
+    expect(f.host.draw).toHaveBeenCalledTimes(2);
+  } finally { f.core.dispose(); }
+});
+
+it.each([
+  ['VAO', ({ core }) => core.invoke('bindVertexArrayOES', [core.invoke('createVertexArrayOES', [])])],
+  ['buffer', ({ core }) => core.bufferSubData(GL.ARRAY_BUFFER, 0, new Uint8Array([12]))],
+  ['attribute', ({ core }) => core.invoke('disableVertexAttribArray', [0])],
+  ['program', ({ core, program }) => core.invoke('linkProgram', [program])],
+  ['FBO', ({ core }) => core.invoke('bindFramebuffer', [GL.FRAMEBUFFER, core.invoke('createFramebuffer', [])])],
+  ['texture', ({ core }) => core.invoke('bindTexture', [GL.TEXTURE_2D, core.invoke('createTexture', [])])],
+  ['raster', ({ core }) => core.invoke('viewport', [0, 0, 2, 2])],
+  ['F uniforms', ({ core, program }) => core.invoke('uniform4f', [core.invoke('getUniformLocation', [program, 'u_color']), 1, 0, 0, 1])],
+  ['surface', ({ surface }) => { surface.width++; }],
+  ['loss', ({ core }) => core.markLost()],
+] satisfies [string, (f: ReturnType<typeof repeatFixture>) => unknown][])(
+  'revalidates a varying range after changing %s', (_name, change) => {
+    const f = repeatFixture();
+    const range = vi.fn(() => true);
+    Object.assign(f.host, { drawRangeRepeat: range });
+    try {
+      f.draw(false);
+      expect(f.internal.lastDrawProof).toBeDefined();
+      change(f);
+      f.draw(false, 1, 2);
+      expect(range).not.toHaveBeenCalled();
+    } finally { f.core.dispose(); }
+  },
+);

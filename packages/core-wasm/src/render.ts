@@ -2,7 +2,7 @@ import { createRasterState, GL, isDrawMode, vertexComponentBytes } from '@refral
 import { createDirectCommands, noDirectCommand } from './direct.js';
 import {
   createCommandBatch, Reader, compactFragmentUniforms, geometryReference, rasterReference, textureReference,
-  drawReferenceMask, validatedDrawRuns, resetDrawReferences, drawRunFrame, type BatchDrawReferences,
+  drawReferenceMask, validatedDrawRuns, validatedRangeRepeats, resetDrawReferences, drawRunFrame, type BatchDrawReferences,
 } from './batch.js';
 import type {
   BufferHandle,
@@ -317,6 +317,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     return true;
   }
   function applyBatch(kind: number, reader: Reader, previous: BatchDrawReferences): void {
+    if (kind !== 1 && kind !== 7) previous.rangeAnchor = previous.rangeVertex = undefined;
     switch (kind) {
       case 1:
         executeDraw(reader, previous);
@@ -334,6 +335,33 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
             services.host.draw({ ...operation, vertexUniforms: extraRows.subarray(offset, offset + stride) });
         }
         lastFragmentToken = undefined;
+        schedule();
+        return;
+      }
+      case 7: {
+        const anchor = previous.rangeAnchor;
+        if (!(previous.supported & validatedRangeRepeats) || !anchor)
+          throw new Error('Missing Rust range repeat anchor.');
+        const first = reader.u32(), count = reader.u32();
+        const vertexCount = first + count;
+        if (!count || count > 0x7fff_ffff || vertexCount > 0x8000_0000 ||
+            (reader.remaining !== 0 && reader.remaining !== anchor.vertexUniforms.byteLength))
+          throw new Error('Invalid Rust range repeat.');
+        const vertex = reader.remaining ? reader.take(reader.remaining) : undefined;
+        reader.finish();
+        const executable = previous.executable;
+        if (executable && executable.epoch !== executableEpoch && services.compiler.executable(executable.id) !== anchor.program)
+          throw new Error('Stale Rust range repeat executable.');
+        if (vertex) previous.rangeVertex = vertex;
+        if (!services.host.drawRangeRepeat?.(anchor, first, count, vertex)) {
+          const fragmentUniformUnchanged = !!anchor.fragmentUniforms.byteLength &&
+            lastFragmentToken === previous.fragmentToken;
+          lastFragmentToken = previous.fragmentToken;
+          const operation = { ...anchor, first, count, vertexCount, fragmentUniformUnchanged,
+            vertexUniforms: previous.rangeVertex ?? anchor.vertexUniforms };
+          previous.rangeAnchor = operation;
+          services.host.draw(operation);
+        }
         schedule();
         return;
       }
@@ -729,7 +757,13 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
   }
 
   function executeDraw(reader: Reader, previous?: BatchDrawReferences): void {
-    services.host.draw(decodeDraw(reader, previous));
+    const operation = decodeDraw(reader, previous);
+    if (previous && (previous.supported & validatedRangeRepeats)) {
+      previous.rangeAnchor = operation.target.isDefault && !operation.indices && operation.mode === GL.TRIANGLES &&
+        operation.count > 0 ? operation : undefined;
+      previous.rangeVertex = undefined;
+    }
+    services.host.draw(operation);
     schedule();
   }
   function decodeDraw(reader: Reader, previous?: BatchDrawReferences, stride?: number): DrawOperation {

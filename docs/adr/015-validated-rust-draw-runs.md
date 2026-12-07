@@ -28,3 +28,23 @@ After kind 6 no RFD8 group, executable cache entry, or host fragment-adjacency t
 The adapter owns one copy of the whole reply before calling arbitrary code. The template and slab are immutable views of that copy, not of reusable Wasm memory. Buffer-version bytes are owned separately and deferred Rust reclamation stays bracketed through nested replies. Consequently memory growth, nested drains, and release callbacks cannot overwrite the rows. A missing executable, retired unavailable buffer version, or malformed frame rejects the record without issuing any of its draws.
 
 `SemanticHost.drawRun` has the same ordering and resource semantics as the corresponding ordinary calls. An ordinary-only host sees row zero and each slab row in order. The browser host resolves the template once for ready eligible runs, combines its first row with the first storage upload, and streams further chunks from the slab. Storage limits, pipeline readiness, and unsupported shapes can fall back to ordinary draws. An already encoded prefix is never replayed, and no code retains a borrowed slab in pending host state.
+
+## Task 186 range-repeat reply
+
+[Task 186](../tasks/186-browser-sync-split-range.md) reserves optional bit 5
+(mask 32) under the same batch/state/reply and reference prerequisites. It
+is independent of bit 4 and is not an RFD8 snapshot flag. Kind 7 carries
+two little-endian u32 words (first and count). Exactly one complete V block
+in the anchor's wire layout follows if V was written after the preceding
+row. No trailing bytes means unchanged V. The outer length distinguishes
+the two. A clean record occupies 16 bytes including the header.
+
+The anchor is a published ordinary, default-target, nonindexed
+`TRIANGLES` draw in the same drain. Varying range proof uses the earlier
+GL validation and minimum addressable vertex count. An error, skipped
+draw, invalidation, ordinary replacement or run boundary ends the
+previous anchor. Kind 7 does not change the ordinary RFD8 references.
+The adapter owns the same reply copy and remembers the newest V bytes
+even when the host cannot reuse the bound pass or covering prefix.
+An ordinary fallback extends the prefix with those bytes and identical
+F, textures, raster and geometry. No host ever needs to accept a repeat.

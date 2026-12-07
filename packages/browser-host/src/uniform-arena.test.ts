@@ -197,3 +197,32 @@ it('binds two static storage ranges with no ordinary staging or dynamic offsets'
   expect(next.offsets).toEqual([256, 256]);
   expect(upload()[1]!.data.slice(256)).toEqual(bytes(15, 16, 17, 18));
 });
+
+it('caches split stage pages independently across rollover and warmed uploads', () => {
+  const { arena, createBindGroup, upload, retire } = fixture();
+  const vLayout = layout(), fLayout = layout();
+  const vertex = new Uint8Array(65536).fill(1), fragment = bytes(2);
+  const firstV = arena.stage(vLayout, vertex, fragment, false, fLayout);
+  const firstF = arena.fragmentGroup;
+  for (let row = 1; row <= 4; row++) {
+    const v = arena.stage(vLayout, vertex, fragment, true, fLayout);
+    expect(v === firstV).toBe(row < 4);
+    expect(arena.fragmentGroup).toBe(firstF);
+    expect(Array.from(arena.dynamicOffsets(false))).toEqual([row % 4 * vertex.length]);
+    expect(Array.from(arena.fragmentOffset)).toEqual([0]);
+  }
+  expect(createBindGroup.mock.calls.map(([descriptor]) => Array.from(descriptor.entries).map(entry => entry.binding)))
+    .toEqual([[0], [0], [0]]);
+  expect(upload().map(write => write.data.length)).toEqual([pageBytes, vertex.length, 4]);
+  expect(retire).toHaveBeenCalledOnce();
+
+  for (let frame = 0; frame < 3; frame++) {
+    expect(arena.stage(vLayout, vertex, fragment, false, fLayout)).toBe(firstV);
+    expect(arena.fragmentGroup).toBe(firstF);
+    arena.stage(vLayout, vertex, null, true, undefined, true);
+    expect(arena.fragmentGroup).toBe(firstF); // A vertex-only range repeat cannot touch F.
+    arena.stage(vLayout, vertex, fragment, true, fLayout);
+    expect(upload().map(write => write.data.length)).toEqual([3 * vertex.length, 4]);
+  }
+  expect(createBindGroup).toHaveBeenCalledTimes(3);
+});

@@ -7,6 +7,8 @@ const INPUT_BYTES: usize = 128 * 1024;
 const INVALID_BATCH: u32 = u32::MAX;
 const DRAW_RUN: u32 = 6;
 const VALIDATED_DRAW_RUNS: u32 = 1 << 4;
+const RANGE_REPEAT: u32 = 7;
+const VALIDATED_RANGE_REPEATS: u32 = 1 << 5;
 const REFERENCE_MASK: u32 =
     RASTER_REFERENCE | GEOMETRY_REFERENCE | TEXTURE_REFERENCE | COMPACT_FRAGMENT_UNIFORMS;
 const MAX_RUN_ROWS: u32 = 4096;
@@ -150,7 +152,7 @@ pub extern "C" fn rf_batch_protocol_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn rf_batch_optional_capabilities() -> u32 {
-    VALIDATED_DRAW_RUNS
+    VALIDATED_DRAW_RUNS | VALIDATED_RANGE_REPEATS
 }
 
 #[no_mangle]
@@ -240,6 +242,9 @@ fn run(length: u32, width: u32, height: u32, supported: u32, state_opcodes: bool
             enabled: state_opcodes
                 && supported & (VALIDATED_DRAW_RUNS | REFERENCE_MASK)
                     == VALIDATED_DRAW_RUNS | REFERENCE_MASK,
+            range_enabled: state_opcodes
+                && supported & (VALIDATED_RANGE_REPEATS | REFERENCE_MASK)
+                    == VALIDATED_RANGE_REPEATS | REFERENCE_MASK,
             ..Default::default()
         };
         while !input.0.is_empty() {
@@ -271,9 +276,13 @@ fn run(length: u32, width: u32, height: u32, supported: u32, state_opcodes: bool
                 if run.enabled && (errors == u64::MAX || errors != core.error_revision()) {
                     run.finish(&mut storage.output);
                 }
+                if errors == u64::MAX || errors != core.error_revision() {
+                    run.range = None;
+                }
                 continue;
             }
             run.finish(&mut storage.output);
+            run.range = None;
             if opcode >= FIRST_STATE {
                 if !state_opcodes || dispatch_state(core, &mut input, opcode).is_none() {
                     return INVALID_BATCH;
@@ -420,6 +429,8 @@ struct RunKey {
 #[derive(Default)]
 struct RunReply {
     enabled: bool,
+    range_enabled: bool,
+    range: Option<[f64; 4]>,
     head: Option<(RunKey, usize, usize)>, // key, record start, first vertex bytes
     open: Option<OpenRun>,
     reset: bool,
@@ -524,6 +535,26 @@ fn publish_draw(
         // It must advance validation even when the eventual draw is skipped.
         run.finish(output);
     }
+    if !indexed && run.range.take().is_some_and(|last| last != numbers) {
+        if let Some(repeat) = core.repeated_draw_range(false, numbers) {
+            // Kind 7 references the ordinary anchor in this drain. A clean row
+            // is just first/count; dirty rows append the exact linked V block.
+            let vertex = if repeat.vertex_changed {
+                repeat.vertex
+            } else {
+                &[]
+            };
+            run.finish(output);
+            if !range_record(output, repeat.first, repeat.count, vertex) {
+                core.record_error(OUT_OF_MEMORY);
+                return false;
+            }
+            core.accept_repeated_draw();
+            run.range = Some(numbers);
+            return true;
+        }
+    }
+    run.range = None;
     let texture_reference = (!previous.textures.is_empty())
         .then_some((&previous.texture_signature, previous.textures.as_slice()));
     let geometry_reference = previous
@@ -666,6 +697,16 @@ fn publish_draw(
             vertex_start,
         ));
     }
+    if run.range_enabled
+        && !indexed
+        && target.is_default
+        && snapshot.mode == refral_core::TRIANGLES
+        && snapshot.count > 0
+        && !viewport_skips(&snapshot)
+    {
+        core.arm_repeat_draw(false, numbers, &snapshot);
+        run.range = Some(numbers);
+    }
     previous.fragment = fragment_key;
     previous.advance(snapshot, flags, geometry_key);
     if color_write != 0 {
@@ -677,6 +718,18 @@ fn publish_draw(
         record(output, 3, |bytes| crate::resources::encode(bytes, &after));
         owners.extend(after);
     }
+    true
+}
+
+fn range_record(output: &mut Vec<u8>, first: u32, count: u32, vertex: &[u8]) -> bool {
+    if output.try_reserve(16 + vertex.len()).is_err() {
+        return false;
+    }
+    record(output, RANGE_REPEAT, |bytes| {
+        u32_value(bytes, first);
+        u32_value(bytes, count);
+        bytes.extend_from_slice(vertex);
+    });
     true
 }
 
@@ -768,6 +821,17 @@ fn record(output: &mut Vec<u8>, kind: u32, encode: impl FnOnce(&mut Vec<u8>)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn range_records_have_exact_fifo_frames_and_omit_clean_vertex_bytes() {
+        let mut output = Vec::new();
+        assert!(range_record(&mut output, 3, 4, &[]));
+        assert!(range_record(&mut output, 1, 2, &[9; 16]));
+        let word = |i| u32::from_le_bytes(output[i..i + 4].try_into().unwrap());
+        assert_eq!([word(0), word(4), word(8), word(12)], [7, 8, 3, 4]);
+        assert_eq!([word(16), word(20), word(24), word(28)], [7, 24, 1, 2]);
+        assert_eq!(&output[32..], &[9; 16]);
+    }
 
     #[test]
     fn promotes_an_ordinary_head_and_patches_exact_bounds_at_capacity() {

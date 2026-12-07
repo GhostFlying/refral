@@ -253,3 +253,66 @@ for (const core of ['native', 'js', 'rust'] as const) {
     }
   });
 }
+
+for (const core of ['js', 'rust'] as const) {
+  test(`wider ranges replay safely and V/F stay ordered on split and fallback layouts on ${core}`, async ({ page }) => {
+    await page.goto('/tests/fixtures/runner.html');
+    const result = await page.evaluate(async core => {
+      const runtimeURL = '/packages/webgl/src/index.ts', compilerURL = '/packages/compiler/src/index.ts';
+      const fixturesURL = '/tests/fixtures/rtt-cases.ts';
+      const { createWebGLOnWebGPU, getTestingHooks } = await import(/* @vite-ignore */ runtimeURL) as
+        typeof import('../../packages/webgl/src/index');
+      const { createCompiler } = await import(/* @vite-ignore */ compilerURL) as typeof import('../../packages/compiler/src/index');
+      const { rttProgram } = await import(/* @vite-ignore */ fixturesURL) as typeof import('../fixtures/rtt-cases');
+      const compiler = await createCompiler();
+      async function run(fallback: boolean) {
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 4;
+        document.body.append(canvas);
+        const gl = await createWebGLOnWebGPU(canvas, { version: 1, core, attributes: { preserveDrawingBuffer: true },
+          compiler: {
+            compile: compiler.compile.bind(compiler),
+            link(...args) {
+              const linked = compiler.link(...args);
+              if (fallback) linked.fragmentWGSL = linked.fragmentWGSL.replace('@group(0) @binding(1)', '@group(0)  @binding(1)');
+              return linked;
+            },
+          },
+        });
+        const hooks = getTestingHooks(gl);
+        try {
+          const program = rttProgram(gl, 'attribute vec2 a_position; uniform float z; void main(){gl_Position=vec4(a_position,z,1.); }');
+          const tri = [-1, -1, 3, -1, -1, 3];
+          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([...tri, ...tri, ...tri, ...tri]), gl.STATIC_DRAW);
+          const v = gl.getUniformLocation(program, 'z'), f = gl.getUniformLocation(program, 'u_color');
+          gl.uniform4f(f, 1, 0, 0, 1);
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+          gl.flush(); // Warm the exact prefix without fusing the next row.
+          const before = { ...hooks.stats };
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+          gl.drawArrays(gl.TRIANGLES, 3, 3); // Valid semantic range, wider than the first GPU prefix.
+          gl.drawArrays(gl.TRIANGLES, 0, 3); // Covered, clean V.
+          gl.uniform1f(v, 0.5);
+          gl.drawArrays(gl.TRIANGLES, 1, 3); // Covered, dirty V.
+          gl.uniform4f(f, 0, 1, 0, 1);
+          gl.drawArrays(gl.TRIANGLES, 3, 3); // Changed F must use an ordinary record.
+          gl.drawArrays(gl.TRIANGLES, 10, 3);
+          const error = gl.getError();
+          const pixel = new Uint8Array(4);
+          gl.readPixels(1, 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+          const stats = Object.fromEntries((['rangePrefixMisses', 'rangeRepeats', 'cleanRangeRepeats', 'slot0Binds', 'slot3Binds'] as const)
+            .map(key => [key, hooks.stats[key] - before[key]]));
+          return { pixel: [...pixel], error, gpuErrors: hooks.errors.slice(),
+            ...stats };
+        } finally { await hooks.dispose(); canvas.remove(); }
+      }
+      return [await run(false), await run(true)];
+    }, core);
+    const common = { pixel: [0, 255, 0, 255], error: 0x502, gpuErrors: [],
+      rangePrefixMisses: 1, rangeRepeats: 2, cleanRangeRepeats: 1 };
+    expect(result).toEqual([
+      { ...common, slot0Binds: 2, slot3Binds: 2 },
+      { ...common, slot0Binds: 3, slot3Binds: 0 },
+    ]);
+  });
+}

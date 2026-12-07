@@ -2878,3 +2878,61 @@ it('starts a new full template after a program release and rejects a following s
     expect(draws[0].program).not.toBe(draws[3].program);
   } finally { core.dispose(); }
 });
+
+function rangeCapable() {
+  const capability = new WebAssembly.Instance(module).exports.rf_batch_optional_capabilities;
+  return typeof capability === 'function' && !!(capability() & 32);
+}
+
+it('publishes clean and dirty range rows in FIFO order through a host prefix decline', ({ skip }) => {
+  if (!rangeCapable()) skip();
+  const records: number[][] = [];
+  const { state, batches } = observeBatchDraws(() => setup(), { ranges: true,
+    rangeRecord(view, at, bytes) { records.push([bytes, view.getUint32(at + 8, true), view.getUint32(at + 12, true)]); },
+  });
+  const { core, host, draws, events } = state;
+  try {
+    const run = makeRunScene(state);
+    core.bufferData(GL.ARRAY_BUFFER, new Uint8Array(8 * 16), GL.STATIC_DRAW);
+    const repeat = vi.fn<NonNullable<SemanticHost['drawRangeRepeat']>>((_, first) => {
+      events.push('repeat ' + first);
+      return first !== 0;
+    });
+    host.drawRangeRepeat = repeat;
+    const draw = (first: number, count: number) => core.invoke('drawArrays', [GL.TRIANGLES, first, count]);
+    run.fragment(7);
+    run.draw(1);
+    draw(1, 3); // A clean covered row.
+    run.draw(9, 6); // Dirty V; the host declines this wider prefix.
+    draw(2, 3); // Clean against the V row published by the fallback.
+    draw(15, 2); // Out of range, no record, invalidates the anchor.
+    draw(3, 3);
+    draw(4, 3);
+    core.invoke('clear', [GL.COLOR_BUFFER_BIT]);
+    draw(0, 3);
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    expect(core.getError()).toBe(GL.NO_ERROR);
+    expect(batches.at(-1)).toMatchObject({ supported: 47, kinds: [1, 7, 7, 7, 1, 7, 2, 1] });
+    expect(records).toEqual([[8, 1, 3], [24, 0, 6], [8, 2, 3], [8, 4, 3]]);
+    expect(events).toEqual(['draw', 'repeat 1', 'repeat 0', 'draw', 'repeat 2', 'draw', 'repeat 4', 'clear', 'draw']);
+    expect(draws.map(op => [op.first, op.count, op.vertexCount, firstFloat(op.vertexUniforms), firstFloat(op.fragmentUniforms)]))
+      .toEqual([[0, 3, 3, 1, 7], [0, 6, 6, 9, 7], [3, 3, 6, 9, 7], [0, 3, 3, 9, 7]]);
+    expect(repeat.mock.calls[2]![0]).toBe(draws[1]);
+    expect(repeat.mock.calls[2]![3]).toBeUndefined();
+  } finally { core.dispose(); }
+});
+
+it('rejects a corrupt kind-7 range before issuing it', ({ skip }) => {
+  if (!rangeCapable()) skip();
+  const { state } = observeBatchDraws(() => setup(), { ranges: true,
+    rangeRecord(view, at) { view.setUint32(at + 12, 0, true); },
+  });
+  const { core, draws } = state;
+  try {
+    const run = makeRunScene(state);
+    run.bare();
+    core.invoke('drawArrays', [GL.TRIANGLES, 1, 2]);
+    expect(() => core.getError()).toThrow('Invalid Rust range repeat');
+    expect(draws).toHaveLength(1);
+  } finally { core.dispose(); }
+});

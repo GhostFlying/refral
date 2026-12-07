@@ -44,11 +44,14 @@ export class UniformArena {
   } | undefined;
   private lastGroup?: { vertex: UniformPage; fragment: UniformPage | undefined;
     layout: GPUBindGroupLayout; group: GPUBindGroup } | undefined;
+  private lastFragmentGroup?: { page: UniformPage; layout: GPUBindGroupLayout; group: GPUBindGroup } | undefined;
   private uploadGeneration = 0;
   private lastVertex?: StagedVertex | undefined;
   private lastFragment?: { layout: GPUBindGroupLayout; page: UniformPage; offset: number; byteLength: number } | undefined;
   private readonly vertexOffset = new Uint32Array(1);
   private readonly stageOffsets = new Uint32Array(2);
+  readonly fragmentOffset = new Uint32Array(1);
+  fragmentGroup: GPUBindGroup | undefined;
 
   constructor(private readonly device: GPUDevice, private readonly allocate: (size: number) => GPUBuffer,
     private readonly countGroup: () => void) {
@@ -78,7 +81,7 @@ export class UniformArena {
   }
 
   stage(layout: GPUBindGroupLayout, vertex: Uint8Array, fragment: Uint8Array | null,
-    fragmentUnchanged = false): GPUBindGroup {
+    fragmentUnchanged = false, fragmentLayout?: GPUBindGroupLayout, vertexOnly = false): GPUBindGroup {
     const vertexLength = vertex.byteLength;
     const fragmentLength = fragment?.byteLength ?? -1;
     let sizing = this.sizing;
@@ -107,18 +110,26 @@ export class UniformArena {
     if (fragment) {
       const previous = this.lastFragment;
       let fragmentOffset: number;
-      if (fragmentUnchanged && previous?.layout === layout && previous.byteLength === fragmentLength) {
+      const stageLayout = fragmentLayout ?? layout;
+      const reuse = fragmentUnchanged && previous?.layout === stageLayout && previous.byteLength === fragmentLength;
+      if (reuse) {
         fragmentPage = previous.page;
         fragmentOffset = previous.offset;
       } else {
         fragmentPage = this.stagePage(this.fragment, fragment, fragmentSize, fragmentStride);
         fragmentOffset = fragmentPage.used - fragmentSize;
-        this.lastFragment = { layout, page: fragmentPage, offset: fragmentOffset, byteLength: fragmentLength };
+        this.lastFragment = { layout: stageLayout, page: fragmentPage, offset: fragmentOffset, byteLength: fragmentLength };
       }
-      this.stageOffsets[0] = vertexOffset;
-      this.stageOffsets[1] = fragmentOffset;
+      if (fragmentLayout) {
+        if (!reuse) this.bindableFragment(fragmentLayout, fragmentPage, fragmentOffset, fragmentSize);
+        fragmentPage = undefined;
+        this.vertexOffset[0] = vertexOffset;
+      } else {
+        this.stageOffsets[0] = vertexOffset;
+        this.stageOffsets[1] = fragmentOffset;
+      }
     } else {
-      this.lastFragment = undefined;
+      if (!vertexOnly) this.invalidateFragment();
       this.vertexOffset[0] = vertexOffset;
     }
     const last = this.lastGroup;
@@ -142,25 +153,48 @@ export class UniformArena {
     return group;
   }
 
+  private bindableFragment(layout: GPUBindGroupLayout, page: UniformPage, offset: number, size: number): void {
+    const last = this.lastFragmentGroup;
+    let group: GPUBindGroup;
+    if (last?.page === page && last.layout === layout) group = last.group;
+    else {
+      const groups = page.groups ??= new WeakMap();
+      const cached = groups.get(layout);
+      if (cached) group = cached;
+      else {
+        group = this.device.createBindGroup({ layout, entries: [{ binding: 0, resource: { buffer: page.buffer, size } }] });
+        this.countGroup();
+        groups.set(layout, group);
+      }
+      this.lastFragmentGroup = { page, layout, group };
+    }
+    this.fragmentGroup = group;
+    this.fragmentOffset[0] = offset;
+  }
+
   /** Static record ranges, with a dynamic fragment uniform only on the V-only path. */
-  stageRun(layout: GPUBindGroupLayout, vertex: GPUBufferBinding, fragment: Uint8Array | GPUBufferBinding | null) {
+  stageRun(layout: GPUBindGroupLayout, vertex: GPUBufferBinding, fragment: Uint8Array | GPUBufferBinding | null,
+    fragmentLayout?: GPUBindGroupLayout) {
     const entries: GPUBindGroupEntry[] = [{ binding: 0, resource: vertex }];
     let offsets: number[] = [];
+    this.lastVertex = undefined;
+    this.invalidateFragment();
     if (fragment instanceof Uint8Array) {
       const size = Math.max(4, align(fragment.byteLength, 4));
       const page = this.stagePage(this.fragment, fragment, size, align(size, this.alignment));
-      entries.push({ binding: 1, resource: { buffer: page.buffer, size } });
-      offsets = [page.used - size];
+      if (fragmentLayout) this.bindableFragment(fragmentLayout, page, page.used - size, size);
+      else {
+        entries.push({ binding: 1, resource: { buffer: page.buffer, size } });
+        offsets = [page.used - size];
+      }
     } else if (fragment) entries.push({ binding: 1, resource: fragment });
-    this.lastVertex = undefined;
-    this.invalidateFragment();
     const group = this.device.createBindGroup({ layout, entries });
     this.countGroup();
-    return { group, offsets };
+    return { group, offsets, fragmentGroup: this.fragmentGroup };
   }
 
   /** An emitted draw can be clipped before staging, so its successor cannot assume adjacency here. */
-  invalidateFragment(): void { this.lastFragment = undefined; }
+  invalidateFragment(): void { this.lastFragment = this.fragmentGroup = undefined; }
 
   upload(write: (buffer: GPUBuffer, data: Uint8Array<ArrayBuffer>, bytes: number) => void,
     retire: (buffer: GPUBuffer) => void): void {
@@ -185,12 +219,13 @@ export class UniformArena {
     if (last && (last.vertex !== this.vertex.current || last.fragment && last.fragment !== this.fragment.current)) {
       this.lastGroup = undefined;
     }
+    if (this.lastFragmentGroup?.page !== this.fragment.current) this.lastFragmentGroup = undefined;
   }
 
   clear(): void {
     this.vertex.pages.length = this.fragment.pages.length = 0;
     this.vertex.current = this.fragment.current = undefined;
-    this.sizing = this.lastGroup = undefined;
+    this.sizing = this.lastGroup = this.lastFragmentGroup = undefined;
     this.lastVertex = undefined;
     this.invalidateFragment();
   }

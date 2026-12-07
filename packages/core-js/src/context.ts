@@ -75,6 +75,7 @@ class ProgramObject extends LogicalObject {
   vertexUniforms = new Uint8Array(16);
   fragmentUniforms = emptyUniforms;
   fragmentUniformVersion = 0;
+  vertexUniformVersion = 0;
   uniforms = new Map<string, LinkedUniform>();
   samplers: SamplerState[] = [];
   samplerConflict: boolean | undefined;
@@ -128,8 +129,11 @@ interface SampledTexturePlan {
 // The prefix is certified before the live surface observation. Everything
 // retained here is validation state or an immutable execution descriptor.
 interface RepeatDrawProof {
-  readonly first: number;
-  readonly count: number;
+  first: number;
+  count: number;
+  anchor: DrawOperation;
+  vertexVersion: number;
+  fragmentVersion: number;
   readonly indexType: number | undefined;
   readonly indexOffset: number;
   readonly program: ProgramObject;
@@ -588,6 +592,7 @@ export class SemanticContext {
     program.fragmentUniforms = executable.fragmentUniformBufferSize === 0 ? emptyUniforms
       : new Uint8Array(Math.max(16, executable.fragmentUniformBufferSize));
     program.fragmentUniformVersion = 0;
+    program.vertexUniformVersion = 0;
     program.uniforms.clear(); program.samplers = []; program.samplerConflict = undefined;
     for (const uniform of executable.uniforms) {
       const integer = [GL.INT, GL.INT_VEC2, GL.INT_VEC3, GL.INT_VEC4,
@@ -747,9 +752,13 @@ export class SemanticContext {
     }
   }
 
-  private advanceFragmentUniform(location: UniformLocation, state: UniformState): void {
-    if (state.uniform.fragmentOffset !== null && location.program.fragmentUniformVersion < Number.MAX_SAFE_INTEGER) {
-      location.program.fragmentUniformVersion++;
+  private advanceUniformVersions(location: UniformLocation, state: UniformState): void {
+    const program = location.program;
+    if (state.uniform.fragmentOffset !== null && program.fragmentUniformVersion < Number.MAX_SAFE_INTEGER) {
+      program.fragmentUniformVersion++;
+    }
+    if (state.uniform.vertexOffset !== null && program.vertexUniformVersion < Number.MAX_SAFE_INTEGER) {
+      program.vertexUniformVersion++;
     }
   }
 
@@ -782,7 +791,7 @@ export class SemanticContext {
       if (components > 2) this.writeUniformComponent(state, index + 2, offset + 8, Number(z));
       if (components > 3) this.writeUniformComponent(state, index + 3, offset + 12, Number(w));
     }
-    this.advanceFragmentUniform(location, state);
+    this.advanceUniformVersions(location, state);
   }
 
   private uniform(location: UniformLocation | null, values: ArrayLike<number>, integer: boolean,
@@ -814,7 +823,7 @@ export class SemanticContext {
       const stride = uniform.matrixStride || 16;
       if (components === 3 && dimension === 0) {
         this.writeVec3(state, 0, 0, values[0]!, values[1]!, values[2]!);
-        this.advanceFragmentUniform(location, state);
+        this.advanceUniformVersions(location, state);
         return;
       }
       if (stride === 16 && (dimension === 3 || dimension === 4)) {
@@ -832,7 +841,7 @@ export class SemanticContext {
             }
           }
         }
-        this.advanceFragmentUniform(location, state);
+        this.advanceUniformVersions(location, state);
         return;
       }
     }
@@ -848,7 +857,7 @@ export class SemanticContext {
         this.writeUniformComponent(state, index, position, value);
       }
     }
-    this.advanceFragmentUniform(location, state);
+    this.advanceUniformVersions(location, state);
   }
   uniform1f(location: UniformLocation | null, x: number): void {
     if (this.lost || location === null || !this.validUniformLocation(location)) return;
@@ -868,7 +877,7 @@ export class SemanticContext {
     } else {
       this.writeUniformComponent(state, index, offset, Number(x));
     }
-    this.advanceFragmentUniform(location, state);
+    this.advanceUniformVersions(location, state);
   }
   uniform2f(location: UniformLocation | null, x: number, y: number): void { this.uniformScalar(location, false, 2, x, y); }
   uniform3f(location: UniformLocation | null, x: number, y: number, z: number): void { this.uniformScalar(location, false, 3, x, y, z); }
@@ -1112,8 +1121,13 @@ export class SemanticContext {
   private validateDraw(mode: number, first: number, count: number, indexType: number | undefined, indexOffset: number): void {
     if (this.lost) return;
     const previous = this.lastDrawProof;
-    const proof = previous && mode === GL.TRIANGLES && previous.count === count && previous.indexType === indexType &&
-      Object.is(previous.first, first) && Object.is(previous.indexOffset, indexOffset) &&
+    const end = first + count;
+    const sameRange = previous && Object.is(previous.first, first) && previous.count === count;
+    const varyingRange = previous && !sameRange && indexType === undefined && this.host.drawRangeRepeat &&
+      first >= 0 && count > 0 && count <= 0x7fff_ffff && end <= 0x8000_0000 &&
+      Number.isInteger(first) && Number.isInteger(count) && end <= previous.vertexPlan.minAddressableVertices;
+    const proof = previous && mode === GL.TRIANGLES && (sameRange || varyingRange) && previous.indexType === indexType &&
+      Object.is(previous.indexOffset, indexOffset) &&
       previous.elementIndexUint === this.elementIndexUint && this.matchesDrawState(previous) ? previous : undefined;
 
     let element: BufferObject | null = null;
@@ -1157,8 +1171,17 @@ export class SemanticContext {
     if (proof) {
       if (this.lastDrawProof === proof && target === proof.target && stencil === proof.stencil && !this.lost &&
           elementIndexUint === this.elementIndexUint && this.matchesDrawState(proof)) {
-        this.emitDraw(program, executable, drawMode, first, count, target, proof.raster,
-          plan.attributes, proof.vertexCount, proof.indices, proof.textures);
+        const vertexVersion = program.vertexUniformVersion, fragmentVersion = program.fragmentUniformVersion;
+        const cleanVertex = vertexVersion === proof.vertexVersion && vertexVersion < Number.MAX_SAFE_INTEGER;
+        if (!varyingRange || fragmentVersion !== proof.fragmentVersion || fragmentVersion === Number.MAX_SAFE_INTEGER ||
+            !this.host.drawRangeRepeat!(proof.anchor, first, count, cleanVertex ? undefined : program.vertexUniforms)) {
+          proof.anchor = this.emitDraw(program, executable, drawMode, first, count, target, proof.raster,
+            plan.attributes, indexType === undefined ? end : proof.vertexCount, proof.indices, proof.textures);
+        } else this.schedule();
+        proof.first = first;
+        proof.count = count;
+        proof.vertexVersion = vertexVersion;
+        proof.fragmentVersion = fragmentVersion;
         return;
       }
       // Keep the prefix observed before the getter(s), even if they changed
@@ -1186,30 +1209,35 @@ export class SemanticContext {
     if (count > 0 && vertices > plan.minAddressableVertices) return this.error(GL.INVALID_OPERATION);
     const textures = this.sampledTextures(program, executable);
     if (!textures) return;
+    if (indexType === undefined && count > 0 && end > 0x8000_0000) return this.error(GL.INVALID_OPERATION);
     if (!count || !target.width || !target.height ||
         (mode >= GL.TRIANGLES && this.state.cull && this.state.cullFace === GL.FRONT_AND_BACK)) return;
     const raster = this.captureRaster();
     const indices = element ? this.indexSnapshot(element, indexType!, indexOffset) : null;
     // The fallback may have observed state changes at the target boundary.
     // Only certify one coherent state, and never arm for host-clipped draws.
-    const candidate: RepeatDrawProof | undefined = !this.drawInterrupted && !this.lost &&
-      mode === GL.TRIANGLES && target.isDefault && count >= 3 && count <= 0x7fff_ffff &&
-      first <= 0x7fff_ffff && !Object.is(first, -0) &&
+    const repeatable = !this.drawInterrupted && !this.lost &&
+      mode === GL.TRIANGLES && target.isDefault && count > 0 && count <= 0x7fff_ffff &&
+      first <= 0x7fff_ffff && (indexType !== undefined || end <= 0x8000_0000) &&
       Number.isSafeInteger(indexOffset) && !Object.is(indexOffset, -0) &&
       generation < Number.MAX_SAFE_INTEGER && plan.revision < Number.MAX_SAFE_INTEGER &&
-      textureRevision === this.textureStateRevision && textureRevision < Number.MAX_SAFE_INTEGER && hasDrawableArea(target, raster) ? {
-        first, count, indexType, indexOffset, program, executable, generation, vertexPlan: plan,
-        element: indexedBuffer,
+      textureRevision === this.textureStateRevision && textureRevision < Number.MAX_SAFE_INTEGER && hasDrawableArea(target, raster);
+    const vertexVersion = program.vertexUniformVersion, fragmentVersion = program.fragmentUniformVersion;
+    const anchor = this.emitDraw(program, executable, drawMode, first, count, target, raster, plan.attributes, vertices, indices, textures);
+    if (repeatable && !this.drawInterrupted && !this.lost && this.lastDefaultTarget === target &&
+        elementIndexUint === this.elementIndexUint) {
+      const candidate: RepeatDrawProof = {
+        first, count, indexType, indexOffset, program, executable, generation, vertexPlan: plan, element: indexedBuffer,
         elementVersion, elementIndexUint, textureRevision, raster, stencil, target, vertexCount: vertices, indices, textures,
-      } : undefined;
-    this.emitDraw(program, executable, drawMode, first, count, target, raster, plan.attributes, vertices, indices, textures);
-    if (candidate && !this.drawInterrupted && !this.lost && this.lastDefaultTarget === target &&
-        elementIndexUint === this.elementIndexUint && this.matchesDrawState(candidate)) this.lastDrawProof = candidate;
+        anchor, vertexVersion, fragmentVersion,
+      };
+      if (this.matchesDrawState(candidate)) this.lastDrawProof = candidate;
+    }
   }
 
   private emitDraw(program: ProgramObject, executable: LinkedProgram, mode: DrawOperation["mode"], first: number, count: number,
     target: TargetSnapshot, raster: RasterState, attributes: AttributeSnapshot[], vertices: number,
-    indices: IndexSnapshot | null, textures: TextureBinding[]): void {
+    indices: IndexSnapshot | null, textures: TextureBinding[]): DrawOperation {
     const vertexUniforms = this.uniformSnapshots.copy(program.vertexUniforms);
     let fragmentUniforms: Uint8Array = emptyUniforms;
     let fragmentUniformUnchanged = false;
@@ -1225,12 +1253,14 @@ export class SemanticContext {
         this.lastFragment = { program, executable, generation: program.generation, version, snapshot: fragmentUniforms };
       }
     } else this.lastFragment = undefined;
-    this.host.draw({ program: executable, mode, target, state: raster,
+    const draw = { program: executable, mode, target, state: raster,
       attributes, vertexCount: vertices, first, count, indices,
       vertexUniforms, fragmentUniforms, fragmentUniformUnchanged,
-      textures });
+      textures };
+    this.host.draw(draw);
     this.wroteColorTarget();
     this.schedule();
+    return draw;
   }
 
   createTexture(): TextureObject | null { return this.lost ? null : this.track(new TextureObject(this.owner)); }

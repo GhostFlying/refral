@@ -96,6 +96,16 @@ Paths in the verification column identify project test cases or original upstrea
 
 The WebGL lifecycle and source clauses above are defined alongside shader/program operations, uniform operations, and source-character handling. [Program clauses](https://github.com/KhronosGroup/WebGL/blob/39443210f7f81db4773eb104facadfb85d05dfa4/specs/latest/1.0/index.html#L3167), [uniform clauses](https://github.com/KhronosGroup/WebGL/blob/39443210f7f81db4773eb104facadfb85d05dfa4/specs/latest/1.0/index.html#L3378), [source characters](https://github.com/KhronosGroup/WebGL/blob/39443210f7f81db4773eb104facadfb85d05dfa4/specs/latest/1.0/index.html#L4294), [buffer clauses](https://github.com/KhronosGroup/WebGL/blob/39443210f7f81db4773eb104facadfb85d05dfa4/specs/latest/1.0/index.html#L2380)
 
+Task 183 caches the Rust planner's range check for nonempty draws. WebGL
+converts `first` and `count` to signed integers. Negative values are
+`INVALID_VALUE`. The range checks bound the highest addressed vertex
+without wrapping and use Refral's `INVALID_OPERATION` choice for consumed
+enabled streams that cannot supply it. A bound but inactive attribute does
+not reduce the limit. Zero count still goes through ordinary validation
+without a vertex fetch. A mapped float uniform's query reconstructs its
+GL scalar order from the linked array and matrix strides, excluding padding.
+[Pinned range checking](https://github.com/KhronosGroup/WebGL/blob/39443210f7f81db4773eb104facadfb85d05dfa4/specs/latest/1.0/index.html#ATTRIBS_AND_RANGE_CHECKING)
+
 ## Original CTS and derived regressions
 
 The executable original CTS set is listed in fixtures.lock.json. The first eleven files established shader/program/uniform acceptance. Task037 expands the complete set to21 files. The harness prepares the compiler/device asynchronously, injects the selected context factory inside an iframe, and executes original scripts and assertions unchanged. Results retain each upstream path, assertion, backend, and fixed revision in `artifacts/cts/results.json`.

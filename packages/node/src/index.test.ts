@@ -22,7 +22,7 @@ it('selects distinct verification routes in the requested order without loading 
 function recordingBinding() {
   const contexts: { contextId: number; calls: unknown[][]; disposed: boolean }[] = [];
   const binding: NativeBinding = {
-    prepare: () => ({ abi: 5, deviceGeneration: 1, adapter: 'recording-only', maxBufferSize: 4096, maxTextureDimension2D: 128, float32Filterable: false, depthClipControl: false }),
+    prepare: () => ({ abi: 6, deviceGeneration: 1, adapter: 'recording-only', maxBufferSize: 4096, maxTextureDimension2D: 128, float32Filterable: false, depthClipControl: false }),
     create(opts) {
       const record = { contextId: opts.contextId, calls: [] as unknown[][], disposed: false };
       contexts.push(record);
@@ -122,7 +122,7 @@ describe('portable Node facade runtime', () => {
     const { binding } = recordingBinding();
     const old = binding.prepare();
     binding.prepare = () => ({ ...old, abi: 0 });
-    expect(() => prepareNodeRuntime(binding, compiler)).toThrow(/ABI 5/);
+    expect(() => prepareNodeRuntime(binding, compiler)).toThrow(/ABI 6/);
   });
 
   it('reuses facade identity, conversion, binding scope, and generation disposal', async () => {

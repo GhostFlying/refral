@@ -332,6 +332,7 @@ pub struct GeometryKey {
 }
 
 type DrawIndices = Option<(BufferMetadata, u32, usize)>;
+pub type DrawGeometryReference = (GeometryKey, DrawIndices);
 
 #[derive(Default)]
 struct GeometryPlan {
@@ -355,6 +356,15 @@ struct RepeatDrawProof {
     numbers: [f64; 4],
     program_index: usize,
     fragment_version: u64,
+    min_addressable_vertices: Option<usize>,
+    vertex_changed: bool,
+}
+
+pub struct RepeatedDraw<'a> {
+    pub first: u32,
+    pub count: u32,
+    pub vertex: &'a [u8],
+    pub vertex_changed: bool,
 }
 
 pub(crate) struct RenderState {
@@ -362,6 +372,9 @@ pub(crate) struct RenderState {
     programs: Vec<RenderSlot<Program>>,
     locations: Vec<RenderSlot<Location>>,
     current: Option<ObjectHandle>,
+    // The selected handle retains its slot even when deleted or unsuccessfully
+    // relinked. Writes still check the executable and the location generation.
+    current_program_index: Option<usize>,
     pub(crate) arrays: vertex_arrays::VertexArrays,
     constants: [[f32; 4]; 16],
     geometry_revision: u64,
@@ -414,6 +427,7 @@ impl Default for RenderState {
             programs: Vec::new(),
             locations: Vec::new(),
             current: None,
+            current_program_index: None,
             arrays: vertex_arrays::VertexArrays::default(),
             constants: [[0.0, 0.0, 0.0, 1.0]; 16],
             geometry_revision: 0,
@@ -883,13 +897,15 @@ impl ContextCore {
                 self.record_error(INVALID_OPERATION);
                 return None;
             };
-            uniform_writes.push(write);
             let mut data = Vec::new();
-            if data.try_reserve_exact(count).is_err() {
-                self.record_error(OUT_OF_MEMORY);
-                return None;
+            if !write.float_in_stage() {
+                if data.try_reserve_exact(count).is_err() {
+                    self.record_error(OUT_OF_MEMORY);
+                    return None;
+                }
+                data.resize(count, 0);
             }
-            data.resize(count, 0);
+            uniform_writes.push(write);
             values.push(data);
         }
         for sampler in &layout.samplers {
@@ -1219,7 +1235,8 @@ impl ContextCore {
                 }
             }
             "useProgram" => {
-                if let Some(handle) = arg(0).handle() {
+                let handle = arg(0).handle();
+                let index = if let Some(handle) = handle {
                     let Some(index) = slot_index(
                         &self.render.programs,
                         handle,
@@ -1234,9 +1251,13 @@ impl ContextCore {
                         self.record_error(INVALID_OPERATION);
                         return Reply::Null;
                     }
-                }
+                    Some(index)
+                } else {
+                    None
+                };
                 let previous = self.render.current;
-                self.render.current = arg(0).handle();
+                self.render.current = handle;
+                self.render.current_program_index = index;
                 if previous != self.render.current {
                     self.render.invalidate_geometry();
                 }
@@ -1782,9 +1803,9 @@ impl ContextCore {
         (&executable.vertex, &executable.fragment, eligible)
     }
 
-    /// Arm only from a successfully published run template in this reply.
-    /// All state-changing command entrances (except setters for non-sampler
-    /// uniforms) invalidate this entry. A hit has no resource writes to perform.
+    /// Arm only from a successfully published default-target template.
+    /// Non-uniform mutations invalidate the proof. A fragment write changes
+    /// its version, and a vertex write marks the row dirty for the executor.
     pub fn arm_repeat_draw(
         &mut self,
         indexed: bool,
@@ -1794,27 +1815,24 @@ impl ContextCore {
         self.render.invalidate_repeat_draw();
         if self.draw_reply_depth == 0
             || !snapshot.target.is_default
-            || snapshot.mode != TRIANGLES
             || snapshot.count == 0
             || self.render.geometry_revision == u64::MAX
             || self.render.current != Some(snapshot.program)
-            || !Self::canonical_run_numbers(indexed, numbers)
+            || if indexed {
+                !Self::canonical_run_numbers(true, numbers)
+            } else {
+                Self::array_repeat_end(numbers).is_none()
+            }
         {
             return;
         }
-        let Some(program_index) = snapshot
-            .program
-            .slot
-            .checked_sub(1)
-            .map(|slot| slot as usize)
-        else {
-            return;
-        };
         self.render.repeat_draw = Some(RepeatDrawProof {
             indexed,
             numbers,
-            program_index,
+            program_index: self.render.current_program_index.unwrap(),
             fragment_version: snapshot.fragment_uniform_version,
+            min_addressable_vertices: self.render.geometry.min_addressable_vertices,
+            vertex_changed: false,
         });
     }
 
@@ -1830,8 +1848,46 @@ impl ContextCore {
     }
 
     pub fn repeated_draw_vertex(&self, indexed: bool, numbers: [f64; 4]) -> Option<&[u8]> {
+        // Wasm draw-run replies encode identical geometry, including the
+        // original operands. Never append a varying range to such a run.
+        self.repeat_draw(indexed, numbers, false)
+            .map(|draw| draw.vertex)
+    }
+
+    fn array_repeat_end(numbers: [f64; 4]) -> Option<usize> {
+        let [_, first, count, _] = numbers;
+        (first >= 0.0
+            && count > 0.0
+            && first.fract() == 0.0
+            && count.fract() == 0.0
+            && count <= i32::MAX as f64
+            && first + count <= i32::MAX as f64 + 1.0)
+            .then(|| first as usize + count as usize)
+    }
+
+    pub fn repeated_draw_range(
+        &self,
+        indexed: bool,
+        numbers: [f64; 4],
+    ) -> Option<RepeatedDraw<'_>> {
+        self.repeat_draw(indexed, numbers, true)
+    }
+
+    fn repeat_draw(
+        &self,
+        indexed: bool,
+        numbers: [f64; 4],
+        varying_arrays: bool,
+    ) -> Option<RepeatedDraw<'_>> {
         let proof = self.render.repeat_draw.as_ref()?;
-        if proof.indexed != indexed || proof.numbers != numbers {
+        if proof.indexed != indexed
+            || (if !varying_arrays || indexed {
+                proof.numbers != numbers
+            } else {
+                proof.numbers[0] != numbers[0]
+                    || Self::array_repeat_end(numbers)? > proof.min_addressable_vertices?
+            })
+        {
             return None;
         }
         let executable = self
@@ -1847,7 +1903,18 @@ impl ContextCore {
         {
             return None;
         }
-        Some(&executable.vertex)
+        Some(RepeatedDraw {
+            first: if indexed { 0 } else { numbers[1] as u32 },
+            count: numbers[if indexed { 1 } else { 2 }] as u32,
+            vertex: &executable.vertex,
+            vertex_changed: proof.vertex_changed,
+        })
+    }
+
+    pub fn accept_repeated_draw(&mut self) {
+        if let Some(proof) = &mut self.render.repeat_draw {
+            proof.vertex_changed = false;
+        }
     }
 
     /// Validate in the same order as the owned snapshot path. The transport may
@@ -1858,7 +1925,7 @@ impl ContextCore {
         indexed: bool,
         numbers: [f64; 4],
         previous: Option<(&SampledTextureSignature, &[TextureBinding])>,
-        previous_geometry: Option<(GeometryKey, DrawIndices)>,
+        previous_geometry: Option<DrawGeometryReference>,
         attributes: &mut Vec<AttributeDraw>,
     ) -> Option<PlannedDraw> {
         self.render.invalidate_repeat_draw();
@@ -1901,7 +1968,10 @@ impl ContextCore {
         } else {
             None
         };
-        let program_index = self.program_index(self.render.current)?;
+        let Some(program_index) = self.render.current_program_index else {
+            self.record_error(INVALID_OPERATION);
+            return None;
+        };
         let program = self.render.programs[program_index].value.as_ref().unwrap();
         if !program.linked {
             self.record_error(INVALID_OPERATION);
@@ -1943,7 +2013,7 @@ impl ContextCore {
             return None;
         }
         let mut indices = None;
-        let mut vertex_count = first as usize + count as usize;
+        let mut vertex_count = (first as usize).saturating_add(count as usize);
         if let Some((ty, bytes, offset)) = index_format.filter(|_| count != 0.0) {
             let index = self.bound_index(ELEMENT_ARRAY_BUFFER)?;
             let buffer = self.slots[index].buffer.as_mut().unwrap();
@@ -2001,6 +2071,12 @@ impl ContextCore {
                 self.record_error(INVALID_OPERATION);
                 return None;
             }
+        }
+        // The highest addressed array vertex must fit GLint. Do not apply
+        // the nonempty range rule to a zero-count draw.
+        if !indexed && count > 0.0 && vertex_count > i32::MAX as usize + 1 {
+            self.record_error(INVALID_OPERATION);
+            return None;
         }
         // Only skip the attribute walk here, after stencil, index, sampler and
         // feedback validation. The original range calculation tests at least

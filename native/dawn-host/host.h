@@ -103,6 +103,10 @@ struct Executable {
   X(sampled_group_refreshes)                  \
   X(groups)                                   \
   X(pipelines)                                \
+  X(geometry_adjacent_hits)                   \
+  X(range_repeats)                            \
+  X(range_prefix_misses)                      \
+  X(clean_repeats)                            \
   X(copies)                                   \
   X(framebuffer_copy_ops)                     \
   X(fences)                                   \

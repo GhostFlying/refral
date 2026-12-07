@@ -13,6 +13,8 @@ pub struct RfContext {
     core: ContextCore,
     exec: RfExecutorV1,
     attributes: Vec<AttributeDraw>,
+    previous_attributes: Vec<AttributeDraw>,
+    previous_geometry: Option<DrawGeometryReference>,
     sampled: Sampled,
     previous_fragment: Option<(ObjectHandle, u64, u64)>,
     repeat_open: bool,
@@ -185,7 +187,7 @@ impl From<RasterState> for RfRaster {
     }
 }
 
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 #[no_mangle]
 pub extern "C" fn rf_native_abi_version() -> u32 {
     VERSION
@@ -216,7 +218,8 @@ pub unsafe extern "C" fn rf_native_layout(out: *mut u32, len: usize) -> usize {
             texture_width, texture_height, format, ty, data },
         RfDrawPlan { raster, target, program, link_generation, fragment_version, artifact, mode, first, count,
             vertex_count, index_type, index_offset, index, attributes, attribute_count, vertex, fragment,
-            sampled, sampled_count, sampled_previous, fragment_adjacent },
+            sampled, sampled_count, sampled_previous, fragment_adjacent, geometry_adjacent },
+        RfRepeatDraw { first, count, vertex, vertex_changed },
         RfClearPlan { raster, target, mask, color, depth, stencil },
         RfReadPlan { target, x, y, width, height, destination_offset, destination_stride, required_bytes },
         RfVariable { name, ty, size, location, vertex_offset, fragment_offset, array_stride, matrix_stride },
@@ -265,6 +268,8 @@ pub unsafe extern "C" fn rf_native_create(
         core,
         exec: *exec,
         attributes: Vec::new(),
+        previous_attributes: Vec::new(),
+        previous_geometry: None,
         sampled: Sampled::default(),
         previous_fragment: None,
         repeat_open: false,
@@ -325,6 +330,7 @@ impl RfContext {
     fn invalidate_adjacency(&mut self) {
         self.sampled.previous.clear();
         self.previous_fragment = None;
+        self.previous_geometry = None;
     }
     fn target(&self, t: TargetSnapshot) -> RfTarget {
         if t.is_default {
@@ -379,9 +385,18 @@ impl RfContext {
             return OK;
         }
         if let Some(repeat) = self.exec.accept_repeat {
-            if let Some(row) = self.core.repeated_draw_vertex(indexed, numbers) {
-                let status = unsafe { repeat(self.exec.host, row.into()) };
+            if let Some(row) = self.core.repeated_draw_range(indexed, numbers) {
+                let draw = RfRepeatDraw {
+                    first: row.first,
+                    count: row.count,
+                    vertex: row.vertex.into(),
+                    vertex_changed: row.vertex_changed.into(),
+                };
+                let status = unsafe { repeat(self.exec.host, &draw) };
                 if status != UNSUPPORTED {
+                    if status == OK && draw.vertex_changed != 0 {
+                        self.core.accept_repeated_draw();
+                    }
                     return self.status(status);
                 }
             }
@@ -391,7 +406,7 @@ impl RfContext {
             indexed,
             numbers,
             Some((&self.sampled.signature, &self.sampled.previous)),
-            None,
+            self.previous_geometry,
             &mut self.attributes,
         ) else {
             self.invalidate_adjacency();
@@ -417,7 +432,7 @@ impl RfContext {
             debug_assert!(after.is_empty());
             let status = self.publish_resources(&before);
             let result = if status == OK {
-                self.publish_draw(&s, draw.texture_hit)
+                self.publish_draw(&s, draw.texture_hit, draw.geometry_hit)
             } else {
                 status
             };
@@ -432,6 +447,10 @@ impl RfContext {
             }
         };
         if status == OK && eligible && !viewport_skips {
+            self.previous_geometry = Some((draw.geometry_key, s.indices));
+            if !draw.geometry_hit {
+                mem::swap(&mut self.previous_attributes, &mut s.attributes);
+            }
             if !draw.texture_hit {
                 self.core
                     .capture_texture_signature(&s, &mut self.sampled.signature);
@@ -442,11 +461,10 @@ impl RfContext {
                 s.link_generation,
                 s.fragment_uniform_version,
             ));
-            // Repeat only carries a uniform row. Offscreen writes must each
+            // Offscreen writes must each
             // publish a target plan followed by their exact version advance.
-            if s.target.is_default
-                && self.exec.accept_repeat.is_some()
-                && self.core.draw_run_uniforms(&s).2
+            if s.target.is_default && self.exec.accept_repeat.is_some() && !matches!(s.mode, 2 | 6)
+            // Host expands LINE_LOOP and TRIANGLE_FAN.
             {
                 self.core.begin_draw_reply();
                 self.repeat_open = true;
@@ -459,12 +477,22 @@ impl RfContext {
         self.attributes = s.attributes;
         self.status(status)
     }
-    fn publish_draw(&mut self, s: &DrawSnapshot<()>, sampled_previous: bool) -> u32 {
+    fn publish_draw(
+        &mut self,
+        s: &DrawSnapshot<()>,
+        sampled_previous: bool,
+        geometry_adjacent: bool,
+    ) -> u32 {
         let mut attributes = [RfAttribute::default(); 16];
-        if s.attributes.len() > attributes.len() {
+        let descriptors = if geometry_adjacent {
+            &self.previous_attributes
+        } else {
+            &s.attributes
+        };
+        if descriptors.len() > attributes.len() {
             return UNSUPPORTED;
         }
-        for (out, a) in attributes.iter_mut().zip(&s.attributes) {
+        for (out, a) in attributes.iter_mut().zip(descriptors) {
             let buffer = if let Some(meta) = a.data {
                 let Some(buffer) = self.buffer(meta) else {
                     return INVALID_ABI;
@@ -515,13 +543,14 @@ impl RfContext {
             index_offset,
             index,
             attributes: attributes.as_ptr(),
-            attribute_count: s.attributes.len(),
+            attribute_count: descriptors.len(),
             vertex: vertex.into(),
             fragment: fragment.into(),
             sampled: sampled.as_ptr(),
             sampled_count: sampled.len(),
             sampled_previous: sampled_previous.into(),
             fragment_adjacent: fragment_adjacent.into(),
+            geometry_adjacent: geometry_adjacent.into(),
         };
         unsafe { self.exec.accept_draw.unwrap()(self.exec.host, &plan) }
     }
@@ -1068,7 +1097,35 @@ pub unsafe extern "C" fn rf_native_invoke(
     // These normalized setters cannot write a sampler or publish a resource
     // operation. The host already owns the preceding V/F row, and the core's
     // fragment version invalidates a V-only repeat when F changes.
-    let uniform_only = matches!(op, "uniform2f" | "uniform3f" | "uniform4f");
+    let scalar_uniform = match op {
+        "uniform2f" => Some(UniformWidth::Two),
+        "uniform3f" => Some(UniformWidth::Three),
+        "uniform4f" => Some(UniformWidth::Four),
+        _ => None,
+    };
+    if let (Some(width), [location, values @ ..]) = (scalar_uniform, args) {
+        if matches!(location.tag, NULL | HANDLE)
+            && values.len() == width as usize
+            && values.iter().all(|value| value.tag == NUMBER)
+        {
+            let location = match location.tag {
+                NULL => None,
+                _ => match location.handle.object() {
+                    Some(handle) => Some(handle),
+                    None => return INVALID_ABI,
+                },
+            };
+            let reply = ctx.core.set_uniform_typed(
+                location,
+                UniformSetter::Float(width),
+                false,
+                UniformInput::Scalar(std::array::from_fn(|i| {
+                    values.get(i).map_or(0.0, |value| value.number)
+                })),
+            );
+            return ctx.publish_reply(reply, out);
+        }
+    }
     if matches!(op, "texImage2D" | "texSubImage2D") {
         if args.len() != 9 {
             return INVALID_ABI;
@@ -1085,7 +1142,7 @@ pub unsafe extern "C" fn rf_native_invoke(
                 .upload_texture(op == "texSubImage2D", std::array::from_fn(num), source);
         return ctx.publish_reply(reply, out);
     }
-    let status = if uniform_only {
+    let status = if scalar_uniform.is_some() {
         OK
     } else {
         ctx.barrier(match op {

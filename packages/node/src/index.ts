@@ -157,7 +157,7 @@ type Inspect = [BufferHandle, number, number, number, number, Uint8Array];
 /** Internal dependency-injection entry used by portable tests and the package factory. */
 export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, options: NodeContextOptions = {}) {
   const limits = binding.prepare();
-  if (limits.abi !== 5) throw new Error('The Node Dawn addon requires native ABI 5. Rebuild with pnpm native:build.');
+  if (limits.abi !== 6) throw new Error('The Node Dawn addon requires native ABI 6. Rebuild with pnpm native:build.');
   const maxBufferSize = Math.min(limits.maxBufferSize, Number.MAX_SAFE_INTEGER);
   const { maxTextureDimension2D } = limits;
   const capabilities = new Map<number, unknown>([

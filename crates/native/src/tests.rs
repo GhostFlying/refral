@@ -26,6 +26,7 @@ enum Event {
         sampled_previous: bool,
         fragment: Vec<u8>,
         fragment_adjacent: bool,
+        geometry_adjacent: bool,
         target: RfTarget,
         raster: Box<RfRaster>,
     },
@@ -38,7 +39,12 @@ enum Event {
         source: RfTarget,
         data: Vec<u8>,
     },
-    Repeat(Vec<u8>),
+    Repeat {
+        first: u32,
+        count: u32,
+        vertex: Vec<u8>,
+        changed: bool,
+    },
     Clear([f32; 4], RfTarget, u32),
     Barrier(u32),
     Read([u32; 4], RfTarget),
@@ -102,6 +108,7 @@ unsafe extern "C" fn draw(p: *mut c_void, d: *const RfDrawPlan) -> u32 {
         sampled_previous: d.sampled_previous != 0,
         fragment: unsafe { d.fragment.bytes().unwrap().to_vec() },
         fragment_adjacent: d.fragment_adjacent != 0,
+        geometry_adjacent: d.geometry_adjacent != 0,
         target: d.target,
         raster: Box::new(d.raster),
     });
@@ -124,13 +131,17 @@ unsafe extern "C" fn resource(p: *mut c_void, r: *const RfResourceOp) -> u32 {
         OK
     }
 }
-unsafe extern "C" fn repeat(p: *mut c_void, v: RfBytes) -> u32 {
-    let rec = unsafe { &mut *p.cast::<Recording>() };
+unsafe extern "C" fn repeat(p: *mut c_void, d: *const RfRepeatDraw) -> u32 {
+    let (rec, d) = unsafe { (&mut *p.cast::<Recording>(), &*d) };
     if rec.decline_repeat {
         return UNSUPPORTED;
     }
-    rec.events
-        .push(Event::Repeat(unsafe { v.bytes().unwrap().to_vec() }));
+    rec.events.push(Event::Repeat {
+        first: d.first,
+        count: d.count,
+        vertex: unsafe { d.vertex.bytes().unwrap().to_vec() },
+        changed: d.vertex_changed != 0,
+    });
     OK
 }
 unsafe extern "C" fn clear(p: *mut c_void, c: *const RfClearPlan) -> u32 {
@@ -474,11 +485,16 @@ fn snapshots_uploads_uniform_rows_ranges_and_order() {
             input,
             version,
             ..
-        }, Event::Repeat(second), Event::Draw {
+        }, Event::Repeat {
+            first: 0,
+            count: 3,
+            vertex: second,
+            changed: true,
+        }, Event::Repeat {
             first: 3,
             count: 3,
             vertex: third,
-            ..
+            changed: false,
         }, Event::Draw {
             first: 0,
             vertex: last,
@@ -525,7 +541,11 @@ fn checked_handles_relink_and_draw_errors_interrupt_repeat() {
         .filter(|e| matches!(e, Event::Draw { .. }))
         .count();
     assert_eq!(draws, 3);
-    assert!(!a.rec.events.iter().any(|e| matches!(e, Event::Repeat(_))));
+    assert!(!a
+        .rec
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::Repeat { .. })));
     a.commit_program(program, 44, false);
     assert_eq!(
         a.op("getProgramParameter", &[program, RfValue::number(0x8b82)])
@@ -539,6 +559,90 @@ fn checked_handles_relink_and_draw_errors_interrupt_repeat() {
     a.commit_program(program, 45, true);
     assert_eq!(a.array(0, 3), DEVICE_FAILED);
     assert_eq!(a.error(), CONTEXT_LOST_WEBGL);
+}
+
+#[test]
+fn native_range_repeat_declines_to_adjacent_geometry_and_revalidates_mutations() {
+    let mut h = Harness::new(1);
+    let (program, loc) = h.scalar_program(7);
+    h.vertices(&[0; 48]);
+    assert_eq!(h.array(0, 3), OK);
+    h.rec.decline_repeat = true;
+    assert_eq!(h.array(3, 3), OK);
+    assert!(matches!(
+        h.rec.events.last(),
+        Some(Event::Draw { first: 3, count: 3, geometry_adjacent: true, input, .. })
+            if input.len() == 48
+    ));
+    h.rec.decline_repeat = false;
+    h.set(loc, 0.5);
+    assert_eq!(h.array(1, 5), OK);
+    assert_eq!(h.array(0, 3), OK);
+    assert!(matches!(
+        &h.rec.events[h.rec.events.len() - 2..],
+        [
+            Event::Repeat {
+                first: 1,
+                count: 5,
+                changed: true,
+                ..
+            },
+            Event::Repeat {
+                first: 0,
+                count: 3,
+                changed: false,
+                ..
+            }
+        ]
+    ));
+    for (first, count, expected) in [
+        (4, 3, INVALID_OPERATION),
+        (-1, 3, INVALID_VALUE),
+        (0, -1, INVALID_VALUE),
+        (i32::MAX, 2, INVALID_OPERATION),
+        (i32::MAX, 0, NO_ERROR),
+    ] {
+        assert_eq!(h.array(0, 3), OK);
+        assert_eq!(h.array(first, count), OK);
+        assert!(matches!(h.rec.events.last(), Some(Event::Barrier(BREAK))));
+        assert_eq!(h.error(), expected);
+    }
+    assert_eq!(h.array(0, 3), OK);
+    assert_eq!(unsafe { rf_native_draw_arrays(h.ctx, 1, 0, 2) }, OK);
+    assert!(matches!(
+        h.rec.events.last(),
+        Some(Event::Draw { mode: 1, .. })
+    ));
+
+    h.op(
+        "bufferData",
+        &[
+            RfValue::number(ARRAY_BUFFER),
+            RfValue::number(24),
+            RfValue::number(STATIC_DRAW),
+        ],
+    );
+    assert_eq!(h.array(3, 3), OK);
+    assert_eq!(h.error(), INVALID_OPERATION);
+    h.op("enableVertexArrayObjects", &[]);
+    let vao = h.op("createVertexArrayOES", &[]);
+    assert_eq!(h.array(0, 3), OK);
+    h.op("bindVertexArrayOES", &[vao]);
+    assert_eq!(h.array(3, 3), OK);
+    assert!(matches!(
+        h.rec.events.last(),
+        Some(Event::Draw {
+            geometry_adjacent: false,
+            ..
+        })
+    ));
+    h.commit_program(program, 8, true);
+    assert_eq!(h.array(0, 3), OK);
+    assert!(matches!(
+        h.rec.events.last(),
+        Some(Event::Draw { artifact: 8, .. })
+    ));
+    assert_eq!(h.error(), NO_ERROR);
 }
 
 #[test]
@@ -992,7 +1096,11 @@ fn indexed_repeat_uses_sampled_template_and_a_fresh_vertex_row() {
         samples,
         fragment: old_fragment,
         ..
-    }, Event::Repeat(v), Event::Draw {
+    }, Event::Repeat {
+        vertex: v,
+        changed: true,
+        ..
+    }, Event::Draw {
         index_type: U8,
         sampled_previous: true,
         fragment: new_fragment,
@@ -1501,7 +1609,7 @@ fn rejected_finish_fence_and_readback_loss_are_observable_once() {
 
 #[test]
 fn version_layout_negotiation_is_portable() {
-    assert_eq!(rf_native_abi_version(), 5);
+    assert_eq!(rf_native_abi_version(), 6);
     let count = unsafe { rf_native_layout(std::ptr::null_mut(), 0) };
     let mut layout = vec![0; count];
     assert_eq!(

@@ -78,6 +78,49 @@ function prefix(gl, check, stats) {
   return { uploads };
 }
 
+function rangeRepeat(gl, check, stats) {
+  const p = program(gl, `
+    attribute vec2 pos;
+    uniform vec3 rgb;
+    varying vec3 color;
+    void main(){gl_Position=vec4(pos,0.,1.);color=rgb;}`,
+  'precision mediump float; varying vec3 color; void main(){gl_FragColor=vec4(color,1.);}');
+  pos(gl, p, [-1, -1, 0, -1, -1, 0, 0, -1, 1, -1, 0, 0,
+    -1, 0, 0, 0, -1, 1, 0, 0, 1, 0, 0, 1]);
+  const color = gl.getUniformLocation(p, 'rgb');
+  gl.uniform3f(color, 1, 0, 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.drawArrays(gl.TRIANGLES, 3, 6); // Needs a larger packed prefix.
+  gl.drawArrays(gl.TRIANGLES, 6, 3); // Covered, with an unchanged V row.
+  gl.uniform3f(color, 0, 1, 0);
+  gl.drawArrays(gl.TRIANGLES, 9, 3); // Covered, with a changed V row.
+  const counters = stats();
+  check('range changes preserve coverage and draw-time vertex rows',
+    [pixel(gl, 8, 8), pixel(gl, 40, 8), pixel(gl, 8, 40), pixel(gl, 40, 40)],
+    [red, red, red, green]);
+  return counters && { misses: counters.range_prefix_misses, repeats: counters.range_repeats,
+    clean: counters.clean_repeats, logical: counters.logical_draws, physical: counters.physical_draws,
+    fused: counters.fused_rows, bytes: counters.vertex_uniform_bytes, slot0: counters.slot0_binds };
+}
+
+function geometryEviction(gl, check) {
+  const p = program(gl);
+  const left = [-1, -1, 0, -1, -1, 0];
+  pos(gl, p, left);
+  rgb(gl, p);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const point = new Float32Array(6);
+  for (let n = 0; n < 520; ++n) {
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, point);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, -1, 1, -1, 0, 0]), gl.STATIC_DRAW);
+  rgb(gl, p, [0, 1, 0]);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  check('encoded pixels survive geometry cache eviction and storage replacement',
+    [pixel(gl, 8, 8), pixel(gl, 40, 8)], [red, green]);
+}
+
 function vaoMatrices(gl, check) {
   const p = program(gl, `
     attribute vec2 pos;
@@ -301,7 +344,7 @@ export function winding(gl) {
 
 export async function runGeometryProbes(acquire) {
   const results = {};
-  for (const [name, exercise] of Object.entries({ prefix, vaoMatrices, primitives, raster, fusion,
+  for (const [name, exercise] of Object.entries({ prefix, rangeRepeat, geometryEviction, vaoMatrices, primitives, raster, fusion,
     winding: (gl, check) => check('front-facing color and cull order', winding(gl), [red, green, red, black]) })) {
     const api = acquire(side, side, { alpha: false, antialias: false, depth: true, stencil: true, preserveDrawingBuffer: true });
     const checks = [];

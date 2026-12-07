@@ -167,4 +167,14 @@ certified by the shared compiler. The executor holds a bounded owned slab,
 validates the optional pipeline, and uses aligned V and F ranges in a shared
 storage page. Unencoded rows have both original uniform stages available
 for ordinary replay. Core semantics and the native ABI version are unchanged.
+
+## Task 183 range and geometry references
+
+Native ABI 6 gives the repeat callback the current array range, a borrowed
+vertex row and a vertex-change flag. The most recent accepted full plan
+supplies the remaining state. Indexed repeats retain identical operands.
+Executors may decline without consuming a draw. The ordinary callback then
+receives a full plan, including live source bytes even when the geometry
+adjacency hint is set. The hint does not certify the size of a packed GPU
+buffer. Native ABI layout verification still uses only Rust and C++.
 Measurements and limitations are in the [Task 180 report](../tasks/180-native-fast-bindings-release.md).

@@ -14,10 +14,12 @@
 #include <array>
 #include <cctype>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -47,6 +49,7 @@ struct Procs {
   PROC(eglTerminate);
   PROC(glGetString);
   PROC(glGetError);
+  PROC(glGetGraphicsResetStatusKHR);
   PROC(glGetIntegerv);
   PROC(glGetBooleanv);
   PROC(glGetFloatv);
@@ -200,6 +203,13 @@ constexpr Extension kExtensions[] = {
 };
 
 struct Angle;
+enum class Backend { kDawn, kMetal };
+
+// Metal contexts can share the same EGLDisplay, including across Node
+// environments. EGL initialize/terminate are not reference counted by EGL.
+std::mutex display_mutex;
+std::unordered_map<EGLDisplay, size_t> display_users;
+
 struct Environment {
   explicit Environment(Isolate* i) : isolate(i) {}
   Isolate* isolate;
@@ -212,7 +222,8 @@ struct Environment {
 struct Angle {
   Environment& env;
   const Procs& gl;
-  refral::Device device;
+  Backend backend;
+  std::unique_ptr<refral::Device> device;
   EGLDisplay display = EGL_NO_DISPLAY;
   EGLContext context = EGL_NO_CONTEXT;
   bool initialized = false;
@@ -230,10 +241,17 @@ struct Angle {
   std::string renderer;
   Global<Object> js;
 
-  Angle(Environment& e, uint32_t w, uint32_t h, bool audit,
-        bool alpha, bool depth, bool stencil)
-      : env(e), gl(*e.gl), audit(audit), alpha(alpha), has_depth(depth),
-        has_stencil(stencil), width(w), height(h) {}
+  Angle(Environment& e, uint32_t w, uint32_t h, bool audit, bool alpha,
+        bool depth, bool stencil, Backend backend)
+      : env(e),
+        gl(*e.gl),
+        backend(backend),
+        audit(audit),
+        alpha(alpha),
+        has_depth(depth),
+        has_stencil(stencil),
+        width(w),
+        height(h) {}
   void RecordError(GLenum error, const char* operation) {
     if (std::find(pending_errors.begin(), pending_errors.end(), error) ==
         pending_errors.end()) {
@@ -286,9 +304,12 @@ struct Angle {
     if (const auto error = gl.glGetError(); error != GL_NO_ERROR)
       throw std::runtime_error(std::string(operation) + " returned " + Hex(error));
   }
-  std::unordered_set<std::string> Extensions(GLenum pname) {
+  std::string String(GLenum pname) const {
     const auto* value = reinterpret_cast<const char*>(gl.glGetString(pname));
-    std::istringstream words(value ? value : "");
+    return value ? value : "";
+  }
+  std::unordered_set<std::string> Extensions(GLenum pname) const {
+    std::istringstream words(String(pname));
     std::unordered_set<std::string> result;
     for (std::string extension; words >> extension;) result.insert(extension);
     return result;
@@ -311,18 +332,41 @@ struct Angle {
     return supports(extension.gles) || supports(extension.alternate);
   }
   void Init() {
-    const auto& table = refral::NativeProcs();
-    const EGLAttrib attrs[] = {EGL_PLATFORM_ANGLE_TYPE_ANGLE,
-                               EGL_PLATFORM_ANGLE_TYPE_WEBGPU_ANGLE,
-                               EGL_PLATFORM_ANGLE_DAWN_PROC_TABLE_ANGLE,
-                               reinterpret_cast<EGLAttrib>(&table),
-                               EGL_PLATFORM_ANGLE_WEBGPU_INSTANCE_ANGLE,
-                               reinterpret_cast<EGLAttrib>(device.instance()),
-                               EGL_PLATFORM_ANGLE_WEBGPU_DEVICE_ANGLE,
-                               reinterpret_cast<EGLAttrib>(device.device()),
-                               EGL_NONE};
-    display =
-        gl.eglGetPlatformDisplay(EGL_PLATFORM_ANGLE_ANGLE, nullptr, attrs);
+    const char* backend_name = backend == Backend::kMetal ? "Metal" : "Dawn";
+    if (backend == Backend::kMetal) {
+      const EGLAttrib attrs[] = {EGL_PLATFORM_ANGLE_TYPE_ANGLE,
+                                 EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE, EGL_NONE};
+      display =
+          gl.eglGetPlatformDisplay(EGL_PLATFORM_ANGLE_ANGLE, nullptr, attrs);
+    } else {
+      device = std::make_unique<refral::Device>();
+      const auto& table = refral::NativeProcs();
+      const EGLAttrib attrs[] = {
+          EGL_PLATFORM_ANGLE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_TYPE_WEBGPU_ANGLE,
+          EGL_PLATFORM_ANGLE_DAWN_PROC_TABLE_ANGLE,
+          reinterpret_cast<EGLAttrib>(&table),
+          EGL_PLATFORM_ANGLE_WEBGPU_INSTANCE_ANGLE,
+          reinterpret_cast<EGLAttrib>(device->instance()),
+          EGL_PLATFORM_ANGLE_WEBGPU_DEVICE_ANGLE,
+          reinterpret_cast<EGLAttrib>(device->device()), EGL_NONE};
+      display =
+          gl.eglGetPlatformDisplay(EGL_PLATFORM_ANGLE_ANGLE, nullptr, attrs);
+    }
+    auto fail_egl = [&](const char* operation) {
+      throw std::runtime_error(std::string("ANGLE/") + backend_name + " " +
+                               operation + " failed: " + Hex(gl.eglGetError()));
+    };
+    if (display == EGL_NO_DISPLAY) fail_egl("eglGetPlatformDisplay");
+    {
+      std::lock_guard lock(display_mutex);
+      auto [it, inserted] = display_users.try_emplace(display, 0);
+      if (inserted && !gl.eglInitialize(display, nullptr, nullptr)) {
+        display_users.erase(it);
+        fail_egl("eglInitialize");
+      }
+      ++it->second;
+      initialized = true;
+    }
     EGLConfig config;
     EGLint n = 0;
     const EGLint format[] = {EGL_SURFACE_TYPE,
@@ -340,22 +384,20 @@ struct Angle {
                              EGL_SAMPLES,
                              0,
                              EGL_NONE};
-    initialized = gl.eglInitialize(display, nullptr, nullptr);
-    if (!initialized || !gl.eglChooseConfig(display, format, &config, 1, &n) ||
-        n == 0)
-      throw std::runtime_error("ANGLE/Dawn EGL configuration failed");
+    if (!gl.eglChooseConfig(display, format, &config, 1, &n) || n == 0)
+      fail_egl("eglChooseConfig");
     const EGLint version[] = {EGL_CONTEXT_CLIENT_VERSION, 2,
                               EGL_CONTEXT_WEBGL_COMPATIBILITY_ANGLE, EGL_TRUE,
                               EGL_NONE};
     context = gl.eglCreateContext(display, config, EGL_NO_CONTEXT, version);
-    if (context == EGL_NO_CONTEXT)
-      throw std::runtime_error("ANGLE/Dawn context creation failed");
+    if (context == EGL_NO_CONTEXT) fail_egl("eglCreateContext");
     Use();
-    const auto* name =
-        reinterpret_cast<const char*>(gl.glGetString(GL_RENDERER));
-    if (!name || std::string(name).find("WebGPU") == std::string::npos)
-      throw std::runtime_error("ANGLE did not select Dawn");
-    renderer = device.name() + " / " + name;
+    const auto name = String(GL_RENDERER);
+    const char* expected = device ? "WebGPU" : "Metal";
+    if (name.find(expected) == std::string::npos)
+      throw std::runtime_error(std::string("ANGLE did not select ") +
+                               backend_name + ": " + name);
+    renderer = device ? device->name() + " / " + name : name;
     extensions = Extensions(GL_EXTENSIONS);
     if (extensions.contains("GL_ANGLE_request_extension"))
       requestable = Extensions(GL_REQUESTABLE_EXTENSIONS_ANGLE);
@@ -422,7 +464,14 @@ struct Angle {
       env.current = nullptr;
     }
     if (context != EGL_NO_CONTEXT) gl.eglDestroyContext(display, context);
-    if (initialized) gl.eglTerminate(display);
+    if (initialized) {
+      std::lock_guard lock(display_mutex);
+      auto it = display_users.find(display);
+      if (--it->second == 0) {
+        gl.eglTerminate(display);
+        display_users.erase(it);
+      }
+    }
     context = EGL_NO_CONTEXT;
     initialized = false;
   }
@@ -575,6 +624,7 @@ enum Op {
   kGetError,
   kGetParameter,
   kRenderer,
+  kEnvironment,
   kDiagnostics,
   kDrawCount,
   kMemory,
@@ -1108,7 +1158,11 @@ void Dispatch(const Call& args) {
       case kEnable: gl.glEnable(num(0)); break;
       case kDisable: gl.glDisable(num(0)); break;
       case kIsEnabled: value.Set(gl.glIsEnabled(num(0)) != GL_FALSE); break;
-      case kIsContextLost: value.Set(a->device.Lost()); break;
+      case kIsContextLost:
+        value.Set(a->device ? a->device->Lost()
+                            : (a->EnableExtension("GL_KHR_robustness") &&
+                               gl.glGetGraphicsResetStatusKHR() != GL_NO_ERROR));
+        break;
       case kDepthMask: gl.glDepthMask(flag(0)); break;
       case kDepthFunc: gl.glDepthFunc(num(0)); break;
       case kDepthRange: gl.glDepthRangef(num(0), num(1)); break;
@@ -1279,8 +1333,42 @@ void Dispatch(const Call& args) {
       case kRenderer:
         value.Set(Text(i, a->renderer.c_str()));
         break;
+      case kEnvironment: {
+        auto result = Object::New(i);
+        const auto ctx = i->GetCurrentContext();
+        const auto put = [&](const char* key, Local<Value> data) {
+          if (!result->CreateDataProperty(ctx, Text(i, key), data)
+                   .FromMaybe(false)) {
+            throw std::runtime_error("could not record ANGLE environment");
+          }
+        };
+        const auto list = [&](GLenum pname) {
+          const auto words = a->Extensions(pname);
+          std::vector<std::string> sorted(words.begin(), words.end());
+          std::sort(sorted.begin(), sorted.end());
+          auto array = Array::New(i, sorted.size());
+          for (uint32_t j = 0; j < sorted.size(); ++j) {
+            if (!array->CreateDataProperty(ctx, j, Text(i, sorted[j].c_str()))
+                     .FromMaybe(false))
+              throw std::runtime_error("could not record ANGLE extensions");
+          }
+          return array;
+        };
+        put("backend", Text(i, a->device ? "dawn" : "metal"));
+        put("glRenderer", Text(i, a->String(GL_RENDERER).c_str()));
+        put("glVersion", Text(i, a->String(GL_VERSION).c_str()));
+        put("glVendor", Text(i, a->String(GL_VENDOR).c_str()));
+        put("enabledExtensions", list(GL_EXTENSIONS));
+        put("requestableExtensions",
+            a->extensions.contains("GL_ANGLE_request_extension")
+                ? list(GL_REQUESTABLE_EXTENSIONS_ANGLE)
+                : Array::New(i));
+        value.Set(result);
+        break;
+      }
       case kDiagnostics: {
-        auto errors = a->device.Errors();
+        auto errors =
+            a->device ? a->device->Errors() : std::vector<std::string>{};
         errors.insert(errors.end(), a->gl_diagnostics.begin(),
                       a->gl_diagnostics.end());
         auto array = Array::New(i, errors.size());
@@ -1297,8 +1385,12 @@ void Dispatch(const Call& args) {
         value.Set(static_cast<double>(a->draws));
         break;
       case kMemory: {
-        const auto m = a->device.Memory();
         auto result = Object::New(i);
+        if (!a->device) {
+          value.Set(result);
+          break;
+        }
+        const auto m = a->device->Memory();
         const auto put = [&](const char* key, uint64_t number) {
           if (!result
                    ->CreateDataProperty(i->GetCurrentContext(), Text(i, key),
@@ -1328,12 +1420,16 @@ void Create(const Call& args) {
                h = args[1].As<Uint32>()->Value();
     if (!w || !h || w > 8192 || h > 8192)
       throw std::invalid_argument("invalid ANGLE target dimensions");
+    const auto selected = args[6]->IsUndefined() ? "dawn" : Code(i, args[6]);
+    if (selected != "dawn" && selected != "metal")
+      throw std::invalid_argument("invalid ANGLE backend");
     if (!env->gl) env->gl = std::make_unique<Procs>();
     auto angle = std::make_unique<Angle>(
         *env, w, h, args[2]->BooleanValue(i),
         args[3]->IsUndefined() || args[3]->BooleanValue(i),
         args[4]->IsUndefined() || args[4]->BooleanValue(i),
-        args[5]->BooleanValue(i));
+        args[5]->BooleanValue(i),
+        selected == "metal" ? Backend::kMetal : Backend::kDawn);
     angle->Init();
     Local<Object> object;
     if (!env->type.Get(i)
@@ -1428,6 +1524,7 @@ NODE_MODULE_INIT() {
       {"getError", kGetError},
       {"getParameter", kGetParameter},
       {"renderer", kRenderer},
+      {"environment", kEnvironment},
       {"diagnostics", kDiagnostics},
       {"drawCount", kDrawCount},
       {"memory", kMemory},

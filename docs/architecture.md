@@ -50,6 +50,13 @@ to the same facade packing logic used in the browser. See
 [ADR 017](adr/017-native-dawn-backend.md) and the
 [Node WebGL1 and CTS task](tasks/179-native-webgl1-parity-cts.md).
 
+The Node verification routes `angle-metal` and `angle-dawn` use the
+same dynamic ANGLE comparator. It owns its own GLES state and shader compiler,
+and uses WebGL-compatible EGL contexts and the fixture's offscreen target.
+Metal selects ANGLE's direct Metal renderer without creating a Dawn device.
+Neither comparator is a Refral runtime or a fallback. See
+[Task 181](tasks/181-native-angle-metal-comparison.md).
+
 ## Synchronous readback
 
 The selected core validates readPixels and returns an immutable plan containing the current target, clipped rectangle and destination layout. The facade converts WebIDL values and checks destination storage before calling the core. BrowserHost ends pending passes and synchronously captures only the intersecting region through a private WebGPU canvas and an opaque sRGB Canvas2D transfer. The facade copies completed RGBA8 rows into the caller view before returning, preserving padding and out-of-framebuffer bytes.

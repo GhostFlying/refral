@@ -157,3 +157,8 @@ assertion counts, platform gaps, and verification commands.
 The [three-backend release report](docs/tasks/180-native-fast-bindings-release.md)
 records the fresh eight-scene hardware comparison and the status of the
 experimental V8 Fast API and two-stage draw-run paths.
+
+Use `pnpm native:verify --routes rust-dawn,angle-metal,angle-dawn --measure`
+for Node-only hardware timings and a Chrome Native WebGL pixel control.
+[Task 181](docs/tasks/181-native-angle-metal-comparison.md) records the
+comparison, ANGLE extension receipts, and hot-path profiles.

@@ -7,6 +7,7 @@ import { inspectNodeCanvas, registerNodeCanvasCapture } from './src/canvas.ts';
 export { flipRows } from './src/flip-rows.ts';
 export { associateNodeImage, decodeNodeImage, makeNodeImageClass, inspectNodeImage } from './src/images.ts';
 export { adaptAngleTextureUploads } from './src/angle-textures.ts';
+export { angleBackendForRoute, createAngleContext, parseVerificationRoutes, verificationRoutes } from './src/angle.ts';
 export { GL } from '../core-api/src/gl.ts';
 import { inspectNodeImage } from './src/images.ts';
 export const NODE_DAWN_ROUTE = 'node-rust-dawn';

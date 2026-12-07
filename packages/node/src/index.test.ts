@@ -2,8 +2,22 @@ import { describe, expect, it, vi } from 'vitest';
 import { GL } from '@refral/core-api';
 import type { Compiler, LogicalHandle } from '@refral/core-api';
 import { getRuntimeTestingHooks } from '@refral/webgl';
-import { NodeCanvas, NodeImageData, makeNodeImageClass, prepareNodeContextFactory, prepareNodeRuntime } from './index.js';
+import {
+  angleBackendForRoute, createAngleContext, makeNodeImageClass, NodeCanvas, NodeImageData,
+  parseVerificationRoutes, prepareNodeContextFactory, prepareNodeRuntime,
+} from './index.js';
 import type { NativeBinding, NativeContext } from './index.js';
+
+it('selects distinct verification routes in the requested order without loading native addons', () => {
+  const routes = parseVerificationRoutes('rust-dawn,angle-metal,angle-dawn');
+  expect(routes).toEqual(['rust-dawn', 'angle-metal', 'angle-dawn']);
+  expect(routes.map(angleBackendForRoute)).toEqual([null, 'metal', 'dawn']);
+  expect(parseVerificationRoutes('angle-dawn,angle-metal')).toEqual(['angle-dawn', 'angle-metal']);
+  for (const invalid of ['', 'angle', 'angle-metal,angle-metal', 'angle-metal,', 'angle-dawn, rust-dawn'])
+    expect(() => parseVerificationRoutes(invalid)).toThrow(RangeError);
+  expect(() => createAngleContext(1, 1, { backend: 'other' as 'metal' })).toThrow(/Unknown ANGLE backend/);
+  expect(() => createAngleContext(0, 1, { backend: 'metal' })).toThrow(/target dimensions/);
+});
 
 function recordingBinding() {
   const contexts: { contextId: number; calls: unknown[][]; disposed: boolean }[] = [];
@@ -74,6 +88,8 @@ describe('portable Node facade runtime', () => {
     try {
       await expect(prepareNodeContextFactory({ addonPath: '/refral-test-missing-addon.node', compiler }))
         .rejects.toThrow(expected);
+      expect(() => createAngleContext(1, 1, { backend: 'metal', addonPath: '/refral-test-missing-addon.node' }))
+        .toThrow(expected);
     } finally {
       vi.unstubAllGlobals();
     }

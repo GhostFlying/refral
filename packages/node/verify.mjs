@@ -6,6 +6,7 @@ import { parseArgs } from 'node:util';
 import { PNG } from 'pngjs';
 import { faceNames, faceSize } from './cubemap-audit.mjs';
 import { aquariumRenderAssets, cubemapRenderAssets, hash, isThreeScene, scenes } from './fixture.mjs';
+import { angleBackendForRoute, parseVerificationRoutes } from './src/angle.ts';
 
 const { values } = parseArgs({ options: {
   scenes: { type: 'string', default: scenes.join(',') },
@@ -19,20 +20,21 @@ const { values } = parseArgs({ options: {
   'no-correctness': { type: 'boolean', default: false },
   'strict-pixels': { type: 'boolean', default: false },
 }});
-const selected = values.scenes.split(','), routes = values.routes.split(',');
+const selected = values.scenes.split(','), routes = parseVerificationRoutes(values.routes);
 const rounds = Number(values.rounds), warmup = Number(values.warmup), samples = Number(values.samples);
 assert([rounds, warmup, samples].every(n => Number.isSafeInteger(n) && n > 0));
 assert(selected.length && selected.every(s => scenes.includes(s)) && new Set(selected).size === selected.length);
-assert(routes.length && routes.every(r => ['rust-dawn', 'angle-dawn'].includes(r)) && new Set(routes).size === routes.length);
+const nativeComparison = routes.includes('angle-metal');
 const artifactRoot = resolve('artifacts/node-dawn');
 const output = resolve(values.output);
 assert(output.startsWith(artifactRoot + '/'), 'Keep verification output under artifacts/node-dawn/');
 mkdirSync(output, { recursive: true });
 const binaries = ['artifacts/node-dawn/refral.node',
-  ...(routes.includes('angle-dawn') ? ['artifacts/node-dawn/angle.node', 'artifacts/node-dawn/libprobe_angle.dylib'] : [])];
+  ...(routes.some(angleBackendForRoute) ? ['artifacts/node-dawn/angle.node', 'artifacts/node-dawn/libprobe_angle.dylib'] : [])];
 const digests = Object.fromEntries(['artifacts/compiler/compiler.wasm', 'artifacts/core-wasm/refral_core.wasm',
   'artifacts/node-dawn/refral-node.mjs', ...binaries,
   'packages/node/fixture.mjs', 'packages/node/fixture-dom.mjs', 'packages/node/node-cell.mjs',
+  'packages/node/verify.mjs', 'packages/node/src/angle.ts',
   'packages/node/chrome-cell.mjs', 'packages/node/cubemap-audit.mjs', 'benchmarks/browser-baseline-v1.json',
   'benchmarks/three-frozen.ts', 'benchmarks/three-large.ts', 'benchmarks/three-heavy.ts', 'pnpm-lock.yaml',
   'packages/node/three-cell.mjs', 'packages/node/three-chrome.mjs', 'packages/node/three-sampling.mjs',
@@ -45,8 +47,8 @@ function write(path, value) {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, JSON.stringify(value, null, 2) + '\n');
 }
-write(join(output, 'environment.json'), {
-  manifestVersion: 'native-dawn-task-178-v1',
+const environment = {
+  manifestVersion: 'native-comparison-v2',
   head: git('rev-parse', 'HEAD'), dirty: git('status', '--short'),
   patchSha256: hash(execFileSync('git', ['diff', '--binary'], { maxBuffer: 32 * 1024 * 1024 })),
   chrome: '158.0.8127.108', node: process.version, v8: process.versions.v8, nodeAbi: process.versions.modules,
@@ -58,15 +60,19 @@ write(join(output, 'environment.json'), {
   chromium: '77a6c69fa3d914688d149bfa4f427f9be4bcc1cb',
   dawn: '922930e3193753e58591f14a96ab116e5d630964',
   angle: 'd1c0f87e4626e19a4803cda526afa7eeffbe109a',
-});
+};
+write(join(output, 'environment.json'), environment);
 function run(file, ...args) {
   const cmd = spawnSync(process.execPath, [`packages/node/${file}`, ...args.map(String)], { stdio: 'inherit' });
   if (cmd.error) throw cmd.error;
   assert.equal(cmd.status, 0, `${file} ${args.join(' ')} failed (${cmd.signal || cmd.status})`);
 }
-const chrome = ['chrome-webgl', 'chrome-refral-js', 'chrome-refral-rust-wasm'];
+const chrome = nativeComparison ? ['chrome-webgl'] : ['chrome-webgl', 'chrome-refral-js', 'chrome-refral-rust-wasm'];
 const node = routes.flatMap(route => (route === 'rust-dawn' ? ['auto', 'ordinary'] : ['auto']).map(policy => ({ route, policy })));
 const cells = [...node, ...chrome.map(route => ({ route }))];
+const measureCells = nativeComparison ? node : cells;
+environment.auditCells = cells.map(c => c.policy ? `${c.route}-${c.policy}` : c.route);
+environment.measureCells = measureCells.map(c => c.policy ? `${c.route}-${c.policy}` : c.route);
 const label = ({ route, policy }) => policy ? `${route}-${policy}` : route;
 function cell(scene, c, mode, stem) {
   const receipt = stem + '.json';
@@ -148,8 +154,8 @@ const threeWork = new Map();
 function mismatchStatus(row) {
   if (row.invalidCapture) return 'invalid-control';
   if (row.rgbaExact) return 'exact';
-  const nodeVsChrome = row.left.includes('-dawn-') !== row.right.includes('-dawn-');
-  const hasControl = [row.left, row.right].some(name => name === 'chrome-webgl' || name.startsWith('angle-dawn'));
+  const nodeVsChrome = row.left.startsWith('chrome-') !== row.right.startsWith('chrome-');
+  const hasControl = [row.left, row.right].some(name => name === 'chrome-webgl' || name.startsWith('angle-'));
   if (isThreeScene(row.scene)) {
     if ([row.left, row.right].some(name => name.startsWith('angle-dawn')))
       return 'independent-renderer-delta';
@@ -181,9 +187,10 @@ function mismatchStatus(row) {
 }
 
 function nativeTolerance(row) {
+  const references = [row.left, row.right];
   if (isThreeScene(row.scene) && !row.invalidCapture &&
-      [row.left, row.right].includes('chrome-webgl') &&
-      ![row.left, row.right].some(name => name.startsWith('angle-dawn')))
+      references.some(name => name === 'chrome-webgl' || name.startsWith('angle-metal')) &&
+      !references.some(name => name.startsWith('angle-dawn')))
     return { rgbDeltaGreaterThan: 2, ratioMustBeBelow: 0.002,
       passed: row.alpha === 0 && row.over2Ratio < 0.002 };
   if (row.scene !== 'cubemap' || row.invalidCapture || ![row.left, row.right].includes('chrome-webgl')) return null;
@@ -232,21 +239,35 @@ for (const scene of selected) {
         audit.executionFailure?.includes('does not expose EXT_sRGB') &&
         !audit.extensions?.includes('EXT_sRGB') && !audit.glError && !audit.errors?.length) {
       unavailable.add(scene + ':' + label(c));
-      unavailableControls.push({ scene, route: label(c), reason: audit.executionFailure, extensions: audit.extensions });
+      unavailableControls.push({ scene, route: label(c), reason: audit.executionFailure, extensions: audit.extensions,
+        angle: audit.angle });
       write(join(output, 'unavailable-controls.json'), unavailableControls);
       continue;
     }
     const invalidCapture = Boolean(audit.runnerFailure || audit.glError || audit.startupGlError || audit.errors?.length || audit.pageErrors?.length);
     if (invalidCapture) {
       unavailable.add(scene + ':' + label(c));
-      fail(metadata, audit.errors?.[0] ?? audit.pageErrors?.[0] ?? audit.executionFailure ?? audit.runnerFailure ??
-        `GL error ${audit.glError || audit.startupGlError}`);
+      const reason = audit.errors?.[0] ?? audit.pageErrors?.[0] ?? audit.executionFailure ?? audit.runnerFailure ??
+        `GL error ${audit.glError || audit.startupGlError}`;
+      if (c.route === 'angle-dawn') {
+        unavailableControls.push({ scene, route: label(c), reason, angle: audit.angle, extensions: audit.extensions });
+        write(join(output, 'unavailable-controls.json'), unavailableControls);
+      }
+      fail(metadata, reason);
     }
+    if (!invalidCapture && c.route === 'angle-metal') attempt(metadata, () => {
+      assert.equal(audit.angle.backend, 'metal');
+      assert.match(audit.angle.glRenderer, /ANGLE Metal Renderer/);
+    });
+    if (!invalidCapture && nativeComparison && c.route === 'chrome-webgl') attempt(metadata, () => {
+      assert.match(audit.adapter, /ANGLE Metal Renderer/);
+    });
     if (!invalidCapture && cubemap) attempt(metadata, () => checkCube(audit));
     if (!invalidCapture && three) attempt(metadata, () => {
       assert.equal(audit.work.length, 1 + warmup + samples);
       assert.deepEqual(audit.auditWork, audit.work.at(-1));
       const [seconds, calls, triangles, lines, points] = audit.auditWork;
+      if (c.route === 'angle-metal') assert.equal(audit.stats.logical_draws, calls);
       assert.equal(seconds, (warmup + samples) / 60);
       if (scene === 'suzanne-3000') {
         assert(calls > 2500 && calls <= 3000);
@@ -341,6 +362,7 @@ for (const scene of selected) {
     });
     if (audit.rgba?.raw && audit.rgba?.presented) work.push({ ...c, invalidCapture, cubeFaces: audit.cubeFaces });
     auditRows.push({ scene, route: label(c), invalidCapture, attributes: audit.attributes, setup: audit.setup,
+      angle: audit.angle, extensions: audit.extensions,
       readyMs: audit.readyMs, startup: audit.startup, stats: audit.stats, before: audit.before,
       afterFlush: audit.afterFlush, afterFence: audit.afterFence, adapter: audit.adapter, rgba: audit.rgba,
       glError: audit.glError, startupGlError: audit.startupGlError, errors: audit.errors, runnerFailure: audit.runnerFailure,
@@ -380,6 +402,9 @@ for (const scene of selected) {
   write(join(output, 'pixels.json'), picture);
   if (facePicture.length) write(join(output, 'face-pixels.json'), facePicture);
   write(join(output, 'audit.json'), auditRows);
+  environment.angleContexts = auditRows.filter(row => row.angle)
+    .map(({ scene, route, angle }) => ({ scene, route, ...angle }));
+  write(join(output, 'environment.json'), environment);
 }
 const mismatch = picture.filter(r => !r.rgbaExact);
 const faceMismatch = facePicture.filter(r => !r.rgbaExact);
@@ -396,8 +421,8 @@ function percentile(values, p) {
 if (values.measure) {
   for (let round = 0; round < rounds; round++) {
     for (const scene of selected) {
-      for (let i = 0; i < cells.length; i++) {
-        const c = cells[(i + round) % cells.length];
+      for (let i = 0; i < measureCells.length; i++) {
+        const c = measureCells[(i + round) % measureCells.length];
         const key = scene + ':' + label(c);
         if (unavailable.has(key)) continue;
         const stem = join(output, 'measure', `round-${round + 1}`, scene, label(c));

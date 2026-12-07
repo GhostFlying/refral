@@ -16,6 +16,8 @@ import { inspectNodeImageData } from './image-data.ts';
 import type { PlatformImageSource } from '@refral/webgl';
 
 export const NODE_DAWN_ROUTE = 'node-rust-dawn';
+export { angleBackendForRoute, createAngleContext, parseVerificationRoutes, verificationRoutes } from './angle.ts';
+export type { AngleBackend, AngleContext, AngleContextOptions, AngleEnvironment, VerificationRoute } from './angle.ts';
 export type RunPolicy = 'auto' | 'ordinary' | 'pending' | 'rejected' | 'ready' | 'two-stage';
 
 const normalizedOperations = [

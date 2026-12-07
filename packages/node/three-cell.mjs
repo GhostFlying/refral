@@ -1,19 +1,18 @@
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { BufferGeometryLoader, REVISION, Texture } from 'three';
 import { PNG } from 'pngjs';
-import { createFrozenThreeWork, createThreeRenderer, gridUrl, threeAttributes } from '../../benchmarks/three-frozen.ts';
+import { createFrozenThreeWork, createThreeRenderer, gridUrl, threeAttributes, threeFrame } from '../../benchmarks/three-frozen.ts';
 import { assertOpaqueRgba, hash, threePin } from './fixture.mjs';
 import { sampleThree } from './three-sampling.mjs';
 import * as api from './index.mjs';
 
 const modelPath = 'artifacts/three-scene-assets/suzanne_buffergeometry.json';
 
-export async function runNodeThree(scene, input, route, policy, audit, stem, warmup, samples) {
+export async function runNodeThree(scene, input, route, backend, policy, mode, stem, warmup, samples) {
   assert.equal(REVISION, '162');
-  const rust = route === 'rust-dawn';
+  const audit = mode === 'audit';
+  const rust = backend === null;
   const { rawWidth: width, rawHeight: height } = input;
   const addonPath = process.env.REFRAL_NODE_TEST_ADDON;
   const factory = rust ? await api.prepareNodeContextFactory({ runPolicy: policy, audit, autoFlush: false, addonPath }) : null;
@@ -28,8 +27,7 @@ export async function runNodeThree(scene, input, route, policy, audit, stem, war
       gl = canvas.getContext('webgl', threeAttributes);
       hooks = api.getNodeTestingHooks(gl);
     } else {
-      const binding = createRequire(import.meta.url)(resolve('artifacts/node-dawn/angle.node'));
-      gl = angle = binding.create(width, height, audit, false, true);
+      gl = angle = api.createAngleContext(width, height, { backend, audit, alpha: false, depth: true });
       Object.assign(gl, api.GL, { canvas, drawingBufferWidth: width, drawingBufferHeight: height });
       api.adaptAngleTextureUploads(gl);
       gl.getContextAttributes = () => ({ ...threeAttributes });
@@ -48,7 +46,7 @@ export async function runNodeThree(scene, input, route, policy, audit, stem, war
     }
     const extensions = gl.getSupportedExtensions();
     if (!rust && scene === 'shapes-four' && !extensions.includes('EXT_sRGB'))
-      throw new Error('Pinned ANGLE/Dawn does not expose EXT_sRGB for the Shapes texture.');
+      throw new Error(`Pinned ANGLE/${backend} does not expose EXT_sRGB for the Shapes texture.`);
     // Three's animation driver is never started in this adapter. It does
     // call cancelAnimationFrame when the renderer is disposed.
     globalThis.self = { cancelAnimationFrame() {} };
@@ -76,9 +74,15 @@ export async function runNodeThree(scene, input, route, policy, audit, stem, war
     });
     const stats = () => hooks ? { ...hooks.stats } : { logical_draws: angle.drawCount(), ...angle.memory() };
     const result = await sampleThree(gl, renderer, work, warmup, samples, audit, stats, () => gl.finish());
+    if (mode === 'profile') {
+      const { profileNodeFrames } = await import('./profile-loop.mjs');
+      result.profile = profileNodeFrames(stem,
+        frame => threeFrame(renderer, gl, work, warmup + 1 + frame % samples), () => gl.finish());
+    }
     const errors = hooks?.errors ?? angle.diagnostics();
-    const receipt = { ...result, scene, route: rust ? 'node-rust-dawn' : 'node-angle-dawn', policy,
+    const receipt = { ...result, scene, route: `node-${route}`, policy,
       revision: input.revision, three: REVISION, extensions, assets, errors, glError: gl.getError(),
+      angle: angle?.environment(),
       dimensions: [width, height], attributes: gl.getContextAttributes?.() ?? threeAttributes,
       readyMs: performance.now() - started - result.elapsedMs, adapter: hooks?.environment.adapter ?? angle.renderer(),
       node: process.version, v8: process.versions.v8, nodeAbi: process.versions.modules };
@@ -103,7 +107,7 @@ export async function runNodeThree(scene, input, route, policy, audit, stem, war
     if (!wroteReceipt) {
       writeFileSync(stem + '.json', JSON.stringify({ scene, route, policy, assets, executionFailure: String(error),
         glError: gl?.getError(), errors: hooks?.errors ?? angle?.diagnostics() ?? [],
-        extensions: gl?.getSupportedExtensions() }, null, 2) + '\n');
+        angle: angle?.environment(), extensions: gl?.getSupportedExtensions() }, null, 2) + '\n');
     }
     throw error;
   } finally {

@@ -288,6 +288,9 @@ struct Context {
   std::unique_ptr<RfContext, decltype(&rf_native_drop)> rust{nullptr,
                                                              rf_native_drop};
   Global<Object> handle;
+  Global<ArrayBuffer> batch;
+  uint8_t* batch_data = nullptr;
+  size_t batch_length = 0;
   bool disposed = false;
 #ifdef REFRAL_V8_FAST_API
   bool audit_bindings;
@@ -396,6 +399,36 @@ void Check(uint32_t status, Context& c, std::string_view operation) {
       throw std::runtime_error(std::string(operation) +
                                ": native ABI rejected the operation");
   }
+}
+
+void SetBatchBuffer(const Call& args) {
+  GuardFixed(args, [&] {
+    auto& c = Receiver(args);
+    Live(c);
+    if (!c.batch.IsEmpty() || !args[0]->IsArrayBuffer())
+      throw std::invalid_argument("expected one fixed native command slab");
+    auto slab = args[0].As<ArrayBuffer>();
+    if (slab->WasDetached() || slab->IsSharedArrayBuffer() ||
+        slab->IsResizableByUserJavaScript() || !slab->ByteLength() ||
+        !slab->Data())
+      throw std::invalid_argument("invalid native command slab");
+    c.batch_data = static_cast<uint8_t*>(slab->Data());
+    c.batch_length = slab->ByteLength();
+    c.batch.Reset(args.GetIsolate(), slab);
+  });
+}
+void DrainBatch(const Call& args) {
+  GuardFixed(args, [&] {
+    auto& c = Receiver(args);
+    auto* rust = Live(c);
+    const auto bytes = Uint(args[0]);
+    if (c.batch.IsEmpty() || bytes > c.batch_length ||
+        c.batch.Get(args.GetIsolate())->WasDetached())
+      throw std::invalid_argument("invalid native command drain range");
+    // Fixed, non-shared storage is checked at bind time. Only detachment
+    // can invalidate the cached pointer, and this callback never enters JS.
+    Check(rf_native_drain_batch(rust, c.batch_data, bytes), c, "drainBatch");
+  });
 }
 
 #ifdef REFRAL_V8_FAST_API
@@ -994,6 +1027,7 @@ void Dispose(const Call& args) {
     auto& c = Receiver(args);
     c.rust.reset();
     c.host.reset();
+    c.batch.Reset();
     c.disposed = true;
   });
 }
@@ -1156,6 +1190,8 @@ NODE_MODULE_INIT() {
   method("invoke", Invoke);
   method("commit", Commit);
   method("releaseArtifact", Release);
+  method("drainBatch", DrainBatch);
+  extended_method("setBatchBuffer", SetBatchBuffer);
 #ifdef REFRAL_V8_FAST_API
   const auto hot_method = [&](const char* name, FunctionCallback callback,
                               int length, const CFunction* fast, bool own) {

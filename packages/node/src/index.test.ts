@@ -7,6 +7,7 @@ import {
   parseVerificationRoutes, prepareNodeContextFactory, prepareNodeRuntime,
 } from './index.js';
 import type { NativeBinding, NativeContext } from './index.js';
+import { BatchOp } from './batch.js';
 
 it('selects distinct verification routes in the requested order without loading native addons', () => {
   const routes = parseVerificationRoutes('rust-dawn,angle-metal,angle-dawn');
@@ -22,21 +23,47 @@ it('selects distinct verification routes in the requested order without loading 
 function recordingBinding() {
   const contexts: { contextId: number; calls: unknown[][]; disposed: boolean }[] = [];
   const binding: NativeBinding = {
-    prepare: () => ({ abi: 6, deviceGeneration: 1, adapter: 'recording-only', maxBufferSize: 4096, maxTextureDimension2D: 128, float32Filterable: false, depthClipControl: false }),
+    prepare: () => ({ abi: 7, deviceGeneration: 1, adapter: 'recording-only', maxBufferSize: 4096, maxTextureDimension2D: 128, float32Filterable: false, depthClipControl: false }),
     create(opts) {
       const record = { contextId: opts.contextId, calls: [] as unknown[][], disposed: false };
       contexts.push(record);
       let nextSlot = 1;
+      let slab: ArrayBuffer;
       let framebuffer: LogicalHandle | null = null;
       const handle = (kind: LogicalHandle['kind']) =>
         ({ kind, contextId: opts.contextId, slot: nextSlot++, generation: 1 });
       const native: NativeContext = {
+        setBatchBuffer(buffer) { slab = buffer; },
+        drainBatch(bytes) {
+          const view = new DataView(slab, 0, bytes);
+          for (let p = 0; p < bytes;) {
+            const u = (i: number) => view.getUint32(p + i, true);
+            const s = (i: number) => view.getInt32(p + i, true);
+            const d = (i: number) => view.getFloat64(p + i, true);
+            const f = (i: number, n: number) => new Float32Array(slab, p + i, n);
+            switch (u(0)) {
+              case BatchOp.Uniform1f: native.uniform1f(u(4), u(8), u(12), d(16)); p += 24; break;
+              case BatchOp.Uniform1i: native.uniform1i(u(4), u(8), u(12), s(16)); p += 24; break;
+              case BatchOp.Uniform3fv: native.uniform3fv(u(4), u(8), u(12), f(16, 3)); p += 32; break;
+              case BatchOp.Matrix3fv: native.uniformMatrix3fv(u(4), u(8), u(12), !!u(16), f(20, 9)); p += 56; break;
+              case BatchOp.DrawArrays: native.drawArrays(u(4), s(8), s(12)); p += 16; break;
+              case BatchOp.DrawElements: native.drawElements(u(4), s(8), u(12), d(16)); p += 24; break;
+              case BatchOp.BindBuffer: native.bindBuffer(u(16), u(4) ? { kind: 'buffer', contextId: u(4), slot: u(8), generation: u(12) } : null); p += 24; break;
+              case BatchOp.BindTexture: native.bindTexture(u(16), u(4) ? { kind: 'texture', contextId: u(4), slot: u(8), generation: u(12) } : null); p += 24; break;
+              case BatchOp.Clear: native.clear(u(4)); p += 8; break;
+              case BatchOp.UseProgram: native.useProgram(u(4) ? { kind: 'program', contextId: u(4), slot: u(8), generation: u(12) } : null); p += 16; break;
+              default: throw new Error(`Unexpected mock batch opcode ${u(0)}`);
+            }
+          }
+        },
         invoke(op, args) {
           record.calls.push([op, ...args.map(a => a instanceof Uint8Array ? new Uint8Array(a) : a)]);
           if (op === 'getError') return 0;
           if (op === 'takeReleases') return [];
           if (op === 'createBuffer') return handle('buffer');
           if (op === 'createProgram') return handle('program');
+          if (op === 'createShader') return handle('shader');
+          if (op === 'prepareCompileShader') return [1, args[0], GL.VERTEX_SHADER, 'test shader', 0];
           if (op === 'createFramebuffer') return handle('framebuffer');
           if (op === 'bindFramebuffer') framebuffer = args[1] as LogicalHandle | null;
           if (op === 'getParameter' && args[0] === GL.FRAMEBUFFER_BINDING) return framebuffer;
@@ -70,7 +97,7 @@ function recordingBinding() {
         uniform3fvList(owner, slot, generation, values) {
           record.calls.push(['u3list', owner, slot, generation, Array.from(values)]);
         },
-        commit: () => false,
+        commit() { record.calls.push(['commit']); return false; },
         releaseArtifact() {},
         uniform1f(owner, slot, generation, value) { record.calls.push(['u1', owner, slot, generation, value]); },
         uniform1i(owner, slot, generation, value) { record.calls.push(['u1i', owner, slot, generation, value]); },
@@ -122,7 +149,7 @@ describe('portable Node facade runtime', () => {
     const { binding } = recordingBinding();
     const old = binding.prepare();
     binding.prepare = () => ({ ...old, abi: 0 });
-    expect(() => prepareNodeRuntime(binding, compiler)).toThrow(/ABI 6/);
+    expect(() => prepareNodeRuntime(binding, compiler)).toThrow(/ABI 7/);
   });
 
   it('reuses facade identity, conversion, binding scope, and generation disposal', async () => {
@@ -139,6 +166,12 @@ describe('portable Node facade runtime', () => {
     expect(gl.createBuffer()).not.toBe(other.createBuffer());
     const foreign = other.createBuffer()!;
     gl.bindBuffer(GL.ARRAY_BUFFER, foreign);
+    const calls = contexts[0]!.calls;
+    const observe = () => {
+      expect(gl.getError()).toBe(0);
+      expect(calls.pop()).toEqual(['getError']);
+    };
+    observe();
     expect(contexts[0]!.calls.at(-1)).toMatchObject(['bindBuffer', GL.ARRAY_BUFFER, { contextId: contexts[1]!.contextId }]);
     expect(() => gl.useProgram(foreign as WebGLProgram)).toThrow(TypeError);
     expect(() => gl.drawArrays.call({}, GL.TRIANGLES, 0, 3)).toThrow(TypeError);
@@ -146,21 +179,26 @@ describe('portable Node facade runtime', () => {
     const p = gl.createProgram()!;
     const loc = gl.getUniformLocation(p, 'v');
     gl.uniform1f(loc, { valueOf: () => 1 / 3 } as unknown as number);
+    observe();
     expect(contexts[0]!.calls.at(-1)).toMatchObject(['u1', contexts[0]!.contextId, 3, 1, Math.fround(1 / 3)]);
     const vector = new Float32Array([0, 1, 2, 3, 4]).subarray(1, 4);
     gl.uniform3fv(loc, vector);
     vector.fill(9);
+    observe();
     expect(contexts[0]!.calls.at(-1)).toMatchObject(['u3', contexts[0]!.contextId, 3, 1, [1, 2, 3]]);
-    gl.uniform3fv(loc, [3, 2, 1]);
-    expect(contexts[0]!.calls.at(-1)).toEqual(['u3list', contexts[0]!.contextId, 3, 1, [3, 2, 1]]);
+    gl.uniform3fv(loc, [3, 2, 1, 6, 5, 4]);
+    expect(contexts[0]!.calls.at(-1)).toEqual(['u3list', contexts[0]!.contextId, 3, 1, [3, 2, 1, 6, 5, 4]]);
     gl.uniform1i(loc, true as unknown as number);
+    observe();
     expect(contexts[0]!.calls.at(-1)).toEqual(['u1i', contexts[0]!.contextId, 3, 1, 1]);
     const matrix = Float32Array.from({ length: 11 }, (_, i) => i);
     gl.uniformMatrix3fv(loc, 0 as unknown as boolean, matrix.subarray(1, 10));
+    observe();
     expect(contexts[0]!.calls.at(-1)).toEqual(['mat3', contexts[0]!.contextId, 3, 1, false, [1, 2, 3, 4, 5, 6, 7, 8, 9]]);
     expect(Array.from(matrix)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     canvas.width = 10;
     gl.drawArrays(GL.TRIANGLES, 3, 6);
+    observe();
     expect(contexts[0]!.calls.slice(-2)).toEqual([['resize', 10, 6], ['draw', GL.TRIANGLES, 3, 6]]);
     await factory.dispose();
     expect(contexts.map(c => c.disposed)).toEqual([true, true]);
@@ -182,6 +220,7 @@ describe('portable Node facade runtime', () => {
       } } as unknown as number;
       tracked.width = 12;
       gl.clear(GL.COLOR_BUFFER_BIT);
+      gl.flush();
       expect(first.filter(([name]) => name === 'resize')).toEqual([['resize', 8, 10], ['resize', 12, 10]]);
       expect(first).toContainEqual(['clear', GL.COLOR_BUFFER_BIT]);
       expect(gl.drawingBufferWidth).toBe(12);
@@ -200,8 +239,34 @@ describe('portable Node facade runtime', () => {
       width = 200;
       custom.drawArrays(GL.TRIANGLES, 0, 3);
       expect(reads).toBe(3);
-      expect(second.slice(-5)).toEqual([['clear', GL.COLOR_BUFFER_BIT], ['resize', 1, 4],
-        ['indexed', GL.TRIANGLES, 3, GL.UNSIGNED_SHORT, 0], ['resize', 128, 4], ['draw', GL.TRIANGLES, 0, 3]]);
+      custom.flush();
+      expect(second.slice(-6)).toEqual([['clear', GL.COLOR_BUFFER_BIT], ['resize', 1, 4],
+        ['indexed', GL.TRIANGLES, 3, GL.UNSIGNED_SHORT, 0], ['resize', 128, 4], ['draw', GL.TRIANGLES, 0, 3], ['flush']]);
+    } finally { await factory.dispose(); }
+  });
+
+  it('drains commands issued by a supplied compiler before committing the artifact', async () => {
+    const { binding, contexts } = recordingBinding();
+    let gl: WebGLRenderingContext;
+    const factory = prepareNodeRuntime(binding, {
+      ...compiler,
+      compile(source, stage) {
+        gl.clear(GL.DEPTH_BUFFER_BIT);
+        return { success: false, log: '', source, stage, version: 1, wgsl: '',
+          attributes: [], uniforms: [], varyings: [], outputs: [], uniformBufferSize: 0 };
+      },
+    }, { autoFlush: false });
+    try {
+      gl = new NodeCanvas(factory, 8, 6).getContext('webgl')!;
+      const shader = gl.createShader(GL.VERTEX_SHADER)!;
+      gl.clear(GL.COLOR_BUFFER_BIT);
+      gl.compileShader(shader);
+      expect(contexts[0]!.calls.slice(-4)).toEqual([
+        ['clear', GL.COLOR_BUFFER_BIT],
+        ['prepareCompileShader', { kind: 'shader', contextId: contexts[0]!.contextId, slot: 1, generation: 1 }],
+        ['clear', GL.DEPTH_BUFFER_BIT],
+        ['commit'],
+      ]);
     } finally { await factory.dispose(); }
   });
 

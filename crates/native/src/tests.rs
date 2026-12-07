@@ -1609,7 +1609,7 @@ fn rejected_finish_fence_and_readback_loss_are_observable_once() {
 
 #[test]
 fn version_layout_negotiation_is_portable() {
-    assert_eq!(rf_native_abi_version(), 6);
+    assert_eq!(rf_native_abi_version(), 7);
     let count = unsafe { rf_native_layout(std::ptr::null_mut(), 0) };
     let mut layout = vec![0; count];
     assert_eq!(
@@ -2020,4 +2020,341 @@ fn compressed_upload_validation_foreign_handles_and_loss_do_not_publish() {
     assert_eq!(restored.op("isTexture", &[owned]).number, 0.0);
     assert_eq!(restored.op("getParameter", &[n(0x8e1b)]).tag, NULL);
     assert_eq!(restored.error(), INVALID_ENUM);
+}
+
+fn fifo_record(wire: &mut Vec<u8>, op: u32, words: impl IntoIterator<Item = u32>) {
+    let start = wire.len();
+    wire.extend_from_slice(&op.to_le_bytes());
+    for word in words {
+        wire.extend_from_slice(&word.to_le_bytes());
+    }
+    if !(wire.len() - start).is_multiple_of(8) {
+        wire.extend_from_slice(&[0; 4]);
+    }
+}
+
+fn fifo_handle(h: RfHandle) -> [u32; 3] {
+    [h.context_id, h.slot, h.generation]
+}
+
+fn fifo_double(n: f64) -> [u32; 2] {
+    let bits = n.to_bits();
+    [bits as u32, (bits >> 32) as u32]
+}
+
+impl Harness {
+    fn drain(&self, wire: &mut [u8]) -> u32 {
+        unsafe { rf_native_drain_batch(self.ctx, wire.as_mut_ptr(), wire.len()) }
+    }
+}
+
+#[test]
+fn native_batch_matches_direct_uniform_state_clear_and_draw_paths() {
+    fn exercise(batched: bool) -> (Vec<Event>, f64) {
+        let mut h = Harness::new(7);
+        let program = h.op("createProgram", &[]);
+        let fields = [
+            (b's', FLOAT, 0, 0),
+            (b'i', 0x1404, u64::MAX, 0),
+            (b'v', 0x8b51, 16, 0),
+            (b'w', 0x8b52, 32, 0),
+            (b'm', 0x8b5b, 48, 16),
+            (b'n', 0x8b5c, 96, 16),
+        ]
+        .map(|(name, ty, vertex_offset, matrix_stride)| RfVariable {
+            name: match name {
+                b's' => b"s",
+                b'i' => b"i",
+                b'v' => b"v",
+                b'w' => b"w",
+                b'm' => b"m",
+                _ => b"n",
+            }
+            .as_slice()
+            .into(),
+            ty,
+            size: 1,
+            vertex_offset,
+            fragment_offset: u64::MAX,
+            matrix_stride,
+            ..Default::default()
+        });
+        h.commit_program_layout(
+            program,
+            42,
+            true,
+            &RfLayout {
+                attributes: std::ptr::null(),
+                attribute_count: 0,
+                uniforms: fields.as_ptr(),
+                uniform_count: fields.len(),
+                vertex_bytes: 160,
+                fragment_bytes: 0,
+                samplers: std::ptr::null(),
+                sampler_count: 0,
+            },
+        );
+        let [s, i, v, w, m, n] = [b's', b'i', b'v', b'w', b'm', b'n'].map(|name| {
+            h.op(
+                "getUniformLocation",
+                &[program, RfValue::range(UTF16, &[u16::from(name)])],
+            )
+        });
+        let target = 0x8893;
+        let index = h.op("createBuffer", &[]);
+        h.op("enableVertexArrayObjects", &[]);
+        let vao = h.op("createVertexArrayOES", &[]);
+        h.op("bindVertexArrayOES", &[vao]);
+        h.op("bindBuffer", &[RfValue::number(target), index]);
+        h.op(
+            "bufferData",
+            &[
+                RfValue::number(target),
+                RfValue::range(BYTES, &[0u8, 1, 2]),
+                RfValue::number(0x88e4),
+            ],
+        );
+        h.op("bindVertexArrayOES", &[RfValue::default()]);
+        h.rec.events.clear();
+        let mut vector = [1., 2., 3.];
+        let vec4 = [4., 5., 6., 7.];
+        let mat3 = std::array::from_fn::<_, 9, _>(|i| (i + 1) as f32);
+        let mut mat4 = std::array::from_fn::<_, 16, _>(|i| (i + 1) as f32);
+        if batched {
+            let mut wire = Vec::new();
+            fifo_record(&mut wire, 13, fifo_handle(program.handle));
+            let vao_ack = wire.len() + 16;
+            fifo_record(
+                &mut wire,
+                12,
+                fifo_handle(vao.handle).into_iter().chain([0]),
+            );
+            fifo_record(
+                &mut wire,
+                10,
+                fifo_handle(index.handle).into_iter().chain([target]),
+            );
+            fifo_record(&mut wire, 23, [0, 0, 16, 12]);
+            fifo_record(&mut wire, 15, [0x0b71]);
+            fifo_record(&mut wire, 17, [0]);
+            fifo_record(&mut wire, 18, [0b1101]);
+            fifo_record(&mut wire, 25, [0x4000]);
+            fifo_record(
+                &mut wire,
+                1,
+                fifo_handle(s.handle).into_iter().chain(fifo_double(0.25)),
+            );
+            fifo_record(
+                &mut wire,
+                2,
+                fifo_handle(i.handle).into_iter().chain([(-13i32) as u32]),
+            );
+            fifo_record(
+                &mut wire,
+                3,
+                fifo_handle(v.handle)
+                    .into_iter()
+                    .chain([0.5, 0.25, 0.125].into_iter().flat_map(fifo_double)),
+            );
+            fifo_record(
+                &mut wire,
+                5,
+                fifo_handle(w.handle)
+                    .into_iter()
+                    .chain(vec4.map(f32::to_bits)),
+            );
+            fifo_record(
+                &mut wire,
+                6,
+                fifo_handle(m.handle)
+                    .into_iter()
+                    .chain([0])
+                    .chain(mat3.map(f32::to_bits)),
+            );
+            fifo_record(
+                &mut wire,
+                7,
+                fifo_handle(n.handle)
+                    .into_iter()
+                    .chain([0])
+                    .chain(mat4.map(f32::to_bits)),
+            );
+            fifo_record(&mut wire, 8, [TRIANGLES, 0, 3]);
+            // Start a new slab as if the first one overflowed here. No
+            // transport-induced barrier can invalidate the repeat proof.
+            let split = wire.len();
+            fifo_record(
+                &mut wire,
+                4,
+                fifo_handle(v.handle)
+                    .into_iter()
+                    .chain(vector.map(f32::to_bits)),
+            );
+            fifo_record(&mut wire, 8, [TRIANGLES, 0, 3]);
+            fifo_record(&mut wire, 9, [TRIANGLES, 3, 0x1401, 0, 0]);
+            fifo_record(&mut wire, 16, [0x0b71]);
+            vector.fill(-1.);
+            mat4.fill(-1.);
+            assert_eq!(h.drain(&mut wire[..split]), OK);
+            assert_eq!(&wire[vao_ack..vao_ack + 4], &1u32.to_le_bytes());
+            assert_eq!(h.drain(&mut wire[split..]), OK);
+        } else {
+            h.op("useProgram", &[program]);
+            assert_eq!(h.op("bindVertexArrayOES", &[vao]).number, 1.);
+            h.op("bindBuffer", &[RfValue::number(target), index]);
+            h.op("viewport", &numbers([0, 0, 16, 12]));
+            h.op("enable", &numbers([0x0b71]));
+            let flag = |on: bool| RfValue {
+                tag: BOOL,
+                number: u32::from(on).into(),
+                ..Default::default()
+            };
+            h.op("depthMask", &[flag(false)]);
+            h.op(
+                "colorMask",
+                &[flag(true), flag(false), flag(true), flag(true)],
+            );
+            h.op("clear", &numbers([0x4000]));
+            h.set(s, 0.25);
+            unsafe {
+                assert_eq!(rf_native_uniform1i(h.ctx, i.handle, -13), OK);
+                h.op(
+                    "uniform3f",
+                    &[
+                        v,
+                        RfValue::number(0.5),
+                        RfValue::number(0.25),
+                        RfValue::number(0.125),
+                    ],
+                );
+                assert_eq!(rf_native_uniform4fv(h.ctx, w.handle, vec4.as_ptr(), 4), OK);
+                assert_eq!(
+                    rf_native_uniform_matrix3fv(h.ctx, m.handle, 0, mat3.as_ptr(), 9),
+                    OK
+                );
+                assert_eq!(
+                    rf_native_uniform_matrix4fv(h.ctx, n.handle, 0, mat4.as_ptr(), 16),
+                    OK
+                );
+                assert_eq!(h.array(0, 3), OK);
+                assert_eq!(rf_native_uniform3fv(h.ctx, v.handle, vector.as_ptr()), OK);
+                assert_eq!(h.array(0, 3), OK);
+                assert_eq!(rf_native_draw_elements(h.ctx, TRIANGLES, 3, 0x1401, 0.), OK);
+            }
+            h.op("disable", &numbers([0x0b71]));
+        }
+        assert_eq!(h.error(), 0);
+        let integer = h.op("getUniform", &[program, i]).number;
+        (mem::take(&mut h.rec.events), integer)
+    }
+    let direct = exercise(false);
+    let batch = exercise(true);
+    assert_eq!(batch, direct);
+    assert_eq!(batch.1, -13.);
+    let draws: Vec<_> = batch
+        .0
+        .iter()
+        .filter(|event| matches!(event, Event::Draw { .. } | Event::Repeat { .. }))
+        .collect();
+    assert!(matches!(
+        draws[..],
+        [
+            Event::Draw { .. },
+            Event::Repeat { changed: true, .. },
+            Event::Draw {
+                index_type: 0x1401,
+                ..
+            }
+        ]
+    ));
+}
+
+#[test]
+fn native_batch_keeps_validation_errors_and_drops_execution_after_loss() {
+    let mut h = Harness::new(3);
+    h.scalar_program(1);
+    h.vertices(&[0; 24]);
+    h.op("enableVertexArrayObjects", &[]);
+    h.rec.events.clear();
+    let mut wire = Vec::new();
+    fifo_record(&mut wire, 8, [TRIANGLES, u32::MAX, 3]);
+    fifo_record(&mut wire, 8, [TRIANGLES, 0, 3]);
+    assert_eq!(h.drain(&mut wire), OK);
+    assert_eq!(h.error(), INVALID_VALUE);
+    assert!(h.rec.events.iter().any(|e| matches!(e, Event::Draw { .. })));
+    h.rec.events.clear();
+    h.rec.decline_repeat = true;
+    h.rec.fail_draw = true;
+    wire.clear();
+    fifo_record(&mut wire, 8, [TRIANGLES, 0, 3]);
+    fifo_record(&mut wire, 12, [0; 4]);
+    fifo_record(&mut wire, 25, [0x4000]);
+    fifo_record(&mut wire, 8, [TRIANGLES, u32::MAX, 3]);
+    assert_eq!(h.drain(&mut wire), DEVICE_FAILED);
+    assert_eq!(&wire[32..36], &[0; 4]);
+    assert_eq!(h.op("isContextLost", &[]).number, 1.);
+    assert_eq!(h.error(), 0x9242);
+    assert_eq!(h.error(), 0);
+    assert!(h.rec.events.is_empty());
+}
+
+#[test]
+fn native_batch_rejects_malformed_records_and_keeps_only_the_valid_prefix() {
+    let h = Harness::new(1);
+    assert_eq!(
+        unsafe { rf_native_drain_batch(h.ctx, std::ptr::null_mut(), 1) },
+        INVALID_ABI
+    );
+    assert_eq!(h.drain(&mut []), OK);
+    for op in [0, 26, u32::MAX] {
+        assert_eq!(h.drain(&mut op.to_le_bytes()), INVALID_ABI);
+    }
+    for len in 1..88 {
+        let mut wire = [0; 88];
+        wire[0] = 7;
+        assert_eq!(h.drain(&mut wire[..len]), INVALID_ABI);
+    }
+    let mut wire = Vec::new();
+    fifo_record(&mut wire, 15, [0x0b71]);
+    wire.extend_from_slice(&[9, 0, 0, 0]);
+    assert_eq!(h.drain(&mut wire), INVALID_ABI);
+    assert_eq!(h.op("isEnabled", &numbers([0x0b71])).number, 1.);
+}
+
+#[test]
+fn native_batch_releases_deleted_program_only_after_switch_and_resizes_after_older_draw() {
+    let mut h = Harness::new(9);
+    let (old, _) = h.scalar_program(42);
+    let new = h.op("createProgram", &[]);
+    h.commit_program(new, 43, true);
+    h.vertices(&[0; 24]);
+    h.op("deleteProgram", &[old]);
+    assert_eq!(h.op("takeReleases", &[]).tag, NULL);
+    let mut wire = Vec::new();
+    fifo_record(&mut wire, 8, [TRIANGLES, 0, 3]);
+    assert_eq!(h.drain(&mut wire), OK);
+    assert_eq!(h.op("takeReleases", &[]).tag, NULL);
+    assert_eq!(h.drain(&mut wire), OK);
+    assert!(matches!(h.rec.events.last(), Some(Event::Repeat { .. })));
+    assert_eq!(unsafe { rf_native_resize(h.ctx, 20, 24) }, OK);
+    wire.clear();
+    fifo_record(&mut wire, 13, fifo_handle(new.handle));
+    fifo_record(&mut wire, 8, [TRIANGLES, 0, 3]);
+    assert_eq!(h.drain(&mut wire), OK);
+    let releases = h.op("takeReleases", &[]);
+    assert_eq!((releases.tag, releases.len), (LIST, 1));
+    assert_eq!(h.op("takeReleases", &[]).tag, NULL);
+    let ordered: Vec<_> = h
+        .rec
+        .events
+        .drain(..)
+        .filter_map(|event| match event {
+            Event::Draw {
+                artifact, target, ..
+            } => Some((artifact, target.width, target.height)),
+            Event::Barrier(RESIZE) => Some((0, 0, 0)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ordered, [(42, 16, 12), (0, 0, 0), (43, 20, 24)]);
 }

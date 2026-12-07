@@ -1,0 +1,160 @@
+import type { LogicalHandle } from '@refral/core-api';
+
+// Private native ABI 7. Sizes are bytes, including opcode and tail padding.
+// All records begin on an 8-byte boundary. Keep in sync with crates/native/src/batch.rs.
+export const enum BatchOp {
+  Uniform1f = 1, Uniform1i, Uniform3f, Uniform3fv, Uniform4fv, Matrix3fv, Matrix4fv,
+  DrawArrays, DrawElements, BindBuffer, BindTexture, BindVertexArray, UseProgram,
+  ActiveTexture, Enable, Disable, DepthMask, ColorMask, DepthFunc, BlendFunc,
+  CullFace, FrontFace, Viewport, Scissor, Clear,
+}
+const recordBytes = [0, 24, 24, 40, 32, 32, 56, 88, 16, 24, 24, 24, 24, 16,
+  8, 8, 8, 8, 8, 8, 16, 8, 8, 24, 24, 8] as const;
+const capacity = 128 * 1024;
+const littleEndian = new Uint8Array(Uint32Array.of(1).buffer)[0] === 1;
+const typedArrayLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Float32Array.prototype), 'length')!.get!;
+const copyFloats = Function.prototype.call.bind(Float32Array.prototype.set) as
+  (destination: Float32Array, source: Float32Array, offset: number) => void;
+
+type VectorOp = BatchOp.Uniform3fv | BatchOp.Uniform4fv | BatchOp.Matrix3fv | BatchOp.Matrix4fv;
+type Acknowledge = (accepted: boolean) => void;
+interface BatchBinding {
+  setBatchBuffer(buffer: ArrayBuffer): void;
+  drainBatch(byteLength: number): void;
+}
+
+export function createNativeBatch(native: BatchBinding, release: () => void, audit = false, byteCapacity = capacity) {
+  if (!littleEndian || byteCapacity < 88 || byteCapacity % 8)
+    throw new RangeError('Native batching requires little-endian storage and an aligned command slab.');
+  const buffer = new ArrayBuffer(byteCapacity);
+  const u32 = new Uint32Array(buffer);
+  const i32 = new Int32Array(buffer);
+  const f32 = new Float32Array(buffer);
+  const f64 = new Float64Array(buffer);
+  native.setBatchBuffer(buffer);
+  const words = u32.length;
+  const acknowledgements: Acknowledge[] = [];
+  const ackWords: number[] = [];
+  let cursor = 0, releaseAfterDrain = false;
+  const stats = { batch_commands: 0, batch_drains: 0, batch_bytes: 0, batch_fallbacks: 0 };
+
+  function drain(): void {
+    if (!cursor) return;
+    const used = cursor;
+    const releases = releaseAfterDrain;
+    // Native never reenters JS. Reset before calling it so a failed drain is
+    // never replayed, including one that consumed only a prefix.
+    cursor = 0;
+    releaseAfterDrain = false;
+    if (audit) {
+      stats.batch_drains++;
+      stats.batch_bytes += used * 4;
+      for (let i = 0; i < used; i += recordBytes[u32[i]! as BatchOp] / 4) stats.batch_commands++;
+    }
+    try {
+      native.drainBatch(used * 4);
+    } finally {
+      // Only accepted binds replace the facade's retained wrapper. In-place
+      // replies start at zero, including commands skipped after failure.
+      for (let i = 0; i < acknowledgements.length; i++)
+        acknowledgements[i]!(u32[ackWords[i]!] === 1);
+      acknowledgements.length = ackWords.length = 0;
+    }
+    if (releases) release();
+  }
+
+  function begin(op: BatchOp, size: number): number {
+    if (cursor + size > words) drain();
+    const i = cursor;
+    cursor += size;
+    u32[i] = op;
+    return i;
+  }
+
+  function handle(i: number, object: LogicalHandle | null): void {
+    u32[i + 1] = object?.contextId ?? 0;
+    u32[i + 2] = object?.slot ?? 0;
+    u32[i + 3] = object?.generation ?? 0;
+  }
+
+  return {
+    drain,
+    stats: () => ({ ...stats }),
+    fallback() {
+      if (audit) stats.batch_fallbacks++;
+      drain();
+    },
+    uniform1f(location: LogicalHandle | null, value: number) {
+      const i = begin(BatchOp.Uniform1f, 6);
+      handle(i, location);
+      f64[(i + 4) >>> 1] = value;
+    },
+    uniform1i(location: LogicalHandle | null, value: number) {
+      const i = begin(BatchOp.Uniform1i, 6);
+      handle(i, location);
+      i32[i + 4] = value;
+    },
+    uniform3f(location: LogicalHandle | null, x: number, y: number, z: number) {
+      const i = begin(BatchOp.Uniform3f, 10);
+      handle(i, location);
+      const p = (i + 4) >>> 1;
+      f64[p] = x;
+      f64[p + 1] = y;
+      f64[p + 2] = z;
+    },
+    vector(op: VectorOp, location: LogicalHandle | null, value: Float32Array, transpose = false): boolean {
+      const size = op === BatchOp.Uniform3fv ? 3 : op === BatchOp.Uniform4fv ? 4 : op === BatchOp.Matrix3fv ? 9 : 16;
+      if (typedArrayLength.call(value) !== size) return false;
+      const i = begin(op, recordBytes[op] / 4);
+      handle(i, location);
+      if (size > 4) u32[i + 4] = +transpose;
+      copyFloats(f32, value, i + (size > 4 ? 5 : 4));
+      return true;
+    },
+    drawArrays(mode: number, first: number, count: number) {
+      const i = begin(BatchOp.DrawArrays, 4);
+      u32[i + 1] = mode;
+      i32[i + 2] = first;
+      i32[i + 3] = count;
+    },
+    drawElements(mode: number, count: number, type: number, offset: number) {
+      const i = begin(BatchOp.DrawElements, 6);
+      u32[i + 1] = mode;
+      i32[i + 2] = count;
+      u32[i + 3] = type;
+      f64[(i + 4) >>> 1] = offset;
+    },
+    bind(op: BatchOp.BindBuffer | BatchOp.BindTexture, target: number, object: LogicalHandle | null) {
+      const i = begin(op, 6);
+      handle(i, object);
+      u32[i + 4] = target;
+    },
+    bindVertexArray(object: LogicalHandle | null, acknowledge: Acknowledge) {
+      const i = begin(BatchOp.BindVertexArray, 6);
+      handle(i, object);
+      u32[i + 4] = 0;
+      ackWords.push(i + 4);
+      acknowledgements.push(acknowledge);
+    },
+    useProgram(program: LogicalHandle | null) {
+      handle(begin(BatchOp.UseProgram, 4), program);
+      releaseAfterDrain = true;
+    },
+    word(op: BatchOp.ActiveTexture | BatchOp.Enable | BatchOp.Disable | BatchOp.DepthMask |
+      BatchOp.ColorMask | BatchOp.DepthFunc | BatchOp.CullFace | BatchOp.FrontFace | BatchOp.Clear, value: number) {
+      u32[begin(op, 2) + 1] = value;
+    },
+    blendFunc(source: number, destination: number) {
+      const i = begin(BatchOp.BlendFunc, 4);
+      u32[i + 1] = source;
+      u32[i + 2] = destination;
+    },
+    rect(op: BatchOp.Viewport | BatchOp.Scissor, x: number, y: number, width: number, height: number) {
+      const i = begin(op, 6);
+      i32[i + 1] = x;
+      i32[i + 2] = y;
+      i32[i + 3] = width;
+      i32[i + 4] = height;
+    },
+  };
+}

@@ -3,8 +3,10 @@
 #![allow(clippy::missing_safety_doc)]
 
 mod abi;
+mod batch;
 mod resources;
 pub use abi::*;
+pub use batch::rf_native_drain_batch;
 use refral_core::*;
 use resources::Sampled;
 use std::{ffi::c_void, mem, slice, str};
@@ -187,7 +189,7 @@ impl From<RasterState> for RfRaster {
     }
 }
 
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 #[no_mangle]
 pub extern "C" fn rf_native_abi_version() -> u32 {
     VERSION
@@ -1082,6 +1084,17 @@ pub unsafe extern "C" fn rf_native_invoke(
     if op == "isContextLost" {
         return out.reply(Reply::Boolean(ctx.core.is_context_lost()));
     }
+    if op == "takeReleases" {
+        // Pure bookkeeping. In particular an overflow drain must not break
+        // a draw run just because it contained an earlier useProgram.
+        let ids = ctx.core.take_artifact_releases();
+        if ids.is_empty() {
+            return out.reply(Reply::Null);
+        }
+        let ids: Vec<_> = ids.into_iter().map(RfValue::number).collect();
+        out.send(RfValue::group(LIST, &ids));
+        return OK;
+    }
     if op == "markLost" {
         let was_lost = ctx.core.is_context_lost();
         ctx.barrier(DISCARD);
@@ -1216,16 +1229,6 @@ pub unsafe extern "C" fn rf_native_invoke(
         }
         "prepareCompileShader" => ctx.core.prepare_compile(handle(0).object()),
         "prepareLinkProgram" => ctx.core.prepare_link(handle(0).object()),
-        "takeReleases" => {
-            let ids: Vec<_> = ctx
-                .core
-                .take_artifact_releases()
-                .into_iter()
-                .map(RfValue::number)
-                .collect();
-            out.send(RfValue::group(LIST, &ids));
-            return OK;
-        }
         "supportsCoreExtensions"
         | "supportsSrgbTextures"
         | "supportsFloatTextures"

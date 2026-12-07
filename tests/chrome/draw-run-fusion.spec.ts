@@ -532,6 +532,8 @@ test('two-stage indexed rows preserve clipping, fragment branches and depth on b
     const hostURL = '/packages/browser-host/src/draw-runs.ts', runtimeURL = '/packages/webgl/src/index.ts';
     const { drawRunTesting } = await import(hostURL) as typeof import('../../packages/browser-host/src/draw-runs.js');
     const { createWebGLOnWebGPU, getTestingHooks } = await import(runtimeURL) as typeof import('../../packages/webgl/src/index.js');
+    const arenaURL = '/packages/browser-host/src/uniform-arena.ts';
+    const { UniformArena } = await import(arenaURL) as typeof import('../../packages/browser-host/src/uniform-arena.js');
     const results = [];
     for (const route of ['native', 'ordinary-js', 'ordinary-rust', 'ready-js', 'ready-rust', 'auto-js', 'auto-rust',
       'fallback-js', 'fallback-rust', 'slots-js', 'slots-rust']) {
@@ -603,13 +605,13 @@ test('two-stage indexed rows preserve clipping, fragment branches and depth on b
           await hooks!.device.queue.onSubmittedWorkDone();
         }
       }
-      let pairGroups = 0;
-      const originalGroup = hooks?.device.createBindGroup;
-      if (fallback) hooks!.device.createBindGroup = function(descriptor) {
-        const entries = [...descriptor.entries];
-        if (entries.length === 2 && entries.every(entry => 'buffer' in entry.resource && 'offset' in entry.resource) &&
-            ++pairGroups === 2) throw Error('forced second chunk failure');
-        return originalGroup!.call(this, descriptor);
+      let pairAttempts = 0;
+      const stageRun = UniformArena.prototype.stageRun;
+      // Warm exact-size groups are reused. Fault the second reservation's
+      // uniform binding preparation even when no createBindGroup is needed.
+      if (fallback) UniformArena.prototype.stageRun = function(...args) {
+        if (args[4] && ++pairAttempts === 2) throw Error('forced second chunk failure');
+        return stageRun.apply(this, args);
       };
       const before = hooks ? { ...hooks.stats } : null;
       clear();
@@ -628,9 +630,9 @@ test('two-stage indexed rows preserve clipping, fragment branches and depth on b
       const error = gl.getError();
       const after = hooks ? { ...hooks.stats } : null;
       const gpuErrors = hooks ? [...hooks.errors] : [];
-      if (fallback) hooks!.device.createBindGroup = originalGroup!;
+      if (fallback) UniformArena.prototype.stageRun = stageRun;
       await hooks?.dispose();
-      results.push({ route, pixels: [...pixels], error, linkLog, gpuErrors, verdicts, pairGroups,
+      results.push({ route, pixels: [...pixels], error, linkLog, gpuErrors, verdicts, pairAttempts,
         fused: before && after ? after.fusedDraws - before.fusedDraws : 0,
         storage: before && after ? after.runStorageBytes - before.runStorageBytes : 0,
         logical: before && after ? after.draws - before.draws : 30,
@@ -648,7 +650,7 @@ test('two-stage indexed rows preserve clipping, fragment branches and depth on b
       expect(r.physical, r.route).toBeLessThan(20);
       expect(r.storage, r.route).toBe(r.fused * 64);
     } else if (r.route.startsWith('fallback')) {
-      expect(r.pairGroups, r.route).toBe(2);
+      expect(r.pairAttempts, r.route).toBe(2);
       expect(r.fused, r.route).toBe(2);
     } else {
       expect(r.fused, r.route).toBe(0);

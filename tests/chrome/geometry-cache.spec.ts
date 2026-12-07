@@ -316,3 +316,28 @@ for (const core of ['js', 'rust'] as const) {
     ]);
   });
 }
+
+for (const core of ['native', 'js', 'rust'] as const) {
+  test(`coalesces only clean contiguous complete triangle triples on ${core}`, async ({ page }) => {
+    await page.goto('/tests/fixtures/runner.html');
+    const result = await page.evaluate(async core => {
+      const url = '/tests/fixtures/rtt-cases.ts';
+      const probe = '/packages/node/geometry-probes.mjs';
+      const { prepareRttContext } = await import(/* @vite-ignore */ url) as typeof import('../fixtures/rtt-cases');
+      const { rangeCoalescing } = await import(/* @vite-ignore */ probe);
+      const { gl, hooks, dispose } = await prepareRttContext(core, 64, 64);
+      const failures: unknown[] = [];
+      try {
+        const observations = rangeCoalescing(gl, (name: string, actual: unknown, expected: unknown) => {
+          if (JSON.stringify(actual) !== JSON.stringify(expected)) failures.push({ name, actual, expected });
+        }, () => hooks?.stats);
+        return { failures, observations, error: gl.getError(), validation: hooks?.errors ?? [] };
+      } finally { await dispose(); }
+    }, core);
+    expect(result.failures).toEqual([]);
+    expect(result.error).toBe(0);
+    expect(result.validation).toEqual([]);
+    if (core !== 'native')
+      expect(result.observations).toEqual({ contiguous: 1, gap: 2, overlap: 2, 'trailing vertex': 2, 'dirty V': 2, lines: 2 });
+  });
+}

@@ -11,6 +11,18 @@ it('admits guarded V+F only on fragment change and keeps constant F on V-only', 
   expect(selectRunMode('ordinary', true, true, true)).toBeUndefined();
 });
 
+function reserve(storage: DrawRunStorage, size: number) {
+  const buffer = storage.stage(storage.staging(), 0, size);
+  return buffer ? { buffer, offset: storage.vertexOffset, size } : null;
+}
+function reserveBoth(storage: DrawRunStorage, vertexBytes: number, fragmentBytes: number) {
+  const buffer = storage.stage(storage.staging(), 0, vertexBytes, 0, fragmentBytes);
+  return buffer ? {
+    vertex: { buffer, offset: storage.vertexOffset, size: vertexBytes },
+    fragment: { buffer, offset: storage.fragmentOffset, size: fragmentBytes },
+  } : null;
+}
+
 const settled = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 function fixture() {
   const stack: GPUErrorFilter[] = [];
@@ -37,17 +49,17 @@ it('packs dense records into aligned ranges, moves to a new page and retires an 
   storage.grow();
   await settled();
   expect(allocate.mock.calls).toEqual([[2048], [2048]]);
-  expect(storage.reserve(33)).toBeNull();
-  const first = storage.reserve(33 * 4)!;
+  expect(reserve(storage, 33)).toBeNull();
+  const first = reserve(storage, 33 * 4)!;
   expect(first.offset).toBe(0);
-  const second = storage.reserve(1024)!;
+  const second = reserve(storage, 1024)!;
   expect(second).toMatchObject({ buffer: first.buffer, offset: 256, size: 1024 });
   expect(storage.available(32, 16)).toBe(24);
-  expect(storage.reserve(24 * 32)?.offset).toBe(1280);
+  expect(reserve(storage, 24 * 32)?.offset).toBe(1280);
   expect(storage.available(32, 16)).toBe(32);
-  expect(storage.reserve(1024)?.buffer).not.toBe(first.buffer);
+  expect(reserve(storage, 1024)?.buffer).not.toBe(first.buffer);
   storage.submitted();
-  expect(storage.reserve(1024)?.offset).toBe(0);
+  expect(reserve(storage, 1024)?.offset).toBe(0);
   storage.submitted();
   for (let i = 0; i < 16; i++) storage.submitted();
   expect(retire).toHaveBeenCalledTimes(2);
@@ -82,16 +94,16 @@ it('packs 962 two-stage rows and compacts a short chunk into two disjoint static
   await settled();
   storage.grow();
   await settled();
-  expect(storage.reserveBoth(963 * 176, 963 * 96)).toBeNull();
-  const full = storage.reserveBoth(962 * 176, 962 * 96)!;
+  expect(reserveBoth(storage, 963 * 176, 963 * 96)).toBeNull();
+  const full = reserveBoth(storage, 962 * 176, 962 * 96)!;
   expect(full.vertex).toMatchObject({ offset: 0, size: 169312 });
   expect(full.fragment).toMatchObject({ buffer: full.vertex.buffer, offset: 169472, size: 92352 });
   expect(storage.available(176, 16, 96)).toBe(962);
-  const short = storage.reserveBoth(3 * 176, 3 * 96)!;
+  const short = reserveBoth(storage, 3 * 176, 3 * 96)!;
   expect(short.vertex.buffer).not.toBe(full.vertex.buffer);
   expect(short.fragment).toMatchObject({ buffer: short.vertex.buffer, offset: 768, size: 288 });
   storage.submitted();
-  expect(storage.reserveBoth(176, 96)?.vertex.buffer).toBe(full.vertex.buffer);
+  expect(reserveBoth(storage, 176, 96)?.vertex.buffer).toBe(full.vertex.buffer);
 });
 
 it('checks each binding cap independently and does not consume a failed reservation', async () => {
@@ -101,9 +113,9 @@ it('checks each binding cap independently and does not consume a failed reservat
   expect(storage.capacity(16, 300, 32)).toBe(1);
   storage.grow();
   await settled();
-  expect(storage.reserveBoth(16, 68)).toBeNull();
-  expect(storage.reserveBoth(68, 16)).toBeNull();
-  expect(storage.reserveBoth(16, 32)).toMatchObject({ vertex: { offset: 0 }, fragment: { offset: 256 } });
+  expect(reserveBoth(storage, 16, 68)).toBeNull();
+  expect(reserveBoth(storage, 68, 16)).toBeNull();
+  expect(reserveBoth(storage, 16, 32)).toMatchObject({ vertex: { offset: 0 }, fragment: { offset: 256 } });
 });
 
 it('rejects sparse out-of-range locations, builtin-reserved slots and legacy component overflow', () => {

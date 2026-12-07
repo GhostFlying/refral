@@ -73,7 +73,7 @@ it('reuses one fragment offset across vertex page rollovers and re-stages after 
   const writes = upload();
   expect(writes.map(w => [w.buffer, w.data.length])).toEqual([[v0, pageBytes], [v1, 131072], [f0, 4]]);
   expect(writes[2]!.data).toEqual(bytes(4, 5, 6, 0));
-  expect(retire).toHaveBeenCalledExactlyOnceWith(v1);
+  expect(retire).not.toHaveBeenCalled();
   observe();
   expect(seen[5]).toMatchObject({ group: first.group, offsets: [0, 0] });
   expect(upload().map(w => w.data.length)).toEqual([65536, 4]);
@@ -104,7 +104,7 @@ it('does not reuse after absent, changed layout, changed length, clipped or clea
   expect(upload()[1]!.data).toEqual(bytes(11, 0, 0, 0));
 });
 
-it('retires excess fragment pages independently and clears old binding padding', () => {
+it('retains overflow fragment pages independently and clears old binding padding', () => {
   const { stage, upload, retire, allocate } = fixture();
   const active = layout(), large = new Uint8Array(65536).fill(0xff);
   const first = stage(active, bytes(1, 2, 3, 4), large);
@@ -113,7 +113,7 @@ it('retires excess fragment pages independently and clears old binding padding',
   expect(secondPage.group).not.toBe(first.group);
   expect(secondPage.offsets).toEqual([256, 0]);
   expect(upload().map(w => w.data.length)).toEqual([260, pageBytes, 65536]);
-  expect(retire).toHaveBeenCalledExactlyOnceWith(allocate.mock.results[2]!.value);
+  expect(retire).not.toHaveBeenCalled();
   stage(layout(), bytes(6), bytes(7), true);
   expect(upload().map(w => w.data)).toEqual([bytes(6, 0, 0, 0), bytes(7, 0, 0, 0)]);
   expect(allocate).toHaveBeenCalledTimes(3);
@@ -172,25 +172,28 @@ it('reuses the small record on a new page but never carries it across retirement
   expect(rolled.offsets).toEqual([0]);
   expect(stage(active, row.slice(), null)).toEqual(rolled);
   expect(upload().map(w => w.data.length)).toEqual([pageBytes, 4]);
-  expect(retire).toHaveBeenCalledOnce();
+  expect(retire).not.toHaveBeenCalled();
   const rewound = stage(active, row, null);
   expect(rewound.group).not.toBe(rolled.group);
   expect(rewound.offsets).toEqual([0]);
   expect(stage(active, bytes(42), null).offsets).toEqual([256]);
-  const run = arena.stageRun(layout(), { buffer: {} as GPUBuffer, size: 32 }, null);
-  expect(run.offsets).toEqual([]);
+  arena.stageRun(layout(), {} as GPUBuffer, 32, 256, 0, 0, null);
+  expect(Array.from(arena.dynamicOffsets(false))).toEqual([256]);
   expect(stage(active, bytes(42), null).offsets).toEqual([512]);
   expect(upload().map(w => w.data.length)).toEqual([516]);
 });
 
-it('binds two static storage ranges with no ordinary staging or dynamic offsets', () => {
+it('caches two exact-size storage bindings while changing their dynamic offsets', () => {
   const { arena, allocate, createBindGroup, stage, upload } = fixture();
   const buffer = {} as GPUBuffer, runLayout = layout(), ordinaryLayout = layout();
   stage(ordinaryLayout, bytes(1, 2, 3, 4), bytes(11, 12, 13, 14));
-  const vertex = { buffer, offset: 0, size: 48 }, fragment = { buffer, offset: 256, size: 96 };
-  expect(arena.stageRun(runLayout, vertex, fragment).offsets).toEqual([]);
+  const group = arena.stageRun(runLayout, buffer, 48, 0, 96, 256, null);
+  expect(Array.from(arena.dynamicOffsets(true))).toEqual([0, 256]);
+  expect(arena.stageRun(runLayout, buffer, 48, 512, 96, 768, null)).toBe(group);
+  expect(Array.from(arena.dynamicOffsets(true))).toEqual([512, 768]);
+  expect(createBindGroup).toHaveBeenCalledTimes(2);
   expect(createBindGroup.mock.calls[1]?.[0].entries).toEqual([
-    { binding: 0, resource: vertex }, { binding: 1, resource: fragment },
+    { binding: 0, resource: { buffer, size: 48 } }, { binding: 1, resource: { buffer, size: 96 } },
   ]);
   expect(allocate).toHaveBeenCalledTimes(2);
   const next = stage(ordinaryLayout, bytes(5, 6, 7, 8), bytes(15, 16, 17, 18), true);
@@ -214,7 +217,7 @@ it('caches split stage pages independently across rollover and warmed uploads', 
   expect(createBindGroup.mock.calls.map(([descriptor]) => Array.from(descriptor.entries).map(entry => entry.binding)))
     .toEqual([[0], [0], [0]]);
   expect(upload().map(write => write.data.length)).toEqual([pageBytes, vertex.length, 4]);
-  expect(retire).toHaveBeenCalledOnce();
+  expect(retire).not.toHaveBeenCalled();
 
   for (let frame = 0; frame < 3; frame++) {
     expect(arena.stage(vLayout, vertex, fragment, false, fLayout)).toBe(firstV);
@@ -225,4 +228,15 @@ it('caches split stage pages independently across rollover and warmed uploads', 
     expect(upload().map(write => write.data.length)).toEqual([3 * vertex.length, 4]);
   }
   expect(createBindGroup).toHaveBeenCalledTimes(3);
+});
+
+it('retires only pages beyond the bounded per-stage retained pool', () => {
+  const { stage, upload, retire, allocate } = fixture();
+  const active = layout(), row = new Uint8Array(pageBytes / 4).fill(1);
+  for (let i = 0; i < 65 * 4; i++) stage(active, row, null);
+  expect(upload()).toHaveLength(65);
+  expect(retire).toHaveBeenCalledExactlyOnceWith(allocate.mock.results[64]!.value);
+  for (let i = 0; i < 64 * 4; i++) stage(active, row, null);
+  expect(upload()).toHaveLength(64);
+  expect(allocate).toHaveBeenCalledTimes(65);
 });

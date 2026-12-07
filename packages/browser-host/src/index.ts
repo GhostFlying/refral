@@ -3,7 +3,7 @@ import { primitiveIndexBatches } from './primitive-indices.js';
 import { OffscreenDiscard } from './offscreen-discard.js';
 import { QueueCompletion } from './queue-completion.js';
 import { CanvasReadback } from './canvas-readback.js';
-import { GeometryCache, VertexPrefixPlanner, vertexStreamKey } from './geometry-cache.js';
+import { GeometryCache, VertexPrefixPlanner } from './geometry-cache.js';
 import type { VertexPrefix } from './geometry-cache.js';
 import { UniformArena } from './uniform-arena.js';
 import { ClearParameters } from './clear-parameters.js';
@@ -168,18 +168,24 @@ interface PreparedVertexLayout {
   points: boolean;
   inputs: number[];
   buffers: GPUVertexBufferLayout[];
-  key: string;
+  pipelines: PipelineSelection[];
 }
 
-function prepareVertexLayout(previous: PreparedVertexLayout | undefined, attributes: AttributeSnapshot[],
+function matchesVertexLayout(layout: PreparedVertexLayout, attributes: AttributeSnapshot[], points: boolean): boolean {
+  if (layout.points !== points || layout.inputs.length !== attributes.length * 2) return false;
+  for (let i = 0; i < attributes.length; i++) {
+    const attribute = attributes[i]!;
+    if (layout.inputs[2 * i] !== attribute.location || layout.inputs[2 * i + 1] !== attribute.shaderType) return false;
+  }
+  return true;
+}
+
+function prepareVertexLayout(resources: ProgramResources, attributes: AttributeSnapshot[],
   points: boolean): PreparedVertexLayout {
-  if (previous && previous.points === points && previous.inputs.length === attributes.length * 2) {
-    let index = 0;
-    for (; index < attributes.length; index++) {
-      const attribute = attributes[index]!;
-      if (previous.inputs[2 * index] !== attribute.location || previous.inputs[2 * index + 1] !== attribute.shaderType) break;
-    }
-    if (index === attributes.length) return previous;
+  const previous = resources.lastVertexLayout;
+  if (previous && matchesVertexLayout(previous, attributes, points)) return previous;
+  for (const layout of resources.vertexLayouts) {
+    if (matchesVertexLayout(layout, attributes, points)) return resources.lastVertexLayout = layout;
   }
   const inputs: number[] = [];
   const buffers = attributes.map((attribute): GPUVertexBufferLayout => {
@@ -189,7 +195,9 @@ function prepareVertexLayout(previous: PreparedVertexLayout | undefined, attribu
     return { arrayStride: components * 4, stepMode: points ? "instance" : "vertex",
       attributes: [{ shaderLocation: attribute.location, offset: 0, format }] };
   });
-  return { points, inputs, buffers, key: inputs.join(',') };
+  const layout: PreparedVertexLayout = { points, inputs, buffers, pipelines: [] };
+  resources.vertexLayouts.push(layout);
+  return resources.lastVertexLayout = layout;
 }
 
 interface GeometryBuffers {
@@ -208,7 +216,7 @@ type ResidentGeometry = GeometryBuffers & { streams: VertexStream[] } & (
 /** Metadata only. GeometryCache alone owns the packed buffers. */
 interface CoveringGeometry {
   streams: VertexStream[];
-  keys: string[];
+  vertexBuffers: GPUBuffer[];
   capacityVertices: number;
 }
 
@@ -334,10 +342,15 @@ interface PipelineSelection {
   slope: number;
   clamp: number;
   state: RasterState;
+  stencil: boolean;
   pipeline: GPURenderPipeline;
 }
 
 // Dynamic pass values (viewport, blend constant, stencil reference, etc.) are applied per draw.
+function sameStencilFace(a: StencilFaceState, b: StencilFaceState): boolean {
+  return a.func === b.func && a.fail === b.fail && a.depthFail === b.depthFail && a.pass === b.pass;
+}
+
 function samePipelineRaster(a: RasterState, b: RasterState): boolean {
   if (a === b) return true;
   return a.depthTest === b.depthTest && a.depthMask === b.depthMask && a.depthFunc === b.depthFunc &&
@@ -349,6 +362,19 @@ function samePipelineRaster(a: RasterState, b: RasterState): boolean {
     a.colorMask[2] === b.colorMask[2] && a.colorMask[3] === b.colorMask[3];
 }
 
+function matchesPipeline(entry: PipelineSelection, state: RasterState, mode: number,
+  stripIndexFormat: GPUIndexFormat | undefined, colorFormat: GPUTextureFormat, depthFormat: GPUTextureFormat | undefined,
+  opaque: boolean, depthBias: number, slope: number, clamp: number, stencil: boolean): boolean {
+  if (entry.mode !== mode || entry.stripIndexFormat !== stripIndexFormat ||
+      entry.colorFormat !== colorFormat || entry.depthFormat !== depthFormat || entry.opaque !== opaque ||
+      entry.depthBias !== depthBias || entry.slope !== slope || entry.clamp !== clamp || entry.stencil !== stencil ||
+      !samePipelineRaster(entry.state, state)) return false;
+  if (!stencil || entry.state === state) return true;
+  const a = entry.state.stencilFront, b = state.stencilFront;
+  return (a.valueMask & 0xff) === (b.valueMask & 0xff) && (a.writeMask & 0xff) === (b.writeMask & 0xff) &&
+    sameStencilFace(a, b) && sameStencilFace(entry.state.stencilBack, state.stencilBack);
+}
+
 interface ProgramResources {
   layout: GPUPipelineLayout;
   sampledElements: { type: number; samplerBinding: number; textureBinding: number }[];
@@ -358,7 +384,7 @@ interface ProgramResources {
   fragment: GPUShaderModule;
   lastVertexLayout?: PreparedVertexLayout | undefined;
   lastPipeline?: PipelineSelection | undefined;
-  pipelines: Map<string, GPURenderPipeline>;
+  vertexLayouts: PreparedVertexLayout[];
 }
 
 interface DriverBinding {
@@ -401,9 +427,13 @@ interface PassBindings {
   vertexBuffers: GPUBuffer[];
   indexBuffer: GPUBuffer | null;
   indexFormat: GPUIndexFormat | null;
-  viewport: RasterState['viewport'] | null;
-  depthRange: RasterState['depthRange'] | null;
-  blendColor: readonly number[] | null;
+  viewportX: number;
+  viewportY: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  near: number;
+  far: number;
+  blendColor: [number, number, number, number];
   stencilReference: number;
   scissorX: number;
   scissorY: number;
@@ -526,6 +556,8 @@ export class BrowserHost implements SemanticHost {
   private pass: GPURenderPassEncoder | null = null;
   private passTarget: Target | null = null;
   private lastPassDraw: PassDraw | null = null;
+  private pendingRangeFirst = 0;
+  private pendingRangeCount = 0;
   readonly drawRunFallbacks: Partial<Record<string, number>> = {};
   private runSeed?: RunSeed | undefined;
   private pendingRun?: PendingRun | undefined;
@@ -554,8 +586,9 @@ export class BrowserHost implements SemanticHost {
     uniformLayout: null, uniformGroup: null, uniformOffsetCount: 0, uniformOffset0: undefined, uniformOffset1: undefined,
     fragmentGroup: null, fragmentOffset: undefined,
     pipeline: null, textureGroup: null, driverGroup: null, vertexBuffers: [],
-    indexBuffer: null, indexFormat: null, viewport: null, depthRange: null,
-    blendColor: null, stencilReference: -1,
+    indexBuffer: null, indexFormat: null,
+    viewportX: 0, viewportY: 0, viewportWidth: 0, viewportHeight: 0, near: 0, far: 1,
+    blendColor: [0, 0, 0, 0], stencilReference: 0,
     scissorX: -1, scissorY: -1, scissorWidth: 0, scissorHeight: 0,
   };
   private defaultTarget: Target | null = null;
@@ -566,7 +599,7 @@ export class BrowserHost implements SemanticHost {
   private textureWriteEpoch = 0;
   private sampledImageCache = new Map<TextureStorage, {
     texture: GPUTexture; layers: 1 | 6; imagesRef: readonly TextureStorage[];
-    versions: readonly (TextureVersion | undefined)[]; writeEpoch: number;
+    sources: TextureStorage[]; versions: (TextureVersion | null | undefined)[]; writeEpoch: number;
   }>();
   private depthCache = new Map<string, GPUTexture>();
   private targetCache = new WeakMap<GPUTexture, Target>();
@@ -987,45 +1020,41 @@ export class BrowserHost implements SemanticHost {
       || (layers === 6 && first.width !== first.height)) {
       throw new Error('Invalid sampled texture image chain.');
     }
-    const cached = this.sampledImageCache.get(first);
-    if (cached?.layers === layers) {
-      // Both cores publish the image list once. Individual storage references can advance.
+    let cached = this.sampledImageCache.get(first);
+    const format = first.texelFormat ?? 'rgba8unorm';
+    if (cached && cached.layers === layers && cached.texture.mipLevelCount === levels &&
+        cached.texture.width === first.width && cached.texture.height === first.height && cached.texture.format === format) {
       if (cached.imagesRef === images && cached.writeEpoch === this.textureWriteEpoch) return cached.texture;
-      if (images.length === cached.imagesRef.length
-        && images.every((image, index) => image === cached.imagesRef[index]
-          && image.reference === cached.versions[index])) {
-        cached.imagesRef = images;
-        cached.writeEpoch = this.textureWriteEpoch;
-        return cached.texture;
-      }
+    } else {
+      if (cached) this.retireTexture(cached.texture);
+      cached = { texture: this.createTexture(first.width, first.height, format, layers, levels),
+        layers, imagesRef: images, sources: [], versions: [], writeEpoch: -1 };
+      this.sampledImageCache.set(first, cached);
     }
 
-    const sources = images.map((image, index) => {
-      const level = Math.floor(index / layers);
-      if (image.width !== Math.max(1, first.width >> level)
-        || image.height !== Math.max(1, first.height >> level)) {
-        throw new Error('Invalid sampled texture image dimensions.');
-      }
-      return this.materializeTexture(image);
-    });
-    this.endPass();
-    const texture = this.createTexture(first.width, first.height, first.texelFormat ?? 'rgba8unorm', layers, levels);
-    for (const [index, source] of sources.entries()) {
+    const { texture, sources, versions } = cached;
+    for (let index = 0; index < images.length; index++) {
+      const image = images[index]!;
+      if (image === sources[index] && image.reference === versions[index]) continue;
       const mipLevel = Math.floor(index / layers);
+      if (image.width !== Math.max(1, first.width >> mipLevel) ||
+          image.height !== Math.max(1, first.height >> mipLevel) || (image.texelFormat ?? 'rgba8unorm') !== format) {
+        throw new Error('Invalid sampled texture image dimensions or format.');
+      }
+      const source = this.materializeTexture(image);
+      // Earlier sampling passes have already encoded their reads. Copy only
+      // changed images after the producing pass and before the next reader.
+      this.endPass();
       this.getEncoder().copyTextureToTexture({ texture: source },
         { texture, mipLevel, origin: { x: 0, y: 0, z: index % layers } },
         { width: source.width, height: source.height, depthOrArrayLayers: 1 });
       this.stats.copies++;
+      sources[index] = image;
+      versions[index] = image.reference;
     }
     this.initialized.add(texture);
-    if (cached) {
-      this.textureWriteEpoch++;
-      this.retireTexture(cached.texture);
-    }
-    this.sampledImageCache.set(first, {
-      texture, layers, imagesRef: images, versions: images.map(image => image.reference),
-      writeEpoch: this.textureWriteEpoch,
-    });
+    cached.imagesRef = images;
+    cached.writeEpoch = this.textureWriteEpoch;
     return texture;
   }
 
@@ -1194,29 +1223,30 @@ export class BrowserHost implements SemanticHost {
     return view;
   }
 
-  private beginPass(target: Target): GPURenderPassEncoder {
+  private beginPass(target: Target, color?: GPUColor, depth?: number, stencil?: number): GPURenderPassEncoder {
     if (this.pass && this.passTarget === target) return this.pass;
     this.endPass();
     const initialized = this.initialized.has(target.color);
     if (!initialized && target !== this.defaultTarget) this.textureWriteEpoch++;
     const descriptor: GPURenderPassDescriptor = {
       colorAttachments: [{ view: this.attachmentView(target.color),
-        loadOp: initialized ? "load" : "clear",
-        storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: target.opaque ? 1 : 0 } }],
+        loadOp: initialized && !color ? "load" : "clear",
+        storeOp: "store", clearValue: color ?? { r: 0, g: 0, b: 0, a: target.opaque ? 1 : 0 } }],
     };
     if (target.depth) {
       const format = target.depth.format;
       const loadOp = this.initialized.has(target.depth) ? "load" : "clear";
       descriptor.depthStencilAttachment = {
         view: this.attachmentView(target.depth),
-        ...(format !== "stencil8" ? { depthLoadOp: loadOp, depthStoreOp: "store", depthClearValue: 1 } as const : {}),
-        ...(format !== "depth24plus" ? { stencilLoadOp: loadOp, stencilStoreOp: "store", stencilClearValue: 0 } as const : {}),
+        ...(format !== "stencil8" ? { depthLoadOp: depth === undefined ? loadOp : "clear", depthStoreOp: "store", depthClearValue: depth ?? 1 } as const : {}),
+        ...(format !== "depth24plus" ? { stencilLoadOp: stencil === undefined ? loadOp : "clear", stencilStoreOp: "store", stencilClearValue: stencil ?? 0 } as const : {}),
       };
       this.initialized.add(target.depth);
     }
     this.initialized.add(target.color);
     this.pass = this.getEncoder().beginRenderPass(descriptor);
     this.passTarget = target;
+    this.resetPassBindings(target);
     this.stats.passes++;
     return this.pass;
   }
@@ -1229,10 +1259,9 @@ export class BrowserHost implements SemanticHost {
     this.pass = null;
     this.passTarget = null;
     this.runLayoutActive = false;
-    this.resetPassBindings();
   }
 
-  private resetPassBindings(): void {
+  private resetPassBindings(target?: Target): void {
     this.lastPassDraw = null;
     const bindings = this.passBindings;
     bindings.uniformGroup = bindings.uniformLayout = null;
@@ -1240,8 +1269,12 @@ export class BrowserHost implements SemanticHost {
     bindings.pipeline = bindings.textureGroup = bindings.driverGroup = null;
     bindings.vertexBuffers.length = 0;
     bindings.indexBuffer = bindings.indexFormat = null;
-    bindings.viewport = bindings.depthRange = bindings.blendColor = null;
-    bindings.stencilReference = bindings.scissorX = -1;
+    bindings.viewportX = bindings.viewportY = bindings.near = 0;
+    bindings.viewportWidth = bindings.scissorWidth = target?.width ?? 0;
+    bindings.viewportHeight = bindings.scissorHeight = target?.height ?? 0;
+    bindings.far = 1;
+    bindings.blendColor.fill(0);
+    bindings.stencilReference = bindings.scissorX = bindings.scissorY = 0;
   }
 
   replaceStorage(previous: TextureStorage | null, next: TextureStorage): void {
@@ -1260,7 +1293,23 @@ export class BrowserHost implements SemanticHost {
       delete next.update;
       delete next.copy;
     }
-    if (previous) this.retireStorage(previous);
+    if (previous) {
+      // A canonical image replacement isn't deletion of the sampled chain.
+      // Move a level-zero key and invalidate only the replaced subresource.
+      const first = this.sampledImageCache.get(previous);
+      for (const sampled of this.sampledImageCache.values()) {
+        const index = sampled.sources.indexOf(previous);
+        if (index !== -1) {
+          sampled.sources[index] = next;
+          sampled.versions[index] = null;
+        }
+      }
+      if (first) {
+        this.sampledImageCache.delete(previous);
+        this.sampledImageCache.set(next, first);
+      }
+      this.retireCanonicalTexture(previous);
+    }
   }
 
   retireStorage(storage: TextureStorage): void {
@@ -1268,11 +1317,15 @@ export class BrowserHost implements SemanticHost {
     this.lastPassDraw = null;
     this.textureWriteEpoch++;
     for (const [first, sampled] of this.sampledImageCache) {
-      if (sampled.imagesRef.includes(storage)) {
+      if (sampled.sources.includes(storage)) {
         this.sampledImageCache.delete(first);
         this.retireTexture(sampled.texture);
       }
     }
+    this.retireCanonicalTexture(storage);
+  }
+
+  private retireCanonicalTexture(storage: TextureStorage): void {
     const texture = this.textureCache.get(storage);
     if (!texture) return;
     this.textureCache.delete(storage);
@@ -1349,35 +1402,27 @@ export class BrowserHost implements SemanticHost {
     }),
       vertex: this.device.createShaderModule({ code: program.vertexWGSL }),
       fragment: this.device.createShaderModule({ code: split || program.fragmentWGSL }),
-      pipelines: new Map() };
-  }
-
-  private geometryBuffer(key: string | null, usage: GPUBufferUsageFlags,
-    prepare: () => Uint8Array): GPUBuffer {
-    const cached = key === null ? undefined : this.geometryCache.get(key);
-    if (cached) return cached;
-    const buffer = this.createBuffer(prepare(), usage);
-    if (key !== null) this.geometryCache.use(key, buffer);
-    return buffer;
+      vertexLayouts: [] };
   }
 
   private vertexBuffer(attribute: AttributeSnapshot, vertices: number,
     gather: DrawOperation['indices'], prefix?: VertexPrefix): GPUBuffer {
     const components = prefix?.components ?? componentCount(attribute.shaderType);
     vertices = prefix?.vertices ?? vertices;
-    const { type, normalized, size, offset } = attribute;
-    const key = prefix?.key ?? (attribute.bufferVersion && !gather
-      ? `${vertexStreamKey(attribute, components)}:${vertices}` : null);
-    return this.geometryBuffer(key, GPUBufferUsage.VERTEX, () => {
-      const data = attribute.data;
-      const width = components * Float32Array.BYTES_PER_ELEMENT;
-      const end = offset + vertices * width;
-      return data && !gather && littleEndian && type === GL.FLOAT && !normalized && size === components
-        && (!attribute.stride || attribute.stride === width) && vertices > 0
-        && offset >= 0 && offset % Float32Array.BYTES_PER_ELEMENT === 0 && end <= data.byteLength
-        ? data.subarray(offset, end)
-        : this.packVertexData(attribute, vertices, components, gather);
-    });
+    const { type, normalized, size, stride, offset, data, bufferVersion } = attribute;
+    if (bufferVersion && !gather) {
+      const cached = this.geometryCache.get(bufferVersion, type, vertices, components, size, stride, offset, normalized);
+      if (cached) return cached;
+    }
+    const width = components * Float32Array.BYTES_PER_ELEMENT;
+    const end = offset + vertices * width;
+    const packed = data && !gather && littleEndian && type === GL.FLOAT && !normalized && size === components
+      && (!stride || stride === width) && vertices > 0 && offset >= 0 && offset % 4 === 0 && end <= data.byteLength
+      ? data.subarray(offset, end)
+      : this.packVertexData(attribute, vertices, components, gather);
+    const buffer = this.createBuffer(packed, GPUBufferUsage.VERTEX);
+    if (bufferVersion && !gather) this.geometryCache.use(bufferVersion, buffer, type, vertices, components, size, stride, offset, normalized);
+    return buffer;
   }
 
   private drawGeometry(operation: DrawOperation, points: boolean, wideIndices: boolean,
@@ -1416,9 +1461,13 @@ export class BrowserHost implements SemanticHost {
       }
       indexBuffer = this.createBuffer(new Uint8Array(widened.buffer), GPUBufferUsage.INDEX, true);
     } else if (indices && !points && !needsIndexExpansion) {
-      const key = indices.bufferVersion ? `i/${indices.bufferVersion}/${indices.type}` : null;
-      indexBuffer = this.geometryBuffer(key, GPUBufferUsage.INDEX, () =>
-        indices.type === GL.UNSIGNED_BYTE ? new Uint8Array(new Uint16Array(indices.data).buffer) : indices.data);
+      const { bufferVersion, type, data } = indices;
+      indexBuffer = bufferVersion ? this.geometryCache.get(bufferVersion, type) ?? null : null;
+      if (!indexBuffer) {
+        indexBuffer = this.createBuffer(type === GL.UNSIGNED_BYTE ? new Uint8Array(new Uint16Array(data).buffer) : data,
+          GPUBufferUsage.INDEX);
+        if (bufferVersion) this.geometryCache.use(bufferVersion, indexBuffer, type);
+      }
     }
     const resident = this.geometryCache.endDraw();
     // Growth or an exact repeat admits an array set. Capacity describes actual
@@ -1437,7 +1486,7 @@ export class BrowserHost implements SemanticHost {
         }
         this.residentGeometry = { vertexBuffers, indexBuffer, streams, kind: 'array', capacityVertices };
         if (capacityVertices > vertexCount && prefixes) {
-          this.coveringGeometry = { streams, keys: prefixes.map(prefix => prefix!.key), capacityVertices };
+          this.coveringGeometry = { streams, vertexBuffers, capacityVertices };
         }
       }
       return this.residentGeometry;
@@ -1453,14 +1502,13 @@ export class BrowserHost implements SemanticHost {
       const end = attribute.offset + (vertexCount - 1) * (attribute.stride || size) + size;
       if (!attribute.data || end > attribute.data.byteLength) return null;
     }
-    const vertexBuffers = this.geometryCache.getCovering(hint.keys);
-    if (!vertexBuffers) {
+    if (!this.geometryCache.getCovering(hint.vertexBuffers)) {
       this.coveringGeometry = null;
       return null;
     }
     this.previousIndexVersionOrVertexCount = vertexCount;
     this.vertexPrefixes.rememberStreams(attributes, vertexCount);
-    return this.residentGeometry = { vertexBuffers, indexBuffer: null, streams: hint.streams,
+    return this.residentGeometry = { vertexBuffers: hint.vertexBuffers, indexBuffer: null, streams: hint.streams,
       kind: 'array', capacityVertices: hint.capacityVertices };
   }
 
@@ -1689,6 +1737,7 @@ export class BrowserHost implements SemanticHost {
         (both && (!pair || !fragmentStride || fragmentStride !== fragment || !supportsRunInterface(l, pair))) ||
         this.runStorage.capacity(vertex.stride, this.runStorage.pageBytes, fragmentStride) < this.runCutoff ||
         l.maxBindGroups < groupCount || l.maxBindingsPerBindGroup < Math.max(sampled * 2, fragment && !fragmentLayout ? 2 : 1) ||
+        l.maxDynamicStorageBuffersPerPipelineLayout < (both ? 2 : 1) ||
         l.maxDynamicUniformBuffersPerPipelineLayout < (uniformFragment ? 1 : 0) ||
         l.maxUniformBuffersPerShaderStage < (uniformFragment ? 2 : 1) ||
         l.maxUniformBufferBindingSize < Math.max(uniformFragment, program.driverUniformBufferSize) ||
@@ -1710,9 +1759,9 @@ export class BrowserHost implements SemanticHost {
     const fragmentDescriptor = descriptor.fragment;
     void scopedOptional(this.device, () => {
       const layout = this.device.createBindGroupLayout({ entries: [
-        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage', minBindingSize: vertex.stride } },
+        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage', hasDynamicOffset: true, minBindingSize: vertex.stride } },
         ...(fragment && !fragmentLayout ? [{ binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: both
-          ? { type: 'read-only-storage' as const, minBindingSize: fragmentStride }
+          ? { type: 'read-only-storage' as const, hasDynamicOffset: true, minBindingSize: fragmentStride }
           : { type: 'uniform' as const, hasDynamicOffset: true, minBindingSize: fragment } }] : []),
       ] });
       const module = this.device.createShaderModule({ code: vertex.wgsl, label: 'Refral vertex draw run' });
@@ -1746,6 +1795,7 @@ export class BrowserHost implements SemanticHost {
   }
 
   discardDrawRun(): void {
+    this.pendingRangeCount = 0;
     if (this.runsDiscarded) return;
     this.pendingRun = this.runSeed = undefined;
     this.runsDiscarded = true;
@@ -1766,7 +1816,21 @@ export class BrowserHost implements SemanticHost {
     this.nextRunBackoff = initialRunBackoff;
   }
 
+  private flushRange(): void {
+    if (!this.pendingRangeCount) return;
+    this.pass!.draw(this.pendingRangeCount, 1, this.pendingRangeFirst, 0);
+    this.pendingRangeCount = 0;
+    this.stats.physicalDraws++;
+    this.stats.ordinaryDraws++;
+  }
+
+  private stageRange(first: number, count: number): void {
+    this.pendingRangeFirst = first;
+    this.pendingRangeCount = count;
+  }
+
   private flushDrawRun(reason: string): void {
+    this.flushRange();
     const run = this.pendingRun;
     this.pendingRun = undefined;
     if (reason !== 'capacity') this.runSeed = undefined;
@@ -1805,35 +1869,26 @@ export class BrowserHost implements SemanticHost {
     const fragment = operation.program.fragmentUniformBufferSize ? operation.fragmentUniforms : null;
     const bytes = count * variant.stride;
     const fragmentBytes = count * variant.fragmentStride;
-    let uniforms: ReturnType<UniformArena['stageRun']>;
+    const storage = this.runStorage;
+    let group: GPUBindGroup;
     try {
-      if (fragmentBytes) {
-        const ranges = this.runStorage.reserveBoth(bytes, fragmentBytes);
-        if (!ranges) return false;
-        uniforms = this.uniforms.stageRun(variant.layout, ranges.vertex, ranges.fragment);
-        this.device.queue.writeBuffer(ranges.vertex.buffer, ranges.vertex.offset, data as Uint8Array<ArrayBuffer>, start, bytes);
-        this.completion.markIssued();
-        this.device.queue.writeBuffer(ranges.fragment.buffer, ranges.fragment.offset, data as Uint8Array<ArrayBuffer>,
-          fragmentStart, fragmentBytes);
-      } else {
-        const slice = this.runStorage.reserve(bytes);
-        if (!slice) return false;
-        uniforms = this.uniforms.stageRun(variant.layout, slice, fragment, seed.resources.fragmentLayout);
-        this.device.queue.writeBuffer(slice.buffer, slice.offset, data as Uint8Array<ArrayBuffer>, start, bytes);
-      }
-      this.completion.markIssued();
+      const buffer = storage.stage(data, start, bytes, fragmentStart, fragmentBytes);
+      if (!buffer) return false;
+      group = this.uniforms.stageRun(variant.layout, buffer, bytes, storage.vertexOffset, fragmentBytes,
+        storage.fragmentOffset, fragment, seed.resources.fragmentLayout);
     } catch {
       this.runPipelines[fragmentBytes ? 'both' : 'vertex'].set(bindings.pipeline, 'failed');
       return false;
     }
-    this.stats.uploadedBytes += bytes + fragmentBytes;
+    const offsets = this.uniforms.dynamicOffsets(!!fragmentBytes || !!fragment && !seed.resources.fragmentLayout);
+    const fragmentGroup = this.uniforms.fragmentGroup;
     this.stats.runStorageBytes += bytes + fragmentBytes;
     this.useDrawLayout(true);
     this.bindDrawState(pass, operation.state, target, variant.pipeline, bindings);
-    this.bindUniforms(pass, variant.layout, uniforms.group, uniforms.offsets);
+    this.bindUniforms(pass, variant.layout, group, offsets);
     // A layout transition invalidates arena adjacency, so keep the staged slot
     // explicitly for the draw that caused the transition.
-    if (uniforms.fragmentGroup) this.bindFragmentUniforms(pass, uniforms.fragmentGroup);
+    if (fragmentGroup) this.bindFragmentUniforms(pass, fragmentGroup);
     if (operation.indices) pass.drawIndexed(operation.count, count,
       operation.indices.offset / elementIndexBytes(operation.indices.type), 0, 0);
     else pass.draw(operation.count, count, operation.first, 0);
@@ -1847,7 +1902,7 @@ export class BrowserHost implements SemanticHost {
   private useDrawLayout(run: boolean): void {
     if (this.runLayoutActive === run) return;
     this.runLayoutActive = run;
-    this.resetPassBindings();
+    this.lastPassDraw = null;
     this.uniforms.invalidateFragment();
   }
 
@@ -1870,21 +1925,34 @@ export class BrowserHost implements SemanticHost {
   }
 
   draw(operation: DrawOperation): void {
+    this.flushRange();
     const pending = this.pendingRun;
     if (pending && this.continueDrawRun(pending, operation)) return;
     this.drawChecked(operation);
+    if (!operation.target.isDefault) {
+      this.textureWriteEpoch++;
+      const previous = this.lastPassDraw;
+      if (previous?.anchor === operation) previous.textureWriteEpoch = this.textureWriteEpoch;
+    }
   }
 
   drawRangeRepeat(anchor: DrawOperation, first: number, count: number, vertex?: Uint8Array): boolean {
     const previous = this.lastPassDraw;
     if (!previous || previous.anchor !== anchor || this.pendingRun || previous.pass !== this.pass ||
         previous.geometry.kind !== 'array' || anchor.indices || previous.mode !== GL.TRIANGLES ||
-        this.passBindings.pipeline !== previous.bindings.pipeline) return false;
+        this.passBindings.pipeline !== previous.bindings.pipeline) {
+      this.flushRange();
+      return false;
+    }
     const end = first + count;
     if (!Number.isInteger(first) || first < 0 || !Number.isInteger(count) || count <= 0 ||
-        count > 0x7fff_ffff || end > 0x8000_0000) return false;
+        count > 0x7fff_ffff || end > 0x8000_0000) {
+      this.flushRange();
+      return false;
+    }
     if (end > previous.geometry.capacityVertices) {
       this.stats.rangePrefixMisses++;
+      this.flushRange();
       return false;
     }
     if (this.offscreenDiscard || this.lastPresentedTexture) this.resolveTarget(anchor.target);
@@ -1892,6 +1960,7 @@ export class BrowserHost implements SemanticHost {
     if (this.lastPassDraw !== previous || previous.anchor !== anchor || this.pendingRun) return false;
     const { pass, resources } = previous;
     if (vertex) {
+      this.flushRange();
       const fragment = !resources.fragmentLayout && anchor.program.fragmentUniformBufferSize ? anchor.fragmentUniforms : null;
       const layout = resources.groups[0];
       const group = this.uniforms.stage(layout, vertex, fragment, true, undefined, !!resources.fragmentLayout);
@@ -1902,16 +1971,27 @@ export class BrowserHost implements SemanticHost {
     previous.count = count;
     previous.vertexCount = end;
     this.advanceResidentPrefix(end);
-    pass.draw(count, 1, first, 0);
+    if (!vertex && count % 3 === 0) {
+      if (this.pendingRangeCount && first === this.pendingRangeFirst + this.pendingRangeCount) {
+        this.pendingRangeCount += count;
+      } else {
+        this.flushRange();
+        this.stageRange(first, count);
+      }
+    } else {
+      this.flushRange();
+      pass.draw(count, 1, first, 0);
+      this.stats.physicalDraws++;
+      this.stats.ordinaryDraws++;
+    }
     this.stats.rangeRepeats++;
     this.stats.draws++;
-    this.stats.physicalDraws++;
-    this.stats.ordinaryDraws++;
     this.defaultDirty = true;
     return true;
   }
 
   drawRun(operation: DrawOperation, extraRows: Uint8Array, stride: number, extraCount: number): void {
+    this.flushRange();
     if (this.admitsTwoStage(this.runWindow && !this.runBackoff) && this.canTryTwoStage(operation)) {
       // A V-only transport slab also contains valid sequential draws. Keep
       // any existing V+F streak in order across the transport boundary.
@@ -2037,7 +2117,6 @@ export class BrowserHost implements SemanticHost {
     // The core may advance the attachment reference even for a clipped draw.
     if (!operation.target.isDefault) {
       this.flushDrawRun('target');
-      this.textureWriteEpoch++;
     }
     if (this.drawClipped(operation)) {
       this.flushDrawRun('clip');
@@ -2131,7 +2210,9 @@ export class BrowserHost implements SemanticHost {
     const needsIndexExpansion = mode === GL.LINE_LOOP || mode === GL.TRIANGLE_FAN;
     // WebGL1 index 65535 remains a vertex index. WebGPU uint16 strips reserve it for restart.
     const wideIndices = strip && indices?.type === GL.UNSIGNED_SHORT && operation.vertexCount === 65536;
-    const canReusePass = operation.target.isDefault && (mode === GL.TRIANGLES || mode === GL.TRIANGLE_STRIP) && !wideIndices;
+    const canReusePass = (mode === GL.TRIANGLES || mode === GL.TRIANGLE_STRIP) && !wideIndices;
+    const stageRange = operation.target.isDefault && mode === GL.TRIANGLES &&
+      !indices && operation.count > 0 && operation.count % 3 === 0;
     const previous = this.lastPassDraw;
     const fragment = program.fragmentUniformBufferSize === 0 ? null : operation.fragmentUniforms;
     if (canReusePass && previous && previous.pass === this.pass && previous.target === target &&
@@ -2149,7 +2230,8 @@ export class BrowserHost implements SemanticHost {
       if (indices) pass.drawIndexed(operation.count, 1, previous.firstIndex);
       else {
         this.advanceResidentPrefix(operation.vertexCount);
-        pass.draw(operation.count, 1, operation.first);
+        if (stageRange && previous.geometry.kind === 'array' && previous.geometry.capacityVertices >= operation.vertexCount + 3) this.stageRange(operation.first, operation.count);
+        else pass.draw(operation.count, 1, operation.first);
       }
       // The existing shortcut also covers changing array starts/counts.
       // Do not allocate a run template on those nonmatching fast draws.
@@ -2164,9 +2246,11 @@ export class BrowserHost implements SemanticHost {
       }
       previous.anchor = operation;
       this.stats.draws++;
-      this.stats.physicalDraws++;
-      this.stats.ordinaryDraws++;
-      this.defaultDirty = true;
+      if (!this.pendingRangeCount) {
+        this.stats.physicalDraws++;
+        this.stats.ordinaryDraws++;
+      }
+      if (operation.target.isDefault) this.defaultDirty = true;
       return;
     }
     this.lastPassDraw = null;
@@ -2192,14 +2276,16 @@ export class BrowserHost implements SemanticHost {
       const size = elementIndexBytes(indices.type);
       firstIndex = wideIndices ? 0 : indices.offset / size;
       pass.drawIndexed(operation.count, 1, firstIndex);
-    } else pass.draw(operation.count, 1, operation.first);
+    } else if (stageRange && geometry?.kind === 'array' && geometry.capacityVertices >= operation.vertexCount + 3)
+      this.stageRange(operation.first, operation.count);
+    else pass.draw(operation.count, 1, operation.first);
     if (canReusePass && geometry && geometry === this.residentGeometry) {
       this.lastPassDraw = { anchor: operation, pass, target, program, state, mode, geometry, attributes: operation.attributes,
         indexOffset: indices?.offset ?? 0, count: operation.count, firstIndex,
         first: operation.first, vertexCount: operation.vertexCount, bindings: draw, resources,
         textures: resources.sampledElements.length ? operation.textures : null, textureWriteEpoch: this.textureWriteEpoch };
     }
-    if (!needsIndexExpansion) {
+    if (!needsIndexExpansion && !this.pendingRangeCount) {
       this.stats.physicalDraws++;
       this.stats.ordinaryDraws++;
     }
@@ -2228,27 +2314,27 @@ export class BrowserHost implements SemanticHost {
     const depthBiasClamp = biasEnabled
       ? Math.max(-maxFloat, Math.min(maxFloat, state.polygonOffsetClamp || 0)) : 0;
     const resources = this.programResources(program, operation.textures);
-    const stencil = state.stencilTest && targetHasStencil(target) ? {
-      stencilFront: stencilFace(state.stencilFront), stencilBack: stencilFace(state.stencilBack),
-      stencilReadMask: state.stencilFront.valueMask & 0xff, stencilWriteMask: state.stencilFront.writeMask & 0xff,
-    } : undefined;
-    const layout = prepareVertexLayout(resources.lastVertexLayout, operation.attributes, points);
-    resources.lastVertexLayout = layout;
+    const stencilEnabled = state.stencilTest && targetHasStencil(target);
+    const layout = prepareVertexLayout(resources, operation.attributes, points);
+    const colorFormat = target.color.format, depthFormat = target.depth?.format;
     const last = resources.lastPipeline;
-    let pipeline: GPURenderPipeline | undefined;
-    if (!stencil && last && last.mode === mode && last.layout === layout && last.stripIndexFormat === stripIndexFormat &&
-        last.colorFormat === target.color.format && last.depthFormat === target.depth?.format && last.opaque === target.opaque &&
-        last.depthBias === depthBias && last.slope === depthBiasSlopeScale && last.clamp === depthBiasClamp &&
-        samePipelineRaster(last.state, state)) {
-      pipeline = last.pipeline;
+    let selection: PipelineSelection | undefined;
+    if (last && last.layout === layout && matchesPipeline(last, state, mode, stripIndexFormat,
+      colorFormat, depthFormat, target.opaque, depthBias, depthBiasSlopeScale, depthBiasClamp, stencilEnabled)) {
+      selection = last;
     } else {
-      const key = JSON.stringify([mode, topology, stripIndexFormat, layout.key, target.color.format, target.depth?.format, target.opaque, state.depthTest, state.depthMask,
-        state.depthFunc, state.depthClamp, depthBias, depthBiasSlopeScale, depthBiasClamp, state.colorMask,
-        state.blend, state.blendSrcRGB, state.blendDstRGB,
-        state.blendSrcAlpha, state.blendDstAlpha, state.blendEquationRGB, state.blendEquationAlpha,
-        state.cull, state.cullFace, state.frontFace, stencil]);
-      pipeline = resources.pipelines.get(key);
-      if (!pipeline) {
+      for (const entry of layout.pipelines) {
+        if (matchesPipeline(entry, state, mode, stripIndexFormat, colorFormat, depthFormat,
+          target.opaque, depthBias, depthBiasSlopeScale, depthBiasClamp, stencilEnabled)) {
+          selection = entry;
+          break;
+        }
+      }
+      if (!selection) {
+        const stencil = stencilEnabled ? {
+          stencilFront: stencilFace(state.stencilFront), stencilBack: stencilFace(state.stencilBack),
+          stencilReadMask: state.stencilFront.valueMask & 0xff, stencilWriteMask: state.stencilFront.writeMask & 0xff,
+        } : undefined;
         const blend: GPUBlendState | undefined = state.blend ? {
           color: blendComponent(state.blendEquationRGB, state.blendSrcRGB, state.blendDstRGB),
           alpha: blendComponent(state.blendEquationAlpha, state.blendSrcAlpha, state.blendDstAlpha),
@@ -2269,16 +2355,17 @@ export class BrowserHost implements SemanticHost {
               depthCompare: state.depthTest ? compareFunction(state.depthFunc) : "always",
             }) } : undefined,
         };
-        pipeline = this.device.createRenderPipeline(descriptor);
+        const pipeline = this.device.createRenderPipeline(descriptor);
         if (mode === GL.TRIANGLES && program.buildVertexRunVariant && program.vertexUniformBufferSize)
           this.pipelineDescriptors.set(pipeline, descriptor);
-        resources.pipelines.set(key, pipeline);
+        selection = { pipeline, layout, mode, stripIndexFormat, colorFormat, depthFormat, opaque: target.opaque,
+          depthBias, slope: depthBiasSlopeScale, clamp: depthBiasClamp, state, stencil: stencilEnabled };
+        layout.pipelines.push(selection);
         this.stats.pipelines++;
       }
-      resources.lastPipeline = stencil ? undefined : { pipeline, layout, mode, stripIndexFormat,
-        colorFormat: target.color.format, depthFormat: target.depth?.format, opaque: target.opaque,
-        depthBias, slope: depthBiasSlopeScale, clamp: depthBiasClamp, state };
+      resources.lastPipeline = selection;
     }
+    const pipeline = selection.pipeline;
     const { vertexBuffers, indexBuffer } = this.drawGeometry(operation, points, wideIndices, needsIndexExpansion);
     const geometry = this.residentGeometry;
     const textureGroup = this.sampledGroup(resources, operation.textures);
@@ -2287,7 +2374,7 @@ export class BrowserHost implements SemanticHost {
     const pointWidth = points ? width : 0, pointHeight = points ? height : 0;
     const driverGroup = this.driverGroup(resources.groups[2], Math.max(32, program.driverUniformBufferSize),
       near, far, target.width, target.height, pointWidth, pointHeight);
-    const draw: DrawBindings = { pipeline, textureGroup, driverGroup, vertexBuffers, indexBuffer, indexFormat, stencil: !!stencil };
+    const draw: DrawBindings = { pipeline, textureGroup, driverGroup, vertexBuffers, indexBuffer, indexFormat, stencil: stencilEnabled };
     return { draw, resources, geometry };
   }
 
@@ -2391,13 +2478,7 @@ export class BrowserHost implements SemanticHost {
       bindings.uniformGroup = null;
       bindings.fragmentGroup = null;
     }
-    const viewport = bindings.viewport;
-    if (!viewport || viewport[0] !== x || viewport[1] !== y || viewport[2] !== width || viewport[3] !== height ||
-        bindings.depthRange![0] !== depthRange[0] || bindings.depthRange![1] !== depthRange[1]) {
-      pass.setViewport(x, y, width, height, depthRange[0], depthRange[1]);
-      bindings.viewport = state.viewport;
-      bindings.depthRange = depthRange;
-    }
+    this.applyViewport(pass, x, y, width, height, depthRange[0], depthRange[1]);
     if (draw.stencil) {
       const reference = stencilReference(state.stencilFront.reference);
       if (reference !== bindings.stencilReference) {
@@ -2406,16 +2487,18 @@ export class BrowserHost implements SemanticHost {
       }
     }
     this.applyScissor(pass, state, target);
-    const usesConstantAlphaRGB = state.blendSrcRGB === GL.CONSTANT_ALPHA || state.blendSrcRGB === GL.ONE_MINUS_CONSTANT_ALPHA
-      || state.blendDstRGB === GL.CONSTANT_ALPHA || state.blendDstRGB === GL.ONE_MINUS_CONSTANT_ALPHA;
-    const blendAlpha = state.blendColor[3];
-    const r = usesConstantAlphaRGB ? blendAlpha : state.blendColor[0];
-    const g = usesConstantAlphaRGB ? blendAlpha : state.blendColor[1];
-    const b = usesConstantAlphaRGB ? blendAlpha : state.blendColor[2];
-    const color = bindings.blendColor;
-    if (!color || color[0] !== r || color[1] !== g || color[2] !== b || color[3] !== blendAlpha) {
-      bindings.blendColor = usesConstantAlphaRGB ? [r, g, b, blendAlpha] : state.blendColor;
-      pass.setBlendConstant(bindings.blendColor);
+    if (state.blend) {
+      const usesConstantAlphaRGB = state.blendSrcRGB === GL.CONSTANT_ALPHA || state.blendSrcRGB === GL.ONE_MINUS_CONSTANT_ALPHA
+        || state.blendDstRGB === GL.CONSTANT_ALPHA || state.blendDstRGB === GL.ONE_MINUS_CONSTANT_ALPHA;
+      const blendAlpha = state.blendColor[3];
+      const r = usesConstantAlphaRGB ? blendAlpha : state.blendColor[0];
+      const g = usesConstantAlphaRGB ? blendAlpha : state.blendColor[1];
+      const b = usesConstantAlphaRGB ? blendAlpha : state.blendColor[2];
+      const color = bindings.blendColor;
+      if (color[0] !== r || color[1] !== g || color[2] !== b || color[3] !== blendAlpha) {
+        color[0] = r; color[1] = g; color[2] = b; color[3] = blendAlpha;
+        pass.setBlendConstant(bindings.blendColor);
+      }
     }
     if (bindings.textureGroup !== textureGroup) {
       pass.setBindGroup(1, textureGroup);
@@ -2437,6 +2520,17 @@ export class BrowserHost implements SemanticHost {
       bindings.indexBuffer = indexBuffer;
       bindings.indexFormat = indexFormat;
     }
+  }
+
+  private applyViewport(pass: GPURenderPassEncoder, x: number, y: number, width: number, height: number,
+    near: number, far: number): void {
+    const bindings = this.passBindings;
+    if (bindings.viewportX === x && bindings.viewportY === y && bindings.viewportWidth === width &&
+        bindings.viewportHeight === height && bindings.near === near && bindings.far === far) return;
+    pass.setViewport(x, y, width, height, near, far);
+    bindings.viewportX = x; bindings.viewportY = y;
+    bindings.viewportWidth = width; bindings.viewportHeight = height;
+    bindings.near = near; bindings.far = far;
   }
 
   private applyScissor(pass: GPURenderPassEncoder, state: RasterState, target: Target): void {
@@ -2481,8 +2575,17 @@ export class BrowserHost implements SemanticHost {
     this.residentGeometry = null;
     const writesDepth = depthEnabled && !!target.depth && target.depth.format !== "stencil8";
     const stencilWriteMask = targetHasStencil(target) ? stencilBits : 0;
-    if (!writesColor && !writesDepth && !stencilWriteMask) return;
-    const writeMask = colorBits & (target.opaque ? 7 : 15);
+    const channels = target.opaque ? 7 : 15;
+    const writeMask = colorBits & channels;
+    if (!writeMask && !writesDepth && !stencilWriteMask) return;
+    if (snapshot.isDefault && (writeMask || this.offscreenDiscard && (writesDepth || stencilWriteMask))) this.defaultDirty = true;
+    if (this.passTarget !== target && !state.scissorTest &&
+        (!writeMask || writeMask === channels) && (!stencilWriteMask || stencilWriteMask === 0xff)) {
+      const clearColor = writeMask ? { r: color[0]!, g: color[1]!, b: color[2]!, a: target.opaque ? 1 : color[3]! } : undefined;
+      this.beginPass(target, clearColor, writesDepth ? depth : undefined,
+        stencilWriteMask ? state.stencilClear & 0xff : undefined);
+      return;
+    }
     const key = `${target.color.format}:${target.depth?.format}:${writesDepth}:${writeMask}:${stencilWriteMask}`;
     const clearResources = this.clearResources ??= this.createClearResources();
     let pipeline = this.clearPipelines.get(key);
@@ -2501,19 +2604,17 @@ export class BrowserHost implements SemanticHost {
     }
     const pass = this.beginPass(target);
     this.runLayoutActive = false;
-    this.resetPassBindings();
+    this.passBindings.uniformGroup = null;
     pass.setPipeline(pipeline);
     this.passBindings.pipeline = pipeline;
-    pass.setViewport(0, 0, target.width, target.height, 0, 1);
-    this.passBindings.viewport = null;
-    if (stencilWriteMask) {
+    this.applyViewport(pass, 0, 0, target.width, target.height, 0, 1);
+    if (stencilWriteMask && this.passBindings.stencilReference !== (state.stencilClear & 0xff)) {
       this.passBindings.stencilReference = state.stencilClear & 0xff;
       pass.setStencilReference(this.passBindings.stencilReference);
     }
     this.applyScissor(pass, state, target);
     clearResources.parameters.stage(pass, color, depth);
     pass.draw(3);
-    if (snapshot.isDefault && (writeMask || this.offscreenDiscard && (writesDepth || stencilWriteMask))) this.defaultDirty = true;
   }
 
   private createClearResources() {
@@ -2625,6 +2726,7 @@ export class BrowserHost implements SemanticHost {
       };
       this.uniforms.upload(upload, buffer => { this.transientBuffers.add(buffer); });
       this.clearResources?.parameters.upload(upload);
+      this.runStorage.upload(upload);
       this.device.queue.submit([this.encoder.finish()]);
       this.completion.markIssued();
       this.encoder = null;
@@ -2661,7 +2763,11 @@ export class BrowserHost implements SemanticHost {
   flush(): void {
     if (this.disposed) return;
     this.submitEncoded();
-    this.completion.observe();
+  }
+
+  waitForSubmittedWork(): Promise<void> {
+    this.flush();
+    return this.completion.observe();
   }
 
   private fenceRetirements(): void {
@@ -2704,7 +2810,7 @@ export class BrowserHost implements SemanticHost {
   }
 
   finish(): void {
-    this.flush();
+    void this.waitForSubmittedWork();
     if (!this.completion.isIdle) {
       throw new DOMException('finish requires synchronous completion of pending GPU queue work', 'NotSupportedError');
     }

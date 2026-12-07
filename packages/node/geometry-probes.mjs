@@ -103,6 +103,80 @@ function rangeRepeat(gl, check, stats) {
     fused: counters.fused_rows, bytes: counters.vertex_uniform_bytes, slot0: counters.slot0_binds };
 }
 
+export function rangeCoalescing(gl, check, stats, contiguousDraws = 1) {
+  const p = program(gl, `
+    attribute vec2 pos;
+    uniform vec3 rgb;
+    varying vec3 color;
+    void main(){gl_Position=vec4(pos,0.,1.); color=rgb;}`,
+  'precision mediump float; varying vec3 color; void main(){gl_FragColor=vec4(color,1.);}');
+  pos(gl, p, [-1, -1, 0, -1, -1, 0, 0, -1, 1, -1, 0, 0,
+    -1, 0, 0, 0, -1, 1, 0, 0, 1, 0, 0, 1, ...new Array(16).fill(0)]);
+  const color = gl.getUniformLocation(p, 'rgb');
+  gl.uniform3f(color, 1, 0, 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.drawArrays(gl.TRIANGLES, 3, 6); // Warm a covering prefix of 16 vertices.
+  gl.flush();
+  const physical = () => {
+    const row = stats();
+    return row?.physical_draws ?? row?.physicalDraws;
+  };
+  const cases = [
+    ['contiguous', [[0, 3], [3, 3], [6, 3]], [red, red, red, red], contiguousDraws],
+    ['gap', [[0, 3], [6, 3]], [red, black, red, black], 2],
+    ['overlap', [[0, 3], [1, 3]], [red, black, black, black], 2],
+    ['trailing vertex', [[0, 4], [4, 3]], [red, black, black, red], 2],
+    ['dirty V', [[0, 3], [3, 3, true]], [red, green, black, green], 2],
+  ];
+  const observations = {};
+  for (const [name, ranges, expected, expectedDraws] of cases) {
+    const sample = separate => {
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.uniform3f(color, 1, 0, 0);
+      const before = physical();
+      for (const [first, count, dirty] of ranges) {
+        if (dirty) gl.uniform3f(color, 0, 1, 0);
+        gl.drawArrays(gl.TRIANGLES, first, count);
+        if (separate) gl.flush();
+      }
+      if (separate || name !== 'contiguous') gl.flush();
+      const bytes = new Uint8Array(side * side * 4);
+      gl.readPixels(0, 0, side, side, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+      const after = physical();
+      return { bytes, draws: before === undefined ? undefined : after - before };
+    };
+    const { bytes, draws } = sample(false);
+    const reference = sample(true);
+    check(name + ' byte-exact versus individually submitted draws', bytes.every((value, i) => value === reference.bytes[i]), true);
+    check(name + ' fixed interior pixels', [[8, 8], [40, 8], [8, 40], [50, 8]].map(([x, y]) => {
+      const offset = (y * side + x) * 4;
+      return Array.from(bytes.subarray(offset, offset + 4));
+    }), expected);
+    if (draws !== undefined) check(name + ' physical draws', draws, expectedDraws);
+    observations[name] = draws;
+  }
+  const lines = separate => {
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.uniform3f(color, 1, 0, 0);
+    const before = physical();
+    gl.drawArrays(gl.LINES, 0, 3);
+    if (separate) gl.flush();
+    gl.drawArrays(gl.LINES, 3, 3);
+    gl.flush();
+    const after = physical();
+    const bytes = new Uint8Array(side * side * 4);
+    gl.readPixels(0, 0, side, side, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+    return { bytes, draws: before === undefined ? undefined : after - before };
+  };
+  const nonTriangles = lines(false);
+  const separateLines = lines(true);
+  check('lines preserve the primitive break and the dropped endpoints',
+    nonTriangles.bytes.every((byte, i) => byte === separateLines.bytes[i]), true);
+  if (nonTriangles.draws !== undefined) check('lines physical draws', nonTriangles.draws, 2);
+  observations.lines = nonTriangles.draws;
+  return observations;
+}
+
 function geometryEviction(gl, check) {
   const p = program(gl);
   const left = [-1, -1, 0, -1, -1, 0];
@@ -342,9 +416,9 @@ export function winding(gl) {
   return values;
 }
 
-export async function runGeometryProbes(acquire) {
+export async function runGeometryProbes(acquire, { contiguousDraws = 1 } = {}) {
   const results = {};
-  for (const [name, exercise] of Object.entries({ prefix, rangeRepeat, geometryEviction, vaoMatrices, primitives, raster, fusion,
+  for (const [name, exercise] of Object.entries({ prefix, rangeRepeat, rangeCoalescing, geometryEviction, vaoMatrices, primitives, raster, fusion,
     winding: (gl, check) => check('front-facing color and cull order', winding(gl), [red, green, red, black]) })) {
     const api = acquire(side, side, { alpha: false, antialias: false, depth: true, stencil: true, preserveDrawingBuffer: true });
     const checks = [];
@@ -353,7 +427,7 @@ export async function runGeometryProbes(acquire) {
     }
     let observations, failure;
     try {
-      observations = exercise(api.gl, check, api.stats);
+      observations = exercise(api.gl, check, api.stats, contiguousDraws);
       check('GL error queue empty', api.gl.getError(), 0);
       api.gl.flush();
       await api.complete();

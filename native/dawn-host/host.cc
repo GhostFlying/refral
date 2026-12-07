@@ -589,6 +589,8 @@ struct Host::State {
   uint32_t next_backoff = kFirstRunBackoff;
   uint32_t anchor_rows = 0, retry_run_at = 0;
   std::optional<PreparedDraw> ordinary_template;
+  uint32_t pending_range_first = 0;
+  uint32_t pending_range_count = 0;
   std::optional<PendingRun> pending;
   std::optional<PendingBoth> pending_both;
   bool both_disabled = false;
@@ -859,6 +861,7 @@ struct Host::State {
     }
   }
   void EndPass() {
+    FlushRange();
     if (!pass) return;
     gpu.procs().renderPassEncoderEnd(pass.get());
     pass.reset();
@@ -2402,6 +2405,25 @@ struct Host::State {
       stats.offscreen_cube_face_draws += current.cube_face;
     }
   }
+  void FlushRange() {
+    if (!pending_range_count) return;
+    gpu.procs().renderPassEncoderDraw(pass.get(), pending_range_count, 1,
+                                      pending_range_first, 0);
+    pending_range_count = 0;
+    RF_COUNT(physical_draws, 1);
+  }
+  void StageRange(uint32_t first, uint32_t count) {
+    // Only independent, complete GL triangle triples may be joined.
+    if (pending_range_count &&
+        uint64_t(pending_range_first) + pending_range_count == first &&
+        uint64_t(pending_range_count) + count <= UINT32_MAX) {
+      pending_range_count += count;
+      return;
+    }
+    FlushRange();
+    pending_range_first = first;
+    pending_range_count = count;
+  }
   bool UniformPageExhausted(const Stream& stream, size_t bytes) {
     return stream.index + 1 == kMaxUniformPages &&
            Align(stream.pages[stream.index].next,
@@ -2418,7 +2440,7 @@ struct Host::State {
       Bind(d, pipeline, group, {v.offset, f.offset}, d.fragment.len ? 2 : 1);
     }
   }
-  void Encode(const PreparedDraw& d, RfBytes data) {
+  void Encode(const PreparedDraw& d, RfBytes data, bool defer_range = false) {
     // Queue writes are ordered relative to earlier command submissions. Rewind
     // the bounded pages only after submitting the preceding commands.
     if (UniformPageExhausted(vertices, std::max<size_t>(16, data.len)) ||
@@ -2427,7 +2449,10 @@ struct Host::State {
     auto f = FragmentRow(d);
     auto v = VertexRow(*d.program, data);
     BindUniformRows(d, d.pipeline, v, f);
-    Emit(d, 1);
+    if (defer_range)
+      StageRange(d.first, d.count);
+    else
+      Emit(d, 1);
   }
   uint32_t MaxRows(uint32_t stride) const {
     return std::min<uint64_t>(
@@ -2612,6 +2637,7 @@ struct Host::State {
     p.rows = 0;
   }
   void Break() {
+    FlushRange();
     if (pending_both) {
       DrainBoth();
       pending_both.reset();
@@ -2793,7 +2819,10 @@ struct Host::State {
     if (plan.variant) {
       StartRun(std::move(plan), d.vertex);
     } else {
-      Encode(plan, d.vertex);
+      Encode(plan, d.vertex,
+             d.target.is_default && d.mode == 4 && !plan.geometry.index &&
+                 plan.count % 3 == 0 &&
+                 uint64_t(plan.first) + plan.count + 3 <= plan.geometry.prefix);
       if (d.mode == 2 || d.mode == 6) {
         const auto primitives = d.count - (d.mode == 6 ? 2 : 0);
         for (uint32_t start = kPrimitiveBatch; start < primitives;
@@ -2832,6 +2861,7 @@ struct Host::State {
       auto& plan = *ordinary_template;
       const auto end = uint64_t(d.first) + d.count;
       if (plan.geometry.index || end > plan.geometry.prefix) {
+        FlushRange();
         RF_COUNT(range_prefix_misses, 1);
         return RF_UNSUPPORTED;
       }
@@ -2851,6 +2881,10 @@ struct Host::State {
       Append(vertex);
     } else {
       auto& plan = *ordinary_template;
+      const bool clean_triangles =
+          !d.vertex_changed && !plan.geometry.index && d.count % 3 == 0 &&
+          plan.geometry.topology == WGPUPrimitiveTopology_TriangleList;
+      if (!clean_triangles) FlushRange();
       if (plan.run_candidate && anchor_rows == retry_run_at) {
         // A proven streak overrides heuristic backoff. Keep the already
         // encoded prefix ordinary and move only this row and later rows.
@@ -2859,6 +2893,7 @@ struct Host::State {
         auto variant = GetPipeline(*plan.program, plan.geometry, plan.raster,
                                    true, plan.sample_mask);
         if (variant) {
+          FlushRange();
           plan.variant = variant;
           StartRun(std::move(plan), vertex);
           ordinary_template.reset();
@@ -2880,9 +2915,13 @@ struct Host::State {
         } else {
           RF_COUNT(clean_repeats, 1);
         }
-        Emit(plan, 1);
+        if (clean_triangles)
+          StageRange(plan.first, plan.count);
+        else
+          Emit(plan, 1);
       } else {
-        Encode(plan, vertex);
+        FlushRange();
+        Encode(plan, vertex, clean_triangles);
       }
     }
     return RF_OK;
@@ -3053,6 +3092,7 @@ struct Host::State {
   }
   uint32_t Barrier(uint32_t reason) {
     if (reason == RF_DISCARD) {
+      pending_range_count = 0;
       pending.reset();
       pending_both.reset();
       ordinary_template.reset();

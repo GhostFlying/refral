@@ -33,15 +33,20 @@ function contiguousPlan(planner: VertexPrefixPlanner, attributes: AttributeSnaps
 function expectAdmitted(prefixes: (VertexPrefix | undefined)[], byteLimit: number, entries: number, sizes: number[]) {
   const retain = vi.fn();
   const cache = new GeometryCache(byteLimit, entries, retain, vi.fn());
+  const lookup = (prefix: VertexPrefix, buffer?: GPUBuffer) => {
+    const { attribute: a, vertices, components } = prefix;
+    if (buffer) cache.use(a.bufferVersion!, buffer, a.type, vertices, components, a.size, a.stride, a.offset, a.normalized);
+    else return cache.get(a.bufferVersion!, a.type, vertices, components, a.size, a.stride, a.offset, a.normalized);
+  };
   cache.beginDraw();
   for (const prefix of prefixes) {
-    if (prefix && !cache.get(prefix.key)) cache.use(prefix.key, stream(prefix.vertices * prefix.components * 4));
+    if (prefix && !lookup(prefix)) lookup(prefix, stream(prefix.vertices * prefix.components * 4));
   }
   expect(cache.endDraw()).toBe(true);
   expect(retain.mock.calls.map(([buffer]) => buffer.size)).toEqual(sizes);
   cache.beginDraw();
   for (const prefix of prefixes) {
-    if (prefix) expect(cache.get(prefix.key)?.size).toBe(prefix.vertices * prefix.components * 4);
+    if (prefix) expect(lookup(prefix)?.size).toBe(prefix.vertices * prefix.components * 4);
   }
   expect(cache.endDraw()).toBe(true);
 }
@@ -61,7 +66,7 @@ it('shares the remaining 32 MiB budget among distinct streams and charges duplic
   const planner = new VertexPrefixPlanner(cacheBytes, 2, maxBufferBytes);
   const prefixes = contiguousPlan(planner, [vec4, vec3, { ...vec3, location: 7 }], requested)!;
   expect(prefixes.map(prefix => prefix?.vertices)).toEqual([requested + 1, requested + 2, requested + 2]);
-  expect(prefixes[1]?.key).toBe(prefixes[2]?.key);
+  expect(prefixes[1]).toBe(prefixes[2]);
   expectAdmitted(prefixes, cacheBytes, 2, [19_173_952, 14_380_476]);
 });
 
@@ -71,7 +76,7 @@ it('does not split duplicate keys when only one ordinal is eligible to grow', ()
   planner.plan(arrayDraw([input, { ...input, bufferVersion: 'old' }], 0, 6));
   const prefixes = planner.plan(arrayDraw([input, { ...input, location: 1 }], 6, 9))!;
   expect(prefixes.map(prefix => prefix?.vertices)).toEqual([9, 9]);
-  expect(prefixes[0]?.key).toBe(prefixes[1]?.key);
+  expect(prefixes[0]).toBe(prefixes[1]);
   expectAdmitted(prefixes, 1024, 1, [108]);
 });
 
@@ -180,7 +185,7 @@ it('reacquires an ordered covering set with duplicate slots and moves it to the 
   expect(cache.endDraw()).toBe(true);
 
   cache.beginDraw();
-  expect(cache.getCovering(['a:8', 'b:7', 'a:8'])).toEqual([a, b, a]);
+  expect(cache.getCovering([a, b, a])).toBe(true);
   expect(cache.endDraw()).toBe(true);
   expect(retain).toHaveBeenCalledTimes(3);
 
@@ -204,10 +209,10 @@ it('misses a partially evicted covering set atomically without refreshing surviv
   expect(retire.mock.calls).toEqual([[b]]);
 
   cache.beginDraw();
-  expect(cache.getCovering(['a', 'a', 'b'])).toBeUndefined();
+  expect(cache.getCovering([a, a, b])).toBe(false);
   cache.use('next', stream(8));
   expect(cache.endDraw()).toBe(true);
   expect(retire.mock.calls).toEqual([[b], [a]]);
   cache.clear();
-  expect(cache.getCovering(['other'])).toBeUndefined();
+  expect(cache.getCovering([other])).toBe(false);
 });

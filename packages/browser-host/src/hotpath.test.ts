@@ -46,7 +46,8 @@ function fixture(float32Filterable = true, canvas: object = { width: 4, height: 
       _start?: number, _length?: number) => {}), setStencilReference: vi.fn(), setVertexBuffer: vi.fn(), setIndexBuffer: vi.fn(), draw: vi.fn(), drawIndexed: vi.fn(),
   };
   const encoder = {
-    beginRenderPass: vi.fn(() => pass), copyTextureToTexture: vi.fn(), copyBufferToTexture: vi.fn(), finish: vi.fn(),
+    beginRenderPass: vi.fn((_descriptor: GPURenderPassDescriptor) => pass),
+    copyTextureToTexture: vi.fn((_source: GPUTexelCopyTextureInfo, _destination: GPUTexelCopyTextureInfo, _size: GPUExtent3D) => {}), copyBufferToTexture: vi.fn(), finish: vi.fn(),
   };
   const texture = (descriptor: GPUTextureDescriptor) => ({
     ...descriptor.size, format: descriptor.format, mipLevelCount: descriptor.mipLevelCount,
@@ -62,6 +63,7 @@ function fixture(float32Filterable = true, canvas: object = { width: 4, height: 
       maxStorageBuffersInVertexStage: 1, maxStorageBuffersInFragmentStage: 1, maxStorageBuffersPerShaderStage: 8,
       maxInterStageShaderVariables: 16, maxVertexBufferArrayStride: 2048, maxStorageBufferBindingSize: 65536, minStorageBufferOffsetAlignment: 256,
       maxBindGroups: 4, maxBindingsPerBindGroup: 16, maxDynamicUniformBuffersPerPipelineLayout: 8,
+      maxDynamicStorageBuffersPerPipelineLayout: 4,
       maxUniformBuffersPerShaderStage: 8, maxSamplersPerShaderStage: 16, maxSampledTexturesPerShaderStage: 16,
       maxVertexBuffers: 8, maxVertexAttributes: 16 },
     queue: { writeBuffer: vi.fn(), submit: vi.fn(), onSubmittedWorkDone: vi.fn(async () => {}) },
@@ -121,8 +123,8 @@ it('hits packed capacity without cache access and advances contiguous growth thr
   expect([geometry.mock.calls.length, plan.mock.calls.length, get.mock.calls.length]).toEqual([5, 4, 4]);
   advance(33);
   expect(resident()).toMatchObject({ kind: 'array', capacityVertices: 64 });
-  expect(pass.draw.mock.calls).toEqual([[3, 1, 0], [3, 1, 3], [2, 1, 6], [1, 1, 8], [3, 1, 9], [3, 1, 12],
-    [1, 1, 15], [3, 1, 16], [13, 1, 19], [1, 1, 32]]);
+  expect(pass.draw.mock.calls).toEqual([[3, 1, 0], [3, 1, 3], [2, 1, 6], [1, 1, 8], [3, 1, 9, 0], [3, 1, 12],
+    [1, 1, 15], [3, 1, 16, 0], [13, 1, 19], [1, 1, 32]]);
 });
 
 it('uses the shortest stream capacity and rejects changed versions, formats and sparse misses', () => {
@@ -266,7 +268,7 @@ it('does not reuse a sampled pass across ordered FBO writes, epoch changes, repl
   resources.apply({ kind: 'write-texture', previous: version, version: next });
   host.draw(op);
   expect(sample).toHaveBeenCalledOnce();
-  expect(encoder.copyTextureToTexture).toHaveBeenCalledTimes(4);
+  expect(encoder.copyTextureToTexture).toHaveBeenCalledTimes(3);
 
   host.draw({ ...op, textures: [{ ...op.textures[0]!, parameters: { ...parameters, wrapT: GL.REPEAT } }] });
   expect(sample).toHaveBeenCalledTimes(2);
@@ -454,32 +456,31 @@ it('bounds churn rearming, keeps the same attachments, and sees resize during ba
   expect(host.stats.canvasResizeGuardHits).toBeGreaterThan(0);
 });
 
-it('skips the mip scan on identical snapshots and refreshes identity and epoch on a version match', () => {
+it('skips the mip scan on identical snapshots and refreshes only changed storage', () => {
   const { host, encoder } = fixture();
+  let reads = 0;
   const images = [storage(), storage(2)];
-  const scan = vi.spyOn(images, 'every');
+  const chain = new Proxy(images, { get: (target, key, receiver) => {
+    if (key === '1') reads++;
+    return Reflect.get(target, key, receiver);
+  } });
   const sample = (chain: readonly TextureStorage[]) => host['materializeSampledImages'](chain, 1);
-  const first = sample(images);
-  expect(sample(images)).toBe(first);
-  expect(scan).not.toHaveBeenCalled();
+  const first = sample(chain);
+  expect(sample(chain)).toBe(first);
+  expect(reads).toBe(1);
 
   host.replaceStorage(null, storage());
-  expect(sample(images)).toBe(first);
-  expect(sample(images)).toBe(first);
-  expect(scan).toHaveBeenCalledOnce();
-
-  const equivalent = [...images];
-  const equivalentScan = vi.spyOn(equivalent, 'every');
-  expect(sample(equivalent)).toBe(first);
-  expect(sample(equivalent)).toBe(first);
-  expect(equivalentScan).toHaveBeenCalledOnce();
+  expect(sample(chain)).toBe(first);
+  expect(sample(chain)).toBe(first);
+  expect(reads).toBe(2);
+  expect(sample([...images])).toBe(first);
   expect(encoder.copyTextureToTexture).toHaveBeenCalledTimes(2);
-  const changed = [images[0]!, storage(2)];
-  expect(sample(changed)).not.toBe(first);
-  expect(encoder.copyTextureToTexture).toHaveBeenCalledTimes(4);
+  expect(sample([images[0]!, storage(2)])).toBe(first);
+  expect(encoder.copyTextureToTexture).toHaveBeenCalledTimes(3);
+  expect(encoder.copyTextureToTexture.mock.lastCall?.[1]).toMatchObject({ texture: first, mipLevel: 1 });
 });
 
-it('reassembles cached images when ordered framebuffer writes advance a canonical reference', () => {
+it('refreshes in place when ordered framebuffer writes advance a canonical reference', () => {
   const { host, encoder } = fixture();
   const resources = new ExecutionResources(1, host);
   const version: TextureVersion = { texture: { kind: 'texture', contextId: 1, slot: 1, generation: 1 },
@@ -491,7 +492,6 @@ it('reassembles cached images when ordered framebuffer writes advance a canonica
   const original = sample();
   const op = operation(level);
   let previous = version;
-  let old = original;
   for (const write of [
     () => host.clear(op.target, op.state, GL.COLOR_BUFFER_BIT, [1, 0, 0, 1], 1),
     () => host.draw(op),
@@ -504,13 +504,12 @@ it('reassembles cached images when ordered framebuffer writes advance a canonica
     expect(resources.texture(next)).toBe(level);
     expect(level.reference).toBe(next);
     const current = sample();
-    expect(current).not.toBe(old);
+    expect(current).toBe(original);
     expect(sample()).toBe(current);
     previous = next;
-    old = current;
   }
   expect(host.stats.draws).toBe(1);
-  expect(encoder.copyTextureToTexture).toHaveBeenCalledTimes(8);
+  expect(encoder.copyTextureToTexture).toHaveBeenCalledTimes(5);
 });
 
 it('evicts aggregate and canonical backing on retirement and destroys both after submission', async () => {
@@ -679,18 +678,22 @@ it('keeps unresolved draws ordinary, owns row bytes, aligns the next binding and
   expect(host.stats.physicalDraws).toBe(4);
   host.orderedDrawBarrier();
   expect(pass.draw.mock.lastCall).toEqual([3, 2, 2, 0]);
-  expect(pass.setBindGroup.mock.calls.map(([slot]) => slot)).toEqual([1, 2, 0]);
-  expect(storageWrites).toEqual([{ offset: 0, bytes: [...new Array(16).fill(1), ...new Array(16).fill(2)] }]);
+  expect(pass.setBindGroup.mock.calls.map(([slot]) => slot)).toEqual([0]);
+  const firstGroup = pass.setBindGroup.mock.lastCall?.[1];
+  expect(Array.from(pass.setBindGroup.mock.lastCall![2]!)).toEqual([0, 1024]);
+  expect(storageWrites).toEqual([]);
 
   pass.setBindGroup.mockClear();
   drawRow(9); drawRow(3); drawRow(4);
   host.orderedDrawBarrier();
-  expect(pass.setBindGroup.mock.calls.map(([slot]) => slot)).toEqual([1, 2, 0, 1, 2, 0]);
-  expect(storageWrites[1]).toEqual({ offset: 256, bytes: [...new Array(16).fill(3), ...new Array(16).fill(4)] });
-  const range = createBindGroup.mock.calls.find(([descriptor]) =>
-    Array.from(descriptor.entries).some(entry => entry.binding === 0 && (entry.resource as GPUBufferBinding).offset === 256));
-  expect(Array.from(range![0].entries)[0]!.resource).toMatchObject({ buffer: [...storage][0], offset: 256, size: 32 });
+  expect(pass.setBindGroup.mock.calls.map(([slot]) => slot)).toEqual([0, 0]);
+  expect(pass.setBindGroup.mock.lastCall?.[1]).toBe(firstGroup);
+  expect(Array.from(pass.setBindGroup.mock.lastCall![2]!)).toEqual([256, 1536]);
+  const member = createBindGroup.mock.results.find(result => result.value === firstGroup)!.value as { descriptor: GPUBindGroupDescriptor };
+  expect(Array.from(member.descriptor.entries)[0]!.resource).toEqual({ buffer: [...storage][0], size: 32 });
   host.flush();
+  expect(storageWrites).toEqual([{ offset: 0, bytes: [...new Array(16).fill(1), ...new Array(16).fill(2),
+    ...new Array(224).fill(0), ...new Array(16).fill(3), ...new Array(16).fill(4)] }]);
   expect(write.mock.invocationCallOrder[0]).toBeLessThan(device.queue.submit.mock.invocationCallOrder[0]!);
   await host.dispose();
 });
@@ -747,16 +750,15 @@ it('isolates optional pipeline errors and never asks for a pipeline with no gran
 it('falls back only for the failing prepared chunk, after an already encoded prefix', async () => {
   let ready!: (status: string) => void;
   const status = new Promise<string>(resolve => { ready = resolve; });
-  const { host, device, pass } = fixture(true, undefined, { mode: 'ready', cutoff: 2, bindingBytes: 32, pipeline: ready });
+  const { host, pass } = fixture(true, undefined, { mode: 'ready', cutoff: 2, bindingBytes: 32, pipeline: ready });
   const op = { ...operation(), program: certified(0), attributes: [attribute()] };
   host.draw(op); host.draw(op);
   expect(await status).toBe('ready');
   let binds = 0;
-  device.createBindGroup.mockImplementation(descriptor => {
-    const storage = Array.from(descriptor.entries).some(entry => entry.binding === 0 &&
-      'offset' in entry.resource);
-    if (storage && ++binds === 2) throw new Error('synthetic bind allocation failure');
-    return { descriptor };
+  const stageRun = host['uniforms'].stageRun.bind(host['uniforms']);
+  vi.spyOn(host['uniforms'], 'stageRun').mockImplementation((...args) => {
+    if (++binds === 2) throw new Error('synthetic bind allocation failure');
+    return stageRun(...args);
   });
   host.draw(op); host.draw(op); // First chunk encoded at its capacity.
   host.draw(op); host.draw(op); // Second chunk fails before encoding and replays.
@@ -891,8 +893,10 @@ it('uploads a validated slab in chunks, including row zero exactly once and an o
   pass.draw.mockClear();
   host.drawRun(op, slab, 16, 4);
   expect(pass.draw.mock.calls).toEqual([[3, 2, 0, 0], [3, 2, 0, 0], [3, 1, 0]]);
-  expect(upload).toEqual([[...new Array(16).fill(1), ...new Array(16).fill(2)],
-    [...new Array(16).fill(3), ...new Array(16).fill(4)]]);
+  expect(upload).toEqual([]);
+  host.flush();
+  expect(upload).toEqual([[...new Array(16).fill(1), ...new Array(16).fill(2),
+    ...new Array(224).fill(0), ...new Array(16).fill(3), ...new Array(16).fill(4)]]);
   expect(host.stats).toMatchObject({ draws: 10, physicalDraws: 8, fusedDraws: 4, fusedRuns: 2, ordinaryDraws: 6 });
   await host.dispose();
 });
@@ -939,7 +943,7 @@ it('fences driver LRU eviction between encodes and bounds resident bytes indepen
   const kept = get(1);
   for (let i = 2; i < 32; i++) get(i);
   expect(get(1)).toBe(kept);
-  host.flush();
+  void host.waitForSubmittedWork();
   for (let i = 32; i < 34; i++) get(i);
   host.draw({ ...op, state: { ...op.state, depthRange: [1, 1] } });
   host['submitEncoded']();
@@ -985,7 +989,7 @@ it('drains distinct clear snapshots on internal submit, rewinds after submit and
   });
   for (let i = 0; i < 17; i++) {
     color[0] = i / 16;
-    host.clear(op.target, i & 1 ? masked : op.state, GL.COLOR_BUFFER_BIT, color, i & 1 ? 0.25 : 0.75);
+    host.clear(op.target, i === 0 || i & 1 ? masked : op.state, GL.COLOR_BUFFER_BIT, color, i & 1 ? 0.25 : 0.75);
   }
   color.fill(77);
   expect(writes).toHaveLength(0);
@@ -1004,7 +1008,7 @@ it('drains distinct clear snapshots on internal submit, rewinds after submit and
     { binding: 0, visibility: 3, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 32 } },
   ]);
 
-  host.clear(op.target, op.state, GL.COLOR_BUFFER_BIT, [0, 0, 0, 1], 1);
+  host.clear(op.target, masked, GL.COLOR_BUFFER_BIT, [0, 0, 0, 1], 1);
   host.flush();
   expect(offsets.at(-1)).toBe(0);
   expect(writes.at(-1)).toMatchObject({ buffer: writes[0]!.buffer, order: 1 });
@@ -1282,7 +1286,7 @@ it('recovers the shortest warm capacity after clear, including duplicates, witho
   host.clear(op.target, op.state, GL.COLOR_BUFFER_BIT, [0, 0, 0, 1], 1);
   draw(0, 3);
   expect(get).toHaveBeenCalledTimes(2);
-  expect(get.mock.results[1]!.value).toBeUndefined();
+  expect(get.mock.results[1]!.value).toBe(false);
   expect(host['coveringGeometry']).toBeNull();
   expect(host['residentGeometry']?.vertexBuffers[0]).not.toBe(grown.vertexBuffers[0]);
 });
@@ -1431,10 +1435,10 @@ it('promotes on a varying fragment streak, snapshots both rows and falls back on
     return stage(layout, v, f, ...rest);
   });
   let pairs = 0;
-  device.createBindGroup.mockImplementation(descriptor => {
-    if (Array.from(descriptor.entries).filter(entry => 'offset' in entry.resource).length === 2 && ++pairs === 2)
-      throw Error('second two-stage group allocation failed');
-    return { descriptor };
+  const stageRun = host['uniforms'].stageRun.bind(host['uniforms']);
+  vi.spyOn(host['uniforms'], 'stageRun').mockImplementation((...args) => {
+    if (++pairs === 2) throw Error('second two-stage group allocation failed');
+    return stageRun(...args);
   });
   row(3); row(4); row(5); row(6); row(7);
   host.flush();
@@ -1584,11 +1588,205 @@ it('declines a wider prefix, reuses covered ranges, and stages only dirty V', ()
   expect(host.drawRangeRepeat(expanded, 0, 3)).toBe(true);
   expect(stage).not.toHaveBeenCalled();
   expect(pass.setBindGroup).not.toHaveBeenCalled();
-  expect(pass.draw).toHaveBeenLastCalledWith(3, 1, 0, 0);
+  expect(pass.draw).not.toHaveBeenLastCalledWith(3, 1, 0, 0);
   expect(host.drawRangeRepeat(expanded, 1, 4, new Uint8Array(16).fill(2))).toBe(true);
-  expect(pass.draw).toHaveBeenLastCalledWith(4, 1, 1, 0);
+  expect(pass.draw.mock.calls.slice(-2)).toEqual([[3, 1, 0, 0], [4, 1, 1, 0]]);
   expect(pass.setBindGroup.mock.calls.map(call => call[0])).toEqual([0]);
   expect(host.stats).toMatchObject({ rangeRepeats: 2, cleanRangeRepeats: 1, rangePrefixMisses: 1 });
   host.flush();
   expect(host.drawRangeRepeat(expanded, 1, 3)).toBe(false);
+});
+
+it('refreshes only written cube layers with no warm texture, view, or group allocations', async () => {
+  const { host, device, encoder, pass } = fixture();
+  const resources = new ExecutionResources(1, host);
+  const handle = { kind: 'texture', contextId: 1, slot: 1, generation: 1 } as const;
+  const versions: TextureVersion[] = Array.from({ length: 6 }, (_, i) => ({
+    texture: handle, imageTarget: GL.TEXTURE_CUBE_MAP_POSITIVE_X + i, storageGeneration: 1, contentVersion: 1,
+  }));
+  for (const version of versions)
+    resources.apply({ kind: 'define-texture', version, width: 4, height: 4, data: new Uint8Array(64) });
+  const images = versions.map(v => resources.texture(v));
+  const op = { ...operation(), attributes: [attribute()],
+    program: program([{ name: 'sky', type: GL.SAMPLER_CUBE, size: 1, samplerBinding: 0, textureBinding: 1 }]),
+    textures: [{ storage: null, dimension: 'cube' as const, cubeFaces: images, parameters }] };
+  const face = operation(images[4]);
+  host.draw(face); host.draw(op); host.flush();
+  const aggregate = host['sampledImageCache'].get(images[0]!)!.texture;
+  const backing = host['textureCache'].get(images[4]!)!;
+  const views = vi.mocked(aggregate.createView).mock.calls.length + vi.mocked(backing.createView).mock.calls.length;
+  device.createTexture.mockClear();
+  device.createBindGroup.mockClear();
+  encoder.copyTextureToTexture.mockClear();
+  for (let frame = 0; frame < 3; frame++) {
+    host.draw(face);
+    const previous = versions[4]!;
+    const version = versions[4] = { ...previous, contentVersion: previous.contentVersion + 1 };
+    resources.apply({ kind: 'write-texture', previous, version });
+    host.draw(op);
+    const last = encoder.copyTextureToTexture.mock.invocationCallOrder.at(-1)!;
+    expect(pass.end.mock.invocationCallOrder.at(-1)).toBeLessThan(last);
+    expect(encoder.beginRenderPass.mock.invocationCallOrder.at(-1)).toBeGreaterThan(last);
+    expect(encoder.copyTextureToTexture.mock.lastCall).toEqual([
+      { texture: backing }, { texture: aggregate, mipLevel: 0, origin: { x: 0, y: 0, z: 4 } },
+      { width: 4, height: 4, depthOrArrayLayers: 1 },
+    ]);
+    host.flush();
+  }
+  expect(encoder.copyTextureToTexture).toHaveBeenCalledTimes(3);
+  expect(device.createTexture).not.toHaveBeenCalled();
+  expect(device.createBindGroup).not.toHaveBeenCalled();
+  expect(vi.mocked(aggregate.createView).mock.calls.length + vi.mocked(backing.createView).mock.calls.length).toBe(views);
+  expect(aggregate.destroy).not.toHaveBeenCalled();
+});
+
+it.each([
+  { width: 4, format: 'rgba8unorm', levels: 1, replace: false },
+  { width: 8, format: 'rgba8unorm', levels: 1, replace: true },
+  { width: 4, format: 'rgba32float', levels: 1, replace: true },
+  { width: 4, format: 'rgba8unorm', levels: 2, replace: true },
+] as const)('keys cube storage by actual format, extent and level count (%o)', async ({ width, format, levels, replace }) => {
+  const { host, device } = fixture();
+  const images = Array.from({ length: 6 }, () => storage());
+  const first = host['materializeSampledImages'](images, 6);
+  const next = Array.from({ length: 6 * levels }, (_, index): TextureStorage => ({
+    ...storage(index < 6 ? width : width / 2), ...(format === 'rgba8unorm' ? {} : { texelFormat: format }),
+  }));
+  for (let i = 0; i < 6; i++) host.replaceStorage(images[i]!, next[i]!);
+  const current = host['materializeSampledImages'](next, 6);
+  expect(current !== first).toBe(replace);
+  expect(current).toMatchObject({ width, height: width, format, mipLevelCount: levels });
+  expect(first.destroy).not.toHaveBeenCalled();
+  const fence = deferred<void>();
+  device.queue.onSubmittedWorkDone.mockReturnValueOnce(fence.promise);
+  host.flush();
+  expect(first.destroy).not.toHaveBeenCalled();
+  fence.resolve();
+  await host.waitForSubmittedWork();
+  expect(first.destroy).toHaveBeenCalledTimes(Number(replace));
+});
+
+it('shadows new offscreen pass defaults and reuses warmed offscreen draw state', () => {
+  const { host, pass } = fixture();
+  const op = { ...operation(storage()), attributes: [attribute()] };
+  host.draw(op); host.draw(op);
+  const prepare = vi.spyOn(host as unknown as { prepareDraw: typeof host['prepareDraw'] }, 'prepareDraw');
+  host.draw(op); host.draw({ ...op, vertexUniforms: new Uint8Array(16).fill(1) });
+  expect(prepare).not.toHaveBeenCalled();
+  expect(pass.setViewport).not.toHaveBeenCalled();
+  expect(pass.setScissorRect).not.toHaveBeenCalled();
+  expect(pass.setStencilReference).not.toHaveBeenCalled();
+  expect(pass.setBlendConstant).not.toHaveBeenCalled();
+  expect(pass.setPipeline).toHaveBeenCalledOnce();
+  expect(pass.draw).toHaveBeenCalledTimes(4);
+  host.draw({ ...op, state: { ...op.state, blendColor: [1, 0, 0, 0] } });
+  expect(pass.setBlendConstant).not.toHaveBeenCalled();
+  host.draw({ ...op, state: { ...op.state, blend: true, blendColor: [1, 0, 0, 0] } });
+  expect(pass.setBlendConstant).toHaveBeenCalledOnce();
+});
+
+it('hardware-clears fresh opaque attachments and keeps the masked, scissored and mid-pass quad path', () => {
+  const { createHost, pass, encoder, device } = fixture();
+  const host = createHost(undefined, true, false, true, true);
+  const op = operation();
+  const flags = GL.COLOR_BUFFER_BIT | GL.DEPTH_BUFFER_BIT | GL.STENCIL_BUFFER_BIT;
+  const state = { ...op.state, stencilClear: 17 };
+  host.clear(op.target, state, flags, [0, 1, 0, 0.25], 0.5);
+  const descriptor = encoder.beginRenderPass.mock.lastCall![0];
+  expect(Array.from(descriptor.colorAttachments)[0]).toMatchObject({
+    loadOp: 'clear', clearValue: { r: 0, g: 1, b: 0, a: 1 },
+  });
+  expect(descriptor.depthStencilAttachment).toMatchObject({
+    depthLoadOp: 'clear', depthClearValue: 0.5, stencilLoadOp: 'clear', stencilClearValue: 17,
+  });
+  expect(pass.draw).not.toHaveBeenCalled();
+  expect(device.createBindGroup).not.toHaveBeenCalled();
+  host.clear(op.target, state, flags, [1, 0, 0, 1], 1);
+  expect(pass.draw.mock.calls).toEqual([[3]]); // Mid-pass.
+  host['endPass']();
+  host.clear(op.target, { ...state, colorMask: [true, false, false, true] }, GL.COLOR_BUFFER_BIT, [1, 0, 0, 1], 1);
+  expect(Array.from(encoder.beginRenderPass.mock.lastCall![0].colorAttachments)[0]).toMatchObject({ loadOp: 'load' });
+  host['endPass']();
+  host.clear(op.target, { ...state, scissorTest: true, scissor: [0, 0, 2, 2] }, GL.COLOR_BUFFER_BIT, [1, 0, 0, 1], 1);
+  expect(pass.draw.mock.calls).toEqual([[3], [3], [3]]);
+  expect(pass.setViewport).not.toHaveBeenCalled();
+  expect(pass.setScissorRect.mock.calls).toEqual([[0, 0, 2, 2]]);
+});
+
+it('does not fence an idle-retirement flush but explicitly observes finish and waits', async () => {
+  const { host, device } = fixture();
+  host.clear(target(), createRasterState(4, 4), GL.COLOR_BUFFER_BIT, [1, 0, 0, 1], 1);
+  host.flush();
+  expect(device.queue.submit).toHaveBeenCalledOnce();
+  expect(device.queue.onSubmittedWorkDone).not.toHaveBeenCalled();
+  expect(() => host.finish()).toThrow('pending GPU queue work');
+  expect(device.queue.onSubmittedWorkDone).toHaveBeenCalledOnce();
+  await host.waitForSubmittedWork();
+  expect(() => host.finish()).not.toThrow();
+  expect(device.queue.onSubmittedWorkDone).toHaveBeenCalledOnce();
+});
+
+it.each([
+  { first: 3, count: 3, extra: 6, dirty: false, expected: [[9, 1, 0, 0]] },
+  { first: 6, count: 3, dirty: false, expected: [[3, 1, 0, 0], [3, 1, 6, 0]] },
+  { first: 1, count: 3, dirty: false, expected: [[3, 1, 0, 0], [3, 1, 1, 0]] },
+  { first: 4, count: 4, dirty: false, expected: [[4, 1, 0], [3, 1, 4, 0]] },
+  { first: 3, count: 3, dirty: true, expected: [[3, 1, 0, 0], [3, 1, 3, 0]] },
+])('joins only valid range repeats (%o)', ({ first, count, extra, dirty, expected }) => {
+  const { host, pass } = fixture();
+  const op = { ...operation(), attributes: [attribute()] };
+  host.draw(op);
+  host.draw({ ...op, first: 3, count: 6, vertexCount: 9 });
+  host.flush();
+  pass.draw.mockClear();
+  const anchor = { ...op, count, vertexCount: count };
+  host.draw(anchor);
+  expect(host.drawRangeRepeat(anchor, first, 3, dirty ? new Uint8Array(16).fill(1) : undefined)).toBe(true);
+  if (extra) expect(host.drawRangeRepeat(anchor, extra, 3)).toBe(true);
+  if (dirty) expect(pass.draw.mock.invocationCallOrder[0]).toBeLessThan(pass.setBindGroup.mock.invocationCallOrder.at(-1)!);
+  host.orderedDrawBarrier();
+  expect(pass.draw.mock.calls).toEqual(expected);
+});
+
+it.each([false, true])('reuses run groups and uploads one aligned storage page when both is %s', async both => {
+  const ready = deferred<string>();
+  const { host, device } = fixture(true, undefined, { mode: 'ready', twoStage: both, cutoff: 2, bindingBytes: 32,
+    pipeline: (status, mode) => { if ((mode === 'both') === both) ready.resolve(status); } });
+  const op = both ? pairedOperation() : { ...operation(), program: certified(0), attributes: [attribute()] };
+  host.draw(op);
+  host.draw(both ? { ...op, fragmentUniforms: new Uint8Array(16).fill(1) } : op);
+  expect(await ready.promise).toBe('ready');
+  host.flush();
+  const audit = () => {
+    const before = host.stats.fusedDraws;
+    for (let row = 0; row < 5; row++) host.draw({ ...op, vertexUniforms: new Uint8Array(16).fill(row),
+      fragmentUniforms: both ? new Uint8Array(16).fill(row) : op.fragmentUniforms });
+    host.flush();
+    expect(host.stats.fusedDraws - before).toBe(4);
+  };
+  audit();
+  device.createBindGroup.mockClear();
+  device.queue.writeBuffer.mockClear();
+  audit();
+  expect(device.createBindGroup).not.toHaveBeenCalled();
+  expect(device.queue.writeBuffer.mock.calls.filter(([buffer]) =>
+    host['runStorage']['outstanding'].has(buffer as GPUBuffer))).toHaveLength(1);
+});
+
+it('emits a queued triangle prefix before a new primitive mode or a clear', () => {
+  const { host, pass } = fixture();
+  const op = { ...operation(), attributes: [attribute()] };
+  host.draw(op);
+  host.draw({ ...op, first: 3, count: 6, vertexCount: 9 });
+  host.flush();
+  pass.draw.mockClear();
+  host.draw(op);
+  expect(host.drawRangeRepeat(op, 3, 3)).toBe(true);
+  host.draw({ ...op, mode: GL.LINES, first: 6, count: 2, vertexCount: 8 });
+  expect(pass.draw.mock.calls).toEqual([[6, 1, 0, 0], [2, 1, 6]]);
+  pass.draw.mockClear();
+  host.draw(op);
+  expect(host.drawRangeRepeat(op, 3, 3)).toBe(true);
+  host.clear(op.target, op.state, GL.COLOR_BUFFER_BIT, [0, 0, 0, 1], 1);
+  expect(pass.draw.mock.calls).toEqual([[6, 1, 0, 0], [3]]);
 });

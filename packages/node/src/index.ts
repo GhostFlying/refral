@@ -19,29 +19,26 @@ import { BatchOp, createNativeBatch } from './batch.ts';
 export const NODE_DAWN_ROUTE = 'node-rust-dawn';
 export { angleBackendForRoute, createAngleContext, parseVerificationRoutes, verificationRoutes } from './angle.ts';
 export type { AngleBackend, AngleContext, AngleContextOptions, AngleEnvironment, VerificationRoute } from './angle.ts';
-export type RunPolicy = 'auto' | 'ordinary' | 'pending' | 'rejected' | 'ready' | 'two-stage';
+export type RunPolicy = 'auto' | 'ordinary' | 'pending' | 'rejected' | 'ready' | 'two-stage' | 'auto-two-stage';
 
 const normalizedOperations = [
   'texParameteri', 'generateMipmap', 'pixelStorei',
-  'blendFuncSeparate', 'blendEquation', 'blendEquationSeparate', 'blendColor',
-  'depthRange',
   'getParameter', 'getActiveAttrib', 'getActiveUniform', 'getShaderInfoLog', 'getProgramInfoLog',
   'getShaderPrecisionFormat', 'lineWidth',
   'createVertexArrayOES', 'deleteVertexArrayOES', 'isVertexArrayOES',
   'vertexAttrib1f', 'vertexAttrib2f', 'vertexAttrib3f', 'vertexAttrib4f',
   'vertexAttrib1fv', 'vertexAttrib2fv', 'vertexAttrib3fv', 'vertexAttrib4fv',
-  'createFramebuffer', 'bindFramebuffer', 'framebufferTexture2D', 'framebufferRenderbuffer',
+  'createFramebuffer', 'framebufferTexture2D', 'framebufferRenderbuffer',
   'checkFramebufferStatus', 'deleteFramebuffer', 'isFramebuffer', 'getFramebufferAttachmentParameter',
   'createRenderbuffer', 'bindRenderbuffer', 'renderbufferStorage', 'deleteRenderbuffer', 'isRenderbuffer',
   'getRenderbufferParameter', 'copyTexImage2D', 'copyTexSubImage2D',
-  'clearColor', 'clearDepth', 'clearStencil', 'isEnabled',
-  'stencilMask', 'stencilMaskSeparate', 'stencilFunc', 'stencilFuncSeparate', 'stencilOp', 'stencilOpSeparate',
+  'isEnabled', 'stencilMaskSeparate', 'stencilFunc', 'stencilFuncSeparate', 'stencilOp', 'stencilOpSeparate',
   'bindAttribLocation', 'createProgram', 'createShader', 'attachShader', 'detachShader', 'deleteShader',
   'deleteProgram', 'isShader', 'isProgram', 'getShaderSource', 'getShaderParameter', 'getProgramParameter',
   'getAttachedShaders', 'getAttribLocation', 'getUniformLocation', 'getUniform', 'validateProgram',
   'createTexture', 'deleteTexture', 'isTexture', 'getTexParameter', 'texParameterf', 'hint',
-  'sampleCoverage', 'polygonOffset', 'polygonOffsetClampEXT', 'compressedTexImage2D', 'compressedTexSubImage2D', 'vertexAttribPointer',
-  'getVertexAttrib', 'getVertexAttribOffset', 'enableVertexAttribArray', 'disableVertexAttribArray', 'uniform2f',
+  'sampleCoverage', 'polygonOffsetClampEXT', 'compressedTexImage2D', 'compressedTexSubImage2D',
+  'getVertexAttrib', 'getVertexAttribOffset', 'uniform2f',
   'uniform4f', 'uniform2i', 'uniform3i', 'uniform4i', 'uniform1fv', 'uniform2fv',
   'uniform1iv', 'uniform2iv', 'uniform3iv', 'uniform4iv', 'uniformMatrix2fv',
 ] as const;
@@ -177,7 +174,7 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
     [GL.MAX_RENDERBUFFER_SIZE, maxTextureDimension2D],
   ]);
   const policy = options.runPolicy ?? 'auto';
-  if (!['auto', 'ordinary', 'pending', 'rejected', 'ready', 'two-stage'].includes(policy))
+  if (!['auto', 'ordinary', 'pending', 'rejected', 'ready', 'two-stage', 'auto-two-stage'].includes(policy))
     throw new RangeError('Invalid native draw-run policy.');
   let poll: ReturnType<typeof setInterval> | undefined;
   let replaceDevice = false;
@@ -276,8 +273,12 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
           } else {
             const { artifactId, result } = registry.link(vertex, fragment, new Map(bindings));
             const supported = result.success;
-            const both = supported && policy === 'two-stage' ? result.buildTwoStageRunVariant?.(result) : null;
-            const run = supported && policy !== 'two-stage' ? result.buildVertexRunVariant?.(result) : both?.vertex;
+            const both = supported && (policy === 'two-stage' ||
+              (policy === 'auto-two-stage' && result.vertexUniformBufferSize > 0 &&
+                result.fragmentUniformBufferSize > 0 &&
+                !/textureSample(?:Bias|Compare)?\(|dpdx|dpdy|fwidth/.test(result.fragmentWGSL)))
+              ? result.buildTwoStageRunVariant?.(result) : null;
+            const run = supported && policy !== 'two-stage' ? result.buildVertexRunVariant?.(result) : null;
             batch.drain();
             if (!native.commit(true, program, request, artifactId, supported, result.log, result, run, both) || !supported)
               registry.release([artifactId]);
@@ -383,6 +384,7 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
         },
         invoke(op, args) {
           if (op === 'commandBatchStatsForTesting') return null;
+          if (batch.state(op, args)) return;
           batch.drain();
           if (op === 'compileShader' || op === 'linkProgram') { linkOrCompile(op, args); return; }
           if (op === 'getTranslatedShaderSource') {

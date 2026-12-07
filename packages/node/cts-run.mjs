@@ -232,7 +232,7 @@ async function runFile({ origin, rootPath, timeoutMs, url, counting, index }, fa
 }
 
 if (!isMainThread) {
-  const factory = await prepareNodeContextFactory();
+  const factory = await prepareNodeContextFactory({ runPolicy: workerData.runPolicy });
   parentPort.on('message', async work => {
     try { parentPort.postMessage(await runFile({ ...workerData, ...work }, factory)); }
     catch (error) { parentPort.postMessage({ fatal: error.stack }); }
@@ -242,9 +242,12 @@ if (!isMainThread) {
     output: { type: 'string', default: 'artifacts/node-dawn/task-179/cts' },
     include: { type: 'string' }, 'timeout-ms': { type: 'string', default: '5000' },
     'hard-timeout-ms': { type: 'string', default: '60000' }, baseline: { type: 'string' },
+    'run-policy': { type: 'string', default: 'auto' },
     'allow-nonpass': { type: 'boolean', default: false },
   } });
   const output = resolve(values.output);
+  const runPolicy = values['run-policy'];
+  assert(['auto', 'ordinary', 'auto-two-stage', 'two-stage'].includes(runPolicy), 'Invalid --run-policy');
   await mkdir(output, { recursive: true });
   await mkdir(resolve(output, 'logs'), { recursive: true });
   const { sourceRoot, testRoot, revision: installed } = JSON.parse(await readFile('artifacts/conformance/sources.json', 'utf8'));
@@ -258,7 +261,7 @@ if (!isMainThread) {
   const { server, origin, rootPath } = await serve(resolve(sourceRoot, testRoot));
   let worker;
   function makeWorker() {
-    return new Worker(new URL(import.meta.url), { workerData: { origin, rootPath, timeoutMs }, stdout: true, stderr: true });
+    return new Worker(new URL(import.meta.url), { workerData: { origin, rootPath, timeoutMs, runPolicy }, stdout: true, stderr: true });
   }
   const rows = [];
   const progress = resolve(output, 'results.jsonl');
@@ -314,7 +317,7 @@ if (!isMainThread) {
     const write = (name, data) => writeFile(resolve(output, name), JSON.stringify(data, null, 2) + '\n');
     const configuration = {
       revision, version, hashes, backend, node: process.version, v8: process.versions.v8,
-      platform: process.platform, arch: process.arch, timeoutMs, hardTimeoutMs,
+      platform: process.platform, arch: process.arch, timeoutMs, hardTimeoutMs, runPolicy,
       runtimeRevision: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
     };
     const totals = Object.fromEntries(statuses.map(status => [status, rows.filter(row => row.status === status).length]));

@@ -88,3 +88,71 @@ it('keeps accepted VAO replies and does not replay a partial drain after a throw
   expect(lengths).toEqual([48, 24]);
   expect(acks).toEqual([true, false, false]);
 });
+
+it('preserves normalized hot state operands and FIFO across capacity and observation barriers', () => {
+  const framebuffer = { kind: 'framebuffer', contextId: 19, slot: 8, generation: 17 } as const;
+  const work: [string, ...unknown[]][] = [
+    ['bindFramebuffer', 0x8d40, framebuffer],
+    ['clearColor', -0, Math.fround(1 / 3), Infinity, 1],
+    ['clearDepth', Math.fround(1 / 7)],
+    ['clearStencil', -257],
+    ['stencilMask', 0xfabc_0000],
+    ['vertexAttribPointer', 0xffff_ffff, -4, 0x1406, true, -12, -(2 ** 48 + 3)],
+    ['enableVertexAttribArray', 7],
+    ['disableVertexAttribArray', 4],
+    ['blendEquation', 0x8006],
+    ['blendFuncSeparate', 1, 0, 0x302, 0x303],
+    ['blendEquationSeparate', 0x800a, 0x800b],
+    ['depthRange', Math.fround(1 / 3), 1],
+    ['polygonOffset', -Infinity, -0],
+    ['blendColor', 1, -0, NaN, Math.fround(1 / 7)],
+    ['bindFramebuffer', 0x8d40, null],
+  ];
+  const wire: Record<number, [string, number, string]> = {
+    26: ['vertexAttribPointer', 32, 'uiubid'],
+    27: ['enableVertexAttribArray', 8, 'u'], 28: ['disableVertexAttribArray', 8, 'u'],
+    30: ['blendEquation', 8, 'u'], 31: ['blendFuncSeparate', 24, 'uuuu'],
+    32: ['blendEquationSeparate', 16, 'uu'], 33: ['clearColor', 24, 'ffff'],
+    34: ['clearDepth', 8, 'f'], 35: ['clearStencil', 8, 'i'], 36: ['stencilMask', 8, 'u'],
+    37: ['polygonOffset', 16, 'ff'], 38: ['depthRange', 16, 'ff'], 39: ['blendColor', 24, 'ffff'],
+  };
+  let buffer!: ArrayBuffer;
+  const decoded: unknown[][] = [];
+  const batch = createNativeBatch({
+    setBatchBuffer(slab) { buffer = slab; },
+    drainBatch(bytes) {
+      const v = new DataView(buffer, 0, bytes);
+      for (let i = 0; i < bytes;) {
+        expect(i % 8).toBe(0);
+        const op = v.getUint32(i, true);
+        if (op === 29) {
+          const contextId = v.getUint32(i + 4, true);
+          decoded.push(['bindFramebuffer', v.getUint32(i + 16, true), contextId ? {
+            kind: 'framebuffer', contextId, slot: v.getUint32(i + 8, true), generation: v.getUint32(i + 12, true),
+          } : null]);
+          i += 24;
+          continue;
+        }
+        const [name, size, signature] = wire[op]!;
+        let p = i + 4;
+        const args = Array.from(signature, field => {
+          const at = p;
+          p += field === 'd' ? 8 : 4;
+          if (field === 'd') return v.getFloat64(at, true);
+          if (field === 'f') return v.getFloat32(at, true);
+          if (field === 'i') return v.getInt32(at, true);
+          if (field === 'b') return v.getUint32(at, true) === 1;
+          return v.getUint32(at, true);
+        });
+        decoded.push([name, ...args]);
+        i += size;
+      }
+    },
+  }, () => {}, true, 88);
+  for (const [name, ...args] of work) expect(batch.state(name, args)).toBe(true);
+  expect(batch.state('checkFramebufferStatus', [0x8d40])).toBe(false);
+  expect(decoded.length).toBeLessThan(work.length);
+  batch.drain();
+  expect(decoded).toEqual(work);
+  expect(batch.stats()).toMatchObject({ batch_commands: work.length, batch_fallbacks: 0 });
+});

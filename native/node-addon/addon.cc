@@ -952,7 +952,11 @@ void Commit(const Call& args) {
         exec.run_stride = Uint(Get(i, args[7], "stride"));
       }
       if (!args[8]->IsNullOrUndefined()) {
+        const auto vertex = Get(i, args[8], "vertex");
         const auto fragment = Get(i, args[8], "fragment");
+        exec.both_vertex = Utf8(i, Get(i, vertex, "wgsl"));
+        exec.both_vertex_entry = Utf8(i, Get(i, vertex, "entryPoint"));
+        exec.both_stride = Uint(Get(i, vertex, "stride"));
         exec.run_fragment = Utf8(i, Get(i, fragment, "wgsl"));
         exec.run_fragment_entry = Utf8(i, Get(i, fragment, "entryPoint"));
         exec.run_f_stride = Uint(Get(i, fragment, "stride"));
@@ -1115,7 +1119,8 @@ void Create(const Call& args) {
         config.buffer_limit > env.device->limits().maxBufferSize)
       throw std::invalid_argument("native context exceeds Dawn limits");
     auto p = Utf8(i, Get(i, o, "policy"));
-    const auto policy = p == "ordinary"    ? RunPolicy::kOrdinary
+    const auto policy = p == "auto-two-stage" ? RunPolicy::kAutoTwoStage
+                        : p == "ordinary"    ? RunPolicy::kOrdinary
                         : p == "two-stage" ? RunPolicy::kTwoStage
                         : p == "pending"   ? RunPolicy::kPending
                         : p == "rejected"  ? RunPolicy::kRejected

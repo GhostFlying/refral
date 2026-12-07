@@ -16,7 +16,8 @@ enum class RunPolicy {
   kPending,
   kRejected,
   kReady,
-  kTwoStage
+  kTwoStage,
+  kAutoTwoStage
 };
 
 struct SampledElement {
@@ -25,9 +26,9 @@ struct SampledElement {
 
 struct Executable {
   std::string vertex, fragment, vertex_entry, fragment_entry, run, run_entry;
-  std::string run_fragment, run_fragment_entry;
+  std::string both_vertex, both_vertex_entry, run_fragment, run_fragment_entry;
   uint32_t v_bytes = 0, f_bytes = 0, driver_bytes = 0, run_stride = 0;
-  uint32_t run_f_stride = 0, run_locations = 0, run_variables = 0;
+  uint32_t both_stride = 0, run_f_stride = 0, run_locations = 0, run_variables = 0;
   std::vector<SampledElement> sampled;
 };
 
@@ -47,6 +48,7 @@ struct Executable {
   X(index_binds)                              \
   X(slot0_binds)                              \
   X(slot1_binds)                              \
+  X(slot3_binds)                              \
   X(driver_binds)                             \
   X(passes)                                   \
   X(offscreen_passes)                         \

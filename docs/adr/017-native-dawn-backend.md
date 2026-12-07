@@ -189,3 +189,17 @@ without submitting or waiting for GPU work. The facade drains before every
 direct native call and before changing the default target. The executor
 vtable layout and browser Wasm protocol are unchanged. See
 [Task 184](../tasks/184-native-command-batch.md) for the wire and evidence.
+
+## Task 185 stage-local native uniforms
+
+The native host can move the pinned ANGLE fragment uniform declaration
+to slot 3 while leaving it in uniform address space. Its ordinary and
+V-only pipelines then share a fragment layout separate from slot 0.
+Unrecognized shader output keeps the combined layout. The certified
+two-stage executable still uses two storage bindings in slot 0. The
+Node FIFO adds state records without changing the executor layout.
+
+Default `auto` remains V-only. `auto-two-stage` opts into requesting
+the certified two-stage pipeline after observing a compatible changing
+fragment row. [Task 185](../tasks/185-batch-split-vf-auto.md) records the
+timing guard, correctness checks and decision.

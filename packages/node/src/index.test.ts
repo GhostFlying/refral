@@ -50,6 +50,7 @@ function recordingBinding() {
               case BatchOp.DrawElements: native.drawElements(u(4), s(8), u(12), d(16)); p += 24; break;
               case BatchOp.BindBuffer: native.bindBuffer(u(16), u(4) ? { kind: 'buffer', contextId: u(4), slot: u(8), generation: u(12) } : null); p += 24; break;
               case BatchOp.BindTexture: native.bindTexture(u(16), u(4) ? { kind: 'texture', contextId: u(4), slot: u(8), generation: u(12) } : null); p += 24; break;
+              case BatchOp.BindFramebuffer: native.invoke('bindFramebuffer', [u(16), u(4) ? { kind: 'framebuffer', contextId: u(4), slot: u(8), generation: u(12) } : null]); p += 24; break;
               case BatchOp.Clear: native.clear(u(4)); p += 8; break;
               case BatchOp.UseProgram: native.useProgram(u(4) ? { kind: 'program', contextId: u(4), slot: u(8), generation: u(12) } : null); p += 16; break;
               default: throw new Error(`Unexpected mock batch opcode ${u(0)}`);

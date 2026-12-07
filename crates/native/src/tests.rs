@@ -1609,7 +1609,7 @@ fn rejected_finish_fence_and_readback_loss_are_observable_once() {
 
 #[test]
 fn version_layout_negotiation_is_portable() {
-    assert_eq!(rf_native_abi_version(), 7);
+    assert_eq!(rf_native_abi_version(), 8);
     let count = unsafe { rf_native_layout(std::ptr::null_mut(), 0) };
     let mut layout = vec![0; count];
     assert_eq!(
@@ -2040,6 +2040,46 @@ fn fifo_handle(h: RfHandle) -> [u32; 3] {
 fn fifo_double(n: f64) -> [u32; 2] {
     let bits = n.to_bits();
     [bits as u32, (bits >> 32) as u32]
+}
+
+#[test]
+fn native_batch_compact_uniform1f_preserves_value_and_rejects_foreign_owner() {
+    let local = Harness::new(19);
+    let peer = Harness::new(20);
+    let (program, location) = local.scalar_program(1);
+    let (_, foreign) = peer.scalar_program(1);
+    assert_eq!(location.handle.slot, foreign.handle.slot);
+    assert_eq!(location.handle.generation, foreign.handle.generation);
+
+    let mut wire = Vec::new();
+    fifo_record(
+        &mut wire,
+        40,
+        [
+            location.handle.slot,
+            location.handle.generation,
+            (-0.0f32).to_bits(),
+        ],
+    );
+    assert_eq!(wire.len(), 16);
+    fifo_record(
+        &mut wire,
+        1,
+        fifo_handle(foreign.handle)
+            .into_iter()
+            .chain(fifo_double(1.)),
+    );
+    fifo_record(&mut wire, 40, [0, 0, f32::NAN.to_bits()]);
+    assert_eq!(local.drain(&mut wire), OK);
+    assert_eq!(local.error(), INVALID_OPERATION);
+    assert_eq!(local.error(), NO_ERROR);
+    assert_eq!(
+        local
+            .op("getUniform", &[program, location])
+            .number
+            .to_bits(),
+        (-0.0f64).to_bits()
+    );
 }
 
 impl Harness {

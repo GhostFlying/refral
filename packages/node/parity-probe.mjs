@@ -209,6 +209,17 @@ try {
   assert.equal(other.isBuffer(vbo), false);
   other.bindBuffer(other.ARRAY_BUFFER, vbo);
   error(other, other.INVALID_OPERATION);
+  const { program, color, vs, fs } = rgbaProgram(other);
+  other.uniform4fv(color, Float32Array.of(1, 0, 0, 1));
+  gl.uniform1f(color, Infinity);
+  error(gl, gl.INVALID_OPERATION);
+  assert.deepEqual(Array.from(other.getUniform(program, color)), [1, 0, 0, 1]);
+  other.useProgram(null);
+  other.deleteProgram(program);
+  other.deleteShader(vs);
+  other.deleteShader(fs);
+  error(other);
+  result.phases.push({ name: 'foreign uniform1f owner rejected', pass: true });
   const vertices = new Float32Array([-1, -1, 3, -1, -1, 3]);
   gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
   gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);

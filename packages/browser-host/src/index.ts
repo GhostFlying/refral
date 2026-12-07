@@ -1753,6 +1753,19 @@ export class BrowserHost implements SemanticHost {
     this.runGeneration++;
   }
 
+  private backOffOnRunMiss(): boolean {
+    if (this.runBackoff || ++this.runMisses < runMissLimit) return false;
+    this.runMisses = 0;
+    this.runBackoff = this.nextRunBackoff;
+    this.nextRunBackoff = Math.min(maxRunBackoff, this.nextRunBackoff * 2);
+    return true;
+  }
+
+  private resetRunMisses(): void {
+    this.runMisses = 0;
+    this.nextRunBackoff = initialRunBackoff;
+  }
+
   private flushDrawRun(reason: string): void {
     const run = this.pendingRun;
     this.pendingRun = undefined;
@@ -1761,6 +1774,10 @@ export class BrowserHost implements SemanticHost {
     const { seed, variant, data, count, fragmentStart } = run;
     const { operation, target, pass, bindings } = seed;
     const fragment = operation.program.fragmentUniformBufferSize ? operation.fragmentUniforms : null;
+    if (variant.fragmentStride && this.runPolicy === 'auto-two-stage') {
+      if (count < this.runCutoff) this.backOffOnRunMiss();
+      else this.resetRunMisses();
+    }
     if (count >= this.runCutoff) {
       if (this.emitDrawRun(seed, variant, data, 0, count, fragmentStart)) return;
       this.runFallback('storage');
@@ -1895,8 +1912,7 @@ export class BrowserHost implements SemanticHost {
   }
 
   drawRun(operation: DrawOperation, extraRows: Uint8Array, stride: number, extraCount: number): void {
-    if ((this.runPolicy === 'two-stage' || this.runPolicy === 'auto-two-stage') &&
-        this.canTryTwoStage(operation)) {
+    if (this.admitsTwoStage(this.runWindow && !this.runBackoff) && this.canTryTwoStage(operation)) {
       // A V-only transport slab also contains valid sequential draws. Keep
       // any existing V+F streak in order across the transport boundary.
       this.draw(operation);
@@ -2008,6 +2024,10 @@ export class BrowserHost implements SemanticHost {
     return allowsFragmentDrawRuns(program.fragmentUsesImplicitGradients, this.allowImplicitGradientDrawRuns);
   }
 
+  private admitsTwoStage(inWindow: boolean): boolean {
+    return this.runPolicy === 'two-stage' || (this.runPolicy === 'auto-two-stage' && inWindow);
+  }
+
   private canTryTwoStage({ program, state }: DrawOperation): boolean {
     return this.allowsFragmentDrawRuns(program) && !!program.buildTwoStageRunVariant &&
       program.fragmentUniformBufferSize > 0 && !state.blend && !state.stencilTest;
@@ -2026,10 +2046,10 @@ export class BrowserHost implements SemanticHost {
       return;
     }
     const target = this.resolveTarget(operation.target);
-    const vertex = this.runWindow && !this.runBackoff && this.runPolicy !== 'two-stage';
+    const inWindow = this.runWindow && !this.runBackoff;
+    const vertex = inWindow && this.runPolicy !== 'two-stage';
+    const both = this.admitsTwoStage(inWindow) && this.canTryTwoStage(operation);
     if (this.runBackoff) this.runBackoff--;
-    const both = (this.runPolicy === 'two-stage' || this.runPolicy === 'auto-two-stage') &&
-      this.canTryTwoStage(operation);
     if (!vertex && !both && !this.runSeed) {
       this.encodeSingleDraw(operation, target);
       return;
@@ -2049,8 +2069,8 @@ export class BrowserHost implements SemanticHost {
     const mode = structural ? selectRunMode(this.runPolicy, vEligible, both,
       !seed.twoStage && sameFragment(seed.operation, operation)) : undefined;
     if (structural && !mode && both) {
-      // Guarded V+F can observe a later change even before the V-only window
-      // opens. Equal F does not request an optional pipeline.
+      // Within an admitted window, equal F does not request a V+F pipeline.
+      // Keep the seed to detect a subsequent change.
       this.encodeSingleDraw(operation, target);
       return;
     }
@@ -2061,8 +2081,7 @@ export class BrowserHost implements SemanticHost {
         this.flushDrawRun('capacity');
         seed.twoStage = true;
       }
-      this.runMisses = 0;
-      this.nextRunBackoff = initialRunBackoff;
+      if (mode === 'vertex') this.resetRunMisses();
       // Batch reference objects are scoped to one Rust reply. Re-anchor only
       // after a complete equivalence proof so following rows get identity hits.
       if (seed.operation.target !== operation.target) seed.operation.target = operation.target;
@@ -2092,12 +2111,10 @@ export class BrowserHost implements SemanticHost {
       this.encodeSingleDraw(operation, target);
     } else {
       if (seed) {
+        const endedBoth = this.pendingRun?.variant.fragmentStride;
         this.flushDrawRun('mismatch');
-        if (vEligible && eligible && ++this.runMisses === runMissLimit) {
-          this.runMisses = 0;
-          this.runBackoff = this.nextRunBackoff;
-          this.nextRunBackoff = Math.min(maxRunBackoff, this.nextRunBackoff * 2);
-          this.encodeSingleDraw(operation, target, both);
+        if (this.runBackoff || (!endedBoth && vEligible && eligible && this.backOffOnRunMiss())) {
+          this.encodeSingleDraw(operation, target, this.runPolicy === 'two-stage' && eligible);
           return;
         }
       }

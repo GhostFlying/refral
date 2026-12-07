@@ -2,9 +2,9 @@
 //! Only the VAO acknowledgement word is written back to the caller.
 use super::*;
 
-const SIZES: [usize; 40] = [
+const SIZES: [usize; 41] = [
     0, 24, 24, 40, 32, 32, 56, 88, 16, 24, 24, 24, 24, 16, 8, 8, 8, 8, 8, 8, 16, 8, 8, 24, 24, 8,
-    32, 8, 8, 24, 8, 24, 16, 24, 8, 8, 8, 16, 16, 24,
+    32, 8, 8, 24, 8, 24, 16, 24, 8, 8, 8, 16, 16, 24, 16,
 ];
 
 struct Record<'a>(&'a [u8]);
@@ -221,6 +221,22 @@ fn execute(ctx: &mut RfContext, op: u8, bytes: &mut [u8]) -> u32 {
             },
             &[r.float(4), r.float(8)],
         ),
+        40 => {
+            let (slot, generation) = (r.u32(4), r.u32(8));
+            let location = (slot | generation != 0).then_some(ObjectHandle {
+                kind: ObjectKind::UniformLocation,
+                context_id: ctx.core.context_id(),
+                slot,
+                generation,
+            });
+            ctx.core.set_uniform_typed(
+                location,
+                UniformSetter::Float(UniformWidth::One),
+                false,
+                UniformInput::Scalar([f32::from_bits(r.u32(12)).into(), 0., 0., 0.]),
+            );
+            OK
+        }
         _ => unreachable!(),
     }
 }

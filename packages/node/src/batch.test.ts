@@ -9,7 +9,7 @@ it('encodes aligned little-endian normalized operands and snapshots typed views'
   const batch = createNativeBatch({
     setBatchBuffer(buffer) { storage = buffer; },
     drainBatch(n) { bytes.push(new Uint8Array(storage.slice(0, n))); },
-  }, () => {}, true);
+  }, location.contextId, () => {}, true);
   const data = Float32Array.from({ length: 19 }, (_, i) => i - 1);
   const vector = data.subarray(2, 5);
   const matrix = data.subarray(2, 18);
@@ -17,8 +17,8 @@ it('encodes aligned little-endian normalized operands and snapshots typed views'
   batch.uniform1f(location, -0);
   batch.uniform1i(null, -29);
   batch.uniform3f(location, Infinity, 1 / 3, NaN);
-  expect(batch.vector(BatchOp.Uniform3fv, location, vector)).toBe(true);
-  expect(batch.vector(BatchOp.Uniform4fv, location, data.subarray(1, 5))).toBe(true);
+  batch.fixedVector(BatchOp.Uniform3fv, location, vector);
+  batch.fixedVector(BatchOp.Uniform4fv, location, data.subarray(1, 5));
   expect(batch.vector(BatchOp.Matrix3fv, location, data.subarray(2, 11), true)).toBe(true);
   expect(batch.vector(BatchOp.Matrix4fv, location, matrix)).toBe(true);
   expect(batch.vector(BatchOp.Uniform3fv, location, data)).toBe(false);
@@ -32,16 +32,16 @@ it('encodes aligned little-endian normalized operands and snapshots typed views'
   const s = (i: number) => view.getInt32(i, true);
   const d = (i: number) => view.getFloat64(i, true);
   const f = (p: number, n: number) => Array.from({ length: n }, (_, i) => view.getFloat32(p + i * 4, true));
-  expect([u(0), u(4), u(8), u(12), d(16)]).toEqual([1, 19, 73, 2, -0]);
-  expect([u(24), u(28), u(32), u(36), s(40)]).toEqual([2, 0, 0, 0, -29]);
-  expect([u(48), d(64), d(72), d(80)]).toEqual([3, Infinity, 1 / 3, NaN]);
-  expect([u(88), ...f(104, 3)]).toEqual([4, 1, 2, 3]);
-  expect([u(120), ...f(136, 4)]).toEqual([5, 0, 1, 2, 3]);
-  expect([u(152), u(168), ...f(172, 9)]).toEqual([6, 1, ...Array.from({ length: 9 }, (_, i) => i + 1)]);
-  expect([u(208), u(224), ...f(228, 16)]).toEqual([7, 0, ...Array.from({ length: 16 }, (_, i) => i + 1)]);
-  expect([u(296), u(300), s(304), s(308)]).toEqual([8, 4, -3, 5]);
-  expect([u(312), u(316), s(320), u(324), d(328)]).toEqual([9, 4, -7, 0x1403, 2 ** 48 + 3]);
-  expect(batch.stats()).toEqual({ batch_commands: 9, batch_drains: 1, batch_bytes: 336, batch_fallbacks: 0 });
+  expect([u(0), u(4), u(8), view.getFloat32(12, true)]).toEqual([40, 73, 2, -0]);
+  expect([u(16), u(20), u(24), u(28), s(32)]).toEqual([2, 0, 0, 0, -29]);
+  expect([u(40), d(56), d(64), d(72)]).toEqual([3, Infinity, 1 / 3, NaN]);
+  expect([u(80), ...f(96, 3)]).toEqual([4, 1, 2, 3]);
+  expect([u(112), ...f(128, 4)]).toEqual([5, 0, 1, 2, 3]);
+  expect([u(144), u(160), ...f(164, 9)]).toEqual([6, 1, ...Array.from({ length: 9 }, (_, i) => i + 1)]);
+  expect([u(200), u(216), ...f(220, 16)]).toEqual([7, 0, ...Array.from({ length: 16 }, (_, i) => i + 1)]);
+  expect([u(288), u(292), s(296), s(300)]).toEqual([8, 4, -3, 5]);
+  expect([u(304), u(308), s(312), u(316), d(320)]).toEqual([9, 4, -7, 0x1403, 2 ** 48 + 3]);
+  expect(batch.stats()).toEqual({ batch_commands: 9, batch_drains: 1, batch_bytes: 328, batch_fallbacks: 0 });
 });
 
 it('drains full slabs in FIFO order without reallocating and releases after the consuming drain', () => {
@@ -50,7 +50,7 @@ it('drains full slabs in FIFO order without reallocating and releases after the 
   const batch = createNativeBatch({
     setBatchBuffer(buffer) { slab = new Uint32Array(buffer); calls.push('bind'); },
     drainBatch(n) { calls.push([n, slab[0], slab[1], slab[n / 4 - 1]]); },
-  }, () => calls.push('release'), true, 88);
+  }, location.contextId, () => calls.push('release'), true, 88);
   for (let i = 1; i <= 11; i++) batch.word(BatchOp.Clear, i);
   expect(calls).toEqual(['bind']);
   batch.useProgram(null);
@@ -76,7 +76,7 @@ it('keeps accepted VAO replies and does not replay a partial drain after a throw
         throw new Error('Native command failure');
       }
     },
-  }, () => {}, true, 88);
+  }, location.contextId, () => {}, true, 88);
   const ack = (accepted: boolean) => acks.push(accepted);
   batch.bindVertexArray(null, ack);
   batch.bindVertexArray(null, ack);
@@ -148,11 +148,52 @@ it('preserves normalized hot state operands and FIFO across capacity and observa
         i += size;
       }
     },
-  }, () => {}, true, 88);
+  }, location.contextId, () => {}, true, 88);
   for (const [name, ...args] of work) expect(batch.state(name, args)).toBe(true);
   expect(batch.state('checkFramebufferStatus', [0x8d40])).toBe(false);
   expect(decoded.length).toBeLessThan(work.length);
   batch.drain();
   expect(decoded).toEqual(work);
   expect(batch.stats()).toMatchObject({ batch_commands: work.length, batch_fallbacks: 0 });
+});
+
+
+it('keeps a foreign uniform1f owner on the full-width FIFO path', () => {
+  let slab!: ArrayBuffer;
+  const seen: number[][] = [];
+  const batch = createNativeBatch({
+    setBatchBuffer(value) { slab = value; },
+    drainBatch(length) {
+      const view = new DataView(slab, 0, length);
+      expect(length).toBe(56);
+      const u = (at: number) => view.getUint32(at, true);
+      seen.push([u(0), u(4), u(8), view.getFloat32(12, true)]);
+      seen.push([u(16), u(20), u(24), u(28), view.getFloat64(32, true)]);
+      seen.push([u(40), u(44), u(48), view.getFloat32(52, true)]);
+    },
+  }, location.contextId, () => {}, true);
+  batch.uniform1f(location, Math.fround(1 / 3));
+  batch.uniform1f({ ...location, contextId: 20 }, Infinity);
+  batch.uniform1f(null, NaN);
+  batch.drain();
+  // Rust sees owner 20 even though slot and generation can alias local ones.
+  expect(seen).toEqual([[40, 73, 2, Math.fround(1 / 3)], [1, 20, 73, 2, Infinity], [40, 0, 0, NaN]]);
+  expect(batch.stats()).toMatchObject({ batch_bytes: 56, batch_commands: 3 });
+});
+
+it('consumes borrowed vector words before a capacity drain', () => {
+  let slab!: Float32Array;
+  const values = new Float32Array([1, -0, 3, 4]);
+  const drained: number[][] = [];
+  const batch = createNativeBatch({
+    setBatchBuffer(value) { slab = new Float32Array(value); },
+    drainBatch(n) {
+      if (n === 88) values.fill(99);
+      else drained.push(Array.from(slab.subarray(4, 8)));
+    },
+  }, location.contextId, () => {}, false, 88);
+  for (let i = 0; i < 11; i++) batch.word(BatchOp.Clear, 0);
+  batch.fixedVector(BatchOp.Uniform4fv, location, values);
+  batch.drain();
+  expect(drained).toEqual([[1, -0, 3, 4]]);
 });

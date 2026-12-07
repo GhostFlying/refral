@@ -40,20 +40,30 @@ function float(value: unknown): number { return Math.fround(+(value as number));
 function integer(value: unknown): number { return +(value as number) | 0; }
 
 const fixedVec3Views = new WeakSet<object>();
+const fixedVec4Views = new WeakSet<object>();
 const isView = ArrayBuffer.isView;
 
-function isFixedVec3(value: unknown): value is Float32Array {
-  // Fixed attached views still have length 3. Detached ones cannot pass even on a cache hit.
-  if (fixedVec3Views.has(value as object)) return typedArrayLength.call(value) === 3;
+function isFixedFloatView(value: unknown, width: number, cache: WeakSet<object>): value is Float32Array {
+  // Detached views cannot pass even on a cache hit. Read internal slots, never
+  // shadowable properties, and borrow only fixed nonshared backing storage.
+  if (cache.has(value as object)) return typedArrayLength.call(value) === width;
   if (!resizable || !isView(value) || typedArrayTag.call(value) !== 'Float32Array'
-    || typedArrayLength.call(value) !== 3) return false;
+    || typedArrayLength.call(value) !== width) return false;
   try {
     if (resizable.call(typedArrayBuffer.call(value))) return false;
   } catch {
     return false; // The ArrayBuffer getter rejects shared backing storage.
   }
-  fixedVec3Views.add(value);
+  cache.add(value);
   return true;
+}
+
+function isFixedVec3(value: unknown): value is Float32Array {
+  return isFixedFloatView(value, 3, fixedVec3Views);
+}
+
+function isFixedVec4(value: unknown): value is Float32Array {
+  return isFixedFloatView(value, 4, fixedVec4Views);
 }
 
 function checkArity(name: string, length: number, minimum: number): void {
@@ -211,83 +221,100 @@ export function createProgramFacade(core: DrawingCore, interfaces = webglInterfa
   for (const name of ['enableVertexAttribArray', 'disableVertexAttribArray']) {
     method(name, 1, args => [toEnum(args[0])]);
   }
+  const submitUniform1f = core.uniform1f?.bind(core)
+    ?? ((loc: LogicalHandle | null, value: number) => core.invoke('uniform1f', [loc, value]));
+  const submitUniform1i = core.uniform1i?.bind(core)
+    ?? ((loc: LogicalHandle | null, value: number) => core.invoke('uniform1i', [loc, value]));
+  const submitUniform3f = core.uniform3f?.bind(core)
+    ?? ((loc: LogicalHandle | null, a: number, b: number, c: number) => core.invoke('uniform3f', [loc, a, b, c]));
+  const submitUniform4fvList = core.uniform4fv?.bind(core)
+    ?? ((loc: LogicalHandle | null, values: Float32Array) => core.invoke('uniform4fv', [loc, values]));
+  const submitUniformMatrix3fv = core.uniformMatrix3fv?.bind(core)
+    ?? ((loc: LogicalHandle | null, transpose: boolean, values: Float32Array) => core.invoke('uniformMatrix3fv', [loc, transpose, values]));
+  const submitUniformMatrix4fv = core.uniformMatrix4fv?.bind(core)
+    ?? ((loc: LogicalHandle | null, transpose: boolean, values: Float32Array) => core.invoke('uniformMatrix4fv', [loc, transpose, values]));
+  const submitUseProgram = core.useProgram?.bind(core)
+    ?? ((handle: LogicalHandle | null) => core.invoke('useProgram', [handle]));
+  const submitDrawArrays = core.drawArrays?.bind(core)
+    ?? ((m: number, f: number, n: number) => core.invoke('drawArrays', [m, f, n]));
+  const submitDrawElements = core.drawElements?.bind(core)
+    ?? ((m: number, n: number, t: number, o: number) => core.invoke('drawElements', [m, n, t, o]));
+  const submitViewport = core.viewport?.bind(core)
+    ?? ((a: number, b: number, w: number, h: number) => core.invoke('viewport', [a, b, w, h]));
+  const submitClear = core.clear?.bind(core)
+    ?? ((value: number) => core.invoke('clear', [value]));
+  const submitUniform3fvList = core.uniform3fvList?.bind(core)
+    ?? ((loc: LogicalHandle | null, values: Float32Array) => core.invoke('uniform3fv', [loc, values]));
+  function vectorSubmission(
+    fast: ((loc: LogicalHandle | null, values: Float32Array) => void) | undefined,
+    submitList: (loc: LogicalHandle | null, values: Float32Array) => unknown,
+    fixed: (input: unknown) => input is Float32Array,
+  ) {
+    const owned = (loc: LogicalHandle | null, input: unknown) => submitList(loc, list(input, false) as Float32Array);
+    return fast ? (loc: LogicalHandle | null, input: unknown) =>
+      fixed(input) ? fast(loc, input) : owned(loc, input) : owned;
+  }
+  const submitUniform3fv = vectorSubmission(core.uniform3fv?.bind(core), submitUniform3fvList, isFixedVec3);
+  const submitUniform4fv = vectorSubmission(core.uniform4fvFixed?.bind(core), submitUniform4fvList, isFixedVec4);
   const submission = {
     uniform1f(length, wrapper, x) {
       checkArity('uniform1f', length, 2);
       const loc = location(wrapper);
       const value = float(x);
-      if (core.uniform1f) core.uniform1f(loc, value);
-      else return core.invoke('uniform1f', [loc, value]);
+      return submitUniform1f(loc, value);
     },
     uniform1i(length, wrapper, x) {
       checkArity('uniform1i', length, 2);
       const loc = location(wrapper), value = integer(x);
-      if (core.uniform1i) core.uniform1i(loc, value);
-      else return core.invoke('uniform1i', [loc, value]);
+      return submitUniform1i(loc, value);
     },
     uniform3f(length, wrapper, x, y, z) {
       checkArity('uniform3f', length, 4);
       const loc = location(wrapper), a = float(x), b = float(y), c = float(z);
-      if (core.uniform3f) core.uniform3f(loc, a, b, c);
-      else return core.invoke('uniform3f', [loc, a, b, c]);
+      return submitUniform3f(loc, a, b, c);
     },
     uniform3fv(length, wrapper, x) {
       checkArity('uniform3fv', length, 2);
-      const loc = location(wrapper);
-      if (core.uniform3fv && isFixedVec3(x)) core.uniform3fv(loc, x);
-      else {
-        const values = list(x, false) as Float32Array;
-        if (core.uniform3fvList) core.uniform3fvList(loc, values);
-        else return core.invoke('uniform3fv', [loc, values]);
-      }
+      return submitUniform3fv(location(wrapper), x);
     },
     uniform4fv(length, wrapper, input) {
       checkArity('uniform4fv', length, 2);
-      const loc = location(wrapper), values = list(input, false) as Float32Array;
-      if (core.uniform4fv) core.uniform4fv(loc, values);
-      else return core.invoke('uniform4fv', [loc, values]);
+      return submitUniform4fv(location(wrapper), input);
     },
     uniformMatrix3fv(length, wrapper, inputTranspose, input) {
       checkArity('uniformMatrix3fv', length, 3);
       const loc = location(wrapper), transpose = Boolean(inputTranspose), values = list(input, false, true) as Float32Array;
-      if (core.uniformMatrix3fv) core.uniformMatrix3fv(loc, transpose, values);
-      else return core.invoke('uniformMatrix3fv', [loc, transpose, values]);
+      return submitUniformMatrix3fv(loc, transpose, values);
     },
     uniformMatrix4fv(length, wrapper, inputTranspose, input) {
       checkArity('uniformMatrix4fv', length, 3);
       const loc = location(wrapper), transpose = Boolean(inputTranspose), values = list(input, false, true) as Float32Array;
-      if (core.uniformMatrix4fv) core.uniformMatrix4fv(loc, transpose, values);
-      else return core.invoke('uniformMatrix4fv', [loc, transpose, values]);
+      return submitUniformMatrix4fv(loc, transpose, values);
     },
     useProgram(length, wrapper) {
       checkArity('useProgram', length, 1);
       const handle = program(wrapper, true);
-      if (core.useProgram) core.useProgram(handle);
-      else return core.invoke('useProgram', [handle]);
+      return submitUseProgram(handle);
     },
     drawArrays(length, mode, first, count) {
       checkArity('drawArrays', length, 3);
       const m = toEnum(mode), f = integer(first), n = integer(count);
-      if (core.drawArrays) core.drawArrays(m, f, n);
-      else return core.invoke('drawArrays', [m, f, n]);
+      return submitDrawArrays(m, f, n);
     },
     drawElements(length, mode, count, type, offset) {
       checkArity('drawElements', length, 4);
       const m = toEnum(mode), n = integer(count), t = toEnum(type), o = toSize(offset);
-      if (core.drawElements) core.drawElements(m, n, t, o);
-      else return core.invoke('drawElements', [m, n, t, o]);
+      return submitDrawElements(m, n, t, o);
     },
     viewport(length, x, y, width, height) {
       checkArity('viewport', length, 4);
       const a = integer(x), b = integer(y), w = integer(width), h = integer(height);
-      if (core.viewport) core.viewport(a, b, w, h);
-      else return core.invoke('viewport', [a, b, w, h]);
+      return submitViewport(a, b, w, h);
     },
     clear(length, mask) {
       checkArity('clear', length, 1);
       const value = toEnum(mask);
-      if (core.clear) core.clear(value);
-      else return core.invoke('clear', [value]);
+      return submitClear(value);
     },
   } satisfies Partial<ContextSubmission>;
   methods.uniform1f = args => submission.uniform1f(args.length, args[0], args[1]);

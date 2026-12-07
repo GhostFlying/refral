@@ -1,6 +1,6 @@
 import type { LogicalHandle } from '@refral/core-api';
 
-// Private native ABI 7. Sizes are bytes, including opcode and tail padding.
+// Private native ABI 8. Sizes are bytes, including opcode and tail padding.
 // All records begin on an 8-byte boundary. Keep in sync with crates/native/src/batch.rs.
 export const enum BatchOp {
   Uniform1f = 1, Uniform1i, Uniform3f, Uniform3fv, Uniform4fv, Matrix3fv, Matrix4fv,
@@ -9,11 +9,11 @@ export const enum BatchOp {
   CullFace, FrontFace, Viewport, Scissor, Clear,
   VertexAttribPointer, EnableVertexAttribArray, DisableVertexAttribArray, BindFramebuffer,
   BlendEquation, BlendFuncSeparate, BlendEquationSeparate, ClearColor, ClearDepth, ClearStencil,
-  StencilMask, PolygonOffset, DepthRange, BlendColor,
+  StencilMask, PolygonOffset, DepthRange, BlendColor, Uniform1fLocal,
 }
 const recordBytes = [0, 24, 24, 40, 32, 32, 56, 88, 16, 24, 24, 24, 24, 16,
   8, 8, 8, 8, 8, 8, 16, 8, 8, 24, 24, 8,
-  32, 8, 8, 24, 8, 24, 16, 24, 8, 8, 8, 16, 16, 24] as const;
+  32, 8, 8, 24, 8, 24, 16, 24, 8, 8, 8, 16, 16, 24, 16] as const;
 const capacity = 128 * 1024;
 const littleEndian = new Uint8Array(Uint32Array.of(1).buffer)[0] === 1;
 const typedArrayLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Float32Array.prototype), 'length')!.get!;
@@ -27,7 +27,7 @@ interface BatchBinding {
   drainBatch(byteLength: number): void;
 }
 
-export function createNativeBatch(native: BatchBinding, release: () => void, audit = false, byteCapacity = capacity) {
+export function createNativeBatch(native: BatchBinding, contextId: number, release: () => void, audit = false, byteCapacity = capacity) {
   if (!littleEndian || byteCapacity < 88 || byteCapacity % 8)
     throw new RangeError('Native batching requires little-endian storage and an aligned command slab.');
   const buffer = new ArrayBuffer(byteCapacity);
@@ -79,6 +79,19 @@ export function createNativeBatch(native: BatchBinding, release: () => void, aud
     u32[i + 1] = object?.contextId ?? 0;
     u32[i + 2] = object?.slot ?? 0;
     u32[i + 3] = object?.generation ?? 0;
+  }
+
+  function fixedVector(op: BatchOp.Uniform3fv | BatchOp.Uniform4fv, location: LogicalHandle | null,
+    value: Float32Array): void {
+    // Snapshot before begin(), which may drain and acknowledge earlier work.
+    const x = value[0]!, y = value[1]!, z = value[2]!;
+    const w = op === BatchOp.Uniform4fv ? value[3]! : 0;
+    const i = begin(op, 8);
+    handle(i, location);
+    f32[i + 4] = x;
+    f32[i + 5] = y;
+    f32[i + 6] = z;
+    f32[i + 7] = w;
   }
 
   return {
@@ -144,9 +157,17 @@ export function createNativeBatch(native: BatchBinding, release: () => void, aud
       drain();
     },
     uniform1f(location: LogicalHandle | null, value: number) {
-      const i = begin(BatchOp.Uniform1f, 6);
-      handle(i, location);
-      f64[(i + 4) >>> 1] = value;
+      if (!location || (location.contextId === contextId && (location.slot | location.generation) !== 0)) {
+        const i = begin(BatchOp.Uniform1fLocal, 4);
+        u32[i + 1] = location?.slot ?? 0;
+        u32[i + 2] = location?.generation ?? 0;
+        f32[i + 3] = value;
+      } else {
+        // Keep the full owner on the FIFO so Rust rejects foreign handles in order.
+        const i = begin(BatchOp.Uniform1f, 6);
+        handle(i, location);
+        f64[(i + 4) >>> 1] = value;
+      }
     },
     uniform1i(location: LogicalHandle | null, value: number) {
       const i = begin(BatchOp.Uniform1i, 6);
@@ -161,13 +182,21 @@ export function createNativeBatch(native: BatchBinding, release: () => void, aud
       f64[p + 1] = y;
       f64[p + 2] = z;
     },
+    fixedVector,
     vector(op: VectorOp, location: LogicalHandle | null, value: Float32Array, transpose = false): boolean {
       const size = op === BatchOp.Uniform3fv ? 3 : op === BatchOp.Uniform4fv ? 4 : op === BatchOp.Matrix3fv ? 9 : 16;
       if (typedArrayLength.call(value) !== size) return false;
-      const i = begin(op, recordBytes[op] / 4);
-      handle(i, location);
-      if (size > 4) u32[i + 4] = +transpose;
-      copyFloats(f32, value, i + (size > 4 ? 5 : 4));
+      if (op === BatchOp.Uniform3fv || op === BatchOp.Uniform4fv) {
+        fixedVector(op, location, value);
+      } else {
+        // A capacity drain can run acknowledgements. Borrow matrix storage
+        // only when it can be copied into the slab without that boundary.
+        if (cursor + recordBytes[op] / 4 > words) value = new Float32Array(value);
+        const i = begin(op, recordBytes[op] / 4);
+        handle(i, location);
+        u32[i + 4] = +transpose;
+        copyFloats(f32, value, i + 5);
+      }
       return true;
     },
     drawArrays(mode: number, first: number, count: number) {

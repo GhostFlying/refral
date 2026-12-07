@@ -23,11 +23,11 @@ it('selects distinct verification routes in the requested order without loading 
 function recordingBinding(recordLinks = false) {
   const contexts: { contextId: number; calls: unknown[][]; disposed: boolean }[] = [];
   const binding: NativeBinding = {
-    prepare: () => ({ abi: 7, deviceGeneration: 1, adapter: 'recording-only', maxBufferSize: 4096, maxTextureDimension2D: 128, float32Filterable: false, depthClipControl: false }),
+    prepare: () => ({ abi: 8, deviceGeneration: 1, adapter: 'recording-only', maxBufferSize: 4096, maxTextureDimension2D: 128, float32Filterable: false, depthClipControl: false }),
     create(opts) {
       const record = { contextId: opts.contextId, calls: [] as unknown[][], disposed: false };
       contexts.push(record);
-      let nextSlot = 1;
+      let nextSlot = 1, error = GL.NO_ERROR as number;
       let slab: ArrayBuffer;
       let framebuffer: LogicalHandle | null = null;
       const handle = (kind: LogicalHandle['kind']) =>
@@ -42,6 +42,10 @@ function recordingBinding(recordLinks = false) {
             const d = (i: number) => view.getFloat64(p + i, true);
             const f = (i: number, n: number) => new Float32Array(slab, p + i, n);
             switch (u(0)) {
+              case BatchOp.Uniform1fLocal:
+                native.uniform1f((u(4) | u(8)) ? opts.contextId : 0, u(4), u(8), view.getFloat32(p + 12, true));
+                p += 16;
+                break;
               case BatchOp.Uniform1f: native.uniform1f(u(4), u(8), u(12), d(16)); p += 24; break;
               case BatchOp.Uniform1i: native.uniform1i(u(4), u(8), u(12), s(16)); p += 24; break;
               case BatchOp.Uniform3fv: native.uniform3fv(u(4), u(8), u(12), f(16, 3)); p += 32; break;
@@ -59,7 +63,7 @@ function recordingBinding(recordLinks = false) {
         },
         invoke(op, args) {
           record.calls.push([op, ...args.map(a => a instanceof Uint8Array ? new Uint8Array(a) : a)]);
-          if (op === 'getError') return 0;
+          if (op === 'getError') { const previous = error; error = GL.NO_ERROR; return previous; }
           if (op === 'takeReleases') return [];
           if (op === 'createBuffer') return handle('buffer');
           if (op === 'createProgram') return handle('program');
@@ -104,7 +108,10 @@ function recordingBinding(recordLinks = false) {
           return recordLinks;
         },
         releaseArtifact() {},
-        uniform1f(owner, slot, generation, value) { record.calls.push(['u1', owner, slot, generation, value]); },
+        uniform1f(owner, slot, generation, value) {
+          record.calls.push(['u1', owner, slot, generation, value]);
+          if (owner && owner !== opts.contextId) error = GL.INVALID_OPERATION;
+        },
         uniform1i(owner, slot, generation, value) { record.calls.push(['u1i', owner, slot, generation, value]); },
         uniform3fv(owner, slot, generation, values) { record.calls.push(['u3', owner, slot, generation, Array.from(values)]); },
         uniform4fv(owner, slot, generation, values) { record.calls.push(['u4', owner, slot, generation, Array.from(values)]); },
@@ -154,7 +161,7 @@ describe('portable Node facade runtime', () => {
     const { binding } = recordingBinding();
     const old = binding.prepare();
     binding.prepare = () => ({ ...old, abi: 0 });
-    expect(() => prepareNodeRuntime(binding, compiler)).toThrow(/ABI 7/);
+    expect(() => prepareNodeRuntime(binding, compiler)).toThrow(/ABI 8/);
   });
 
   it.each([
@@ -231,6 +238,11 @@ describe('portable Node facade runtime', () => {
     gl.uniform1f(loc, { valueOf: () => 1 / 3 } as unknown as number);
     observe();
     expect(contexts[0]!.calls.at(-1)).toMatchObject(['u1', contexts[0]!.contextId, 3, 1, Math.fround(1 / 3)]);
+    const foreignLocation = other.getUniformLocation(other.createProgram()!, 'v');
+    gl.uniform1f(foreignLocation, Infinity);
+    expect(gl.getError()).toBe(GL.INVALID_OPERATION);
+    expect(calls.splice(-2)).toEqual([['u1', contexts[1]!.contextId, 4, 1, Infinity], ['getError']]);
+    observe();
     const vector = new Float32Array([0, 1, 2, 3, 4]).subarray(1, 4);
     gl.uniform3fv(loc, vector);
     vector.fill(9);

@@ -109,6 +109,8 @@ it('normalizes public draw and pointer arguments once before GL validation', asy
 it('routes saved and borrowed methods to the current receiver generation after restoration', async () => {
   vi.useFakeTimers();
   vi.stubGlobal('WebGLContextEvent', class extends Event {});
+  const scalar = vi.spyOn(JsDrawingCore.prototype, 'uniform1f');
+  const vector = vi.spyOn(JsDrawingCore.prototype, 'uniform3fv');
   const { factory, canvas, gl } = await setup();
   try {
     const peer = factory(new EventTarget() as OffscreenCanvas);
@@ -135,8 +137,6 @@ it('routes saved and borrowed methods to the current receiver generation after r
     expect(gl.drawArrays).toBe(drawArrays);
     expect(gl.uniform1f).toBe(uniform1f);
     expect(gl.uniform3fv).toBe(uniform3fv);
-    const scalar = vi.spyOn(JsDrawingCore.prototype, 'uniform1f');
-    const vector = vi.spyOn(JsDrawingCore.prototype, 'uniform3fv');
     const input = new Float32Array([1, 2, 3]);
     uniform1f.call(gl, null, -0);
     uniform3fv.call(peer, null, input);

@@ -4,10 +4,10 @@ import { describe, expect, it, vi } from 'vitest';
 import { GL } from '@refral/core-api';
 import type { DrawingCore, LogicalHandle } from '@refral/core-api';
 import { createProgramFacade } from './programs.js';
-import { createContextInterface } from './interfaces.js';
+import { createContextInterface, updateContextDispatch } from './interfaces.js';
 import type { ContextDispatch } from './interfaces.js';
 
-type Entries = Pick<DrawingCore, 'uniform1f' | 'uniform3fv' | 'drawArrays' | 'drawElements'>;
+type Entries = Pick<DrawingCore, 'uniform1f' | 'uniform3fv' | 'uniform4fvFixed' | 'drawArrays' | 'drawElements'>;
 
 function setup(contextId = 1, entries: Entries = {}) {
   const handle = (kind: LogicalHandle['kind']): LogicalHandle => ({
@@ -206,8 +206,7 @@ it('dispatches branded fixed methods through the live receiver and adapts result
   expect(adapt).toHaveBeenCalledExactlyOnceWith('uniform1f', undefined);
 
   // Same prototype function after the dispatch is replaced by a restored generation.
-  dispatch.methods = second.methods;
-  dispatch.submission = second.submission;
+  updateContextDispatch(context, { ...dispatch, ...second });
   uniform1f.call(context, location, Infinity);
   expect(another).toHaveBeenLastCalledWith(first.location, Infinity);
   expect(scalar).toHaveBeenCalledTimes(1);
@@ -321,12 +320,19 @@ it.each([false, true])('preserves the interface with hidden browser keys = %s', 
   if (hidden) Object.assign(Parent.prototype, { browserOnly: () => undefined });
   const fallback = vi.fn((_name, args: unknown[]) => args);
   const gl = createContextInterface(Parent.prototype, { methods: {}, fallback }) as WebGLRenderingContext;
-  expect(types.isProxy(gl)).toBe(hidden);
-  expect(Object.getPrototypeOf(Object.getPrototypeOf(gl))).toBe(Parent.prototype);
+  const prototype = Object.getPrototypeOf(gl);
+  const parentLayer = Object.getPrototypeOf(prototype);
+  expect(types.isProxy(gl)).toBe(false);
+  expect(types.isProxy(prototype)).toBe(false);
+  expect(types.isProxy(parentLayer)).toBe(hidden);
+  expect(hidden ? Object.getPrototypeOf(parentLayer) : parentLayer).toBe(Parent.prototype);
+  expect(Object.getOwnPropertyDescriptor(parentLayer, 'browserOnly')?.enumerable).toBe(hidden ? false : undefined);
   expect(gl).toBeInstanceOf(Parent);
   expect(Reflect.ownKeys(gl)).toEqual([]);
   expect(Object.keys(gl)).toEqual([]);
   expect('browserOnly' in gl).toBe(false);
+  expect(Reflect.get(gl, 'browserOnly')).toBeUndefined();
+  expect(Reflect.ownKeys(prototype)).not.toContain('browserOnly');
   expect('clear' in gl).toBe(true);
   const inherited: string[] = [];
   for (const key in gl) inherited.push(key);
@@ -341,9 +347,15 @@ it.each([false, true])('preserves the interface with hidden browser keys = %s', 
   const proxy = new Proxy(gl, { get() { throw new Error('unexpected receiver property access'); } });
   expect(() => Reflect.apply(gl.clear, proxy, [7])).toThrow(/receiver/);
   expect(() => Reflect.apply(gl.clear, Object.create(gl), [7])).toThrow(/receiver/);
+  expect(() => Reflect.apply(gl.clear, {}, [7])).toThrow(/receiver/);
+  if (hidden) {
+    // The trap must respect immutable own keys if the filter itself is frozen.
+    Object.freeze(parentLayer);
+    expect('browserOnly' in parentLayer).toBe(true);
+  }
 });
 
-it('borrows fixed methods between plain and proxied contexts', () => {
+it('borrows fixed methods between contexts with filtered and unfiltered prototypes', () => {
   const plainSubmit = vi.fn(), proxySubmit = vi.fn();
   const plain = createContextInterface({}, { methods: {}, fallback: vi.fn(),
     submission: { clear: plainSubmit } }) as WebGLRenderingContext;
@@ -375,8 +387,7 @@ it('converts null and foreign locations in order even when conversion replaces t
   expect(() => Reflect.apply(op, context, [null, throwing])).toThrow(error);
   expect(firstSetter).not.toHaveBeenCalled();
   Reflect.apply(op, context, [old, { valueOf() {
-    dispatch.methods = second.methods;
-    dispatch.submission = second.submission;
+    updateContextDispatch(context, { ...dispatch, ...second });
     Reflect.apply(op, context, [fresh, -0]);
     return 1 / 3;
   } }]);
@@ -384,4 +395,32 @@ it('converts null and foreign locations in order even when conversion replaces t
   expect(secondSetter).toHaveBeenCalledExactlyOnceWith(first.location, -0);
   expect(firstSetter.mock.contexts[0]).toMatchObject({ contextId: 1 });
   expect(secondSetter.mock.contexts[0]).toMatchObject({ contextId: 2 });
+});
+
+
+it('borrows only attached fixed nonshared vec4 views with intrinsic width', () => {
+  const fixed = vi.fn();
+  const facade = setup(1, { uniform4fvFixed: fixed });
+  const set = (view: unknown) => facade.submission.uniform4fv(2, null, view);
+  const view = runInNewContext('new Float32Array([9, 1, -0, NaN, Infinity]).subarray(1)') as Float32Array;
+  for (const name of ['buffer', 'length', 'byteLength', Symbol.iterator]) {
+    Object.defineProperty(view, name, { get() { throw Error('shadowed attribute'); } });
+  }
+  set(view);
+  set(view);
+  expect(fixed).toHaveBeenCalledTimes(2);
+  expect(fixed.mock.calls[0]![1]).toBe(view);
+  expect(fixed.mock.lastCall![1]).toBe(view);
+  const buffer = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Float32Array.prototype), 'buffer')!.get!.call(view);
+  structuredClone(buffer, { transfer: [buffer] });
+  expect(() => set(view)).toThrow(TypeError);
+  const Resizable = ArrayBuffer as unknown as new (length: number, options: { maxByteLength: number }) => ArrayBuffer;
+  expect(() => set(new Float32Array(new Resizable(16, { maxByteLength: 32 })))).toThrow(TypeError);
+  const shared = new Float32Array(new SharedArrayBuffer(16));
+  set(shared);
+  expect(facade.invoke).toHaveBeenLastCalledWith('uniform4fv', [null, new Float32Array(4)]);
+  expect(facade.invoke.mock.lastCall![1][1]).not.toBe(shared);
+  set(Float32Array.of(1, 2, 3, 4, 5, 6, 7, 8));
+  expect(facade.invoke).toHaveBeenLastCalledWith('uniform4fv', [null, Float32Array.of(1, 2, 3, 4, 5, 6, 7, 8)]);
+  expect(fixed).toHaveBeenCalledTimes(2);
 });

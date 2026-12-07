@@ -2,9 +2,9 @@ import type { ContextMethods } from "./interfaces.js";
 import { GL, bufferHandleKey } from '@refral/core-api';
 import type { BufferCore, BufferHandle } from '@refral/core-api';
 
-import { webglInterfaces } from './interfaces.js';
+import { createWrapperSlot, webglInterfaces } from './interfaces.js';
 
-const handles = new WeakMap<object, BufferHandle>();
+const handles = createWrapperSlot<BufferHandle>();
 const byteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')!.get!;
 const resizable = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'resizable')?.get;
 let sharedByteLength = typeof SharedArrayBuffer === 'undefined' ? undefined
@@ -99,10 +99,9 @@ function bufferDataSource(value: unknown): number | Uint8Array | null {
 
 function unwrap(value: unknown): BufferHandle | null {
   if (value === null || value === undefined) return null;
-  if ((typeof value !== 'object' && typeof value !== 'function') || !handles.has(value)) {
-    throw new TypeError('Expected a Refral WebGLBuffer.');
-  }
-  return handles.get(value)!;
+  const handle = handles.get(value);
+  if (!handle) throw new TypeError('Expected a Refral WebGLBuffer.');
+  return handle;
 }
 
 export function createBufferFacade(core: BufferCore, interfaces = webglInterfaces()) {
@@ -124,9 +123,10 @@ export function createBufferFacade(core: BufferCore, interfaces = webglInterface
     return wrapper;
   }
 
+  const submitBindBuffer = core.bindBuffer.bind(core);
   function bindBuffer(length: number, target: unknown, buffer: unknown) {
     requireArity('bindBuffer', length, 2);
-    core.bindBuffer(toEnum(target), unwrap(buffer));
+    submitBindBuffer(toEnum(target), unwrap(buffer));
   }
   const methods: ContextMethods = {
     createBuffer: () => {

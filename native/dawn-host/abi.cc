@@ -222,7 +222,7 @@ void CheckAbi() {
       RF_OFFSET(RfContextOptions, depth_clip_control),
   };
   std::array<uint32_t, std::size(expected)> actual{};
-  if (rf_native_abi_version() != 7 ||
+  if (rf_native_abi_version() != 8 ||
       rf_native_drain_batch(nullptr, nullptr, 0) != RF_INVALID_ABI ||
       rf_native_layout(actual.data(), actual.size()) != actual.size() ||
       !std::equal(actual.begin(), actual.end(), std::begin(expected)))

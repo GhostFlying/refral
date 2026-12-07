@@ -92,9 +92,10 @@ const live = () => ['live_dawn_buffers', 'live_dawn_buffer_bytes', 'live_dawn_te
 const initial = live();
 async function warm(candidate, fault = '') {
   for (let i = 0; i < 40; ++i) {
-    candidate.draw(34);
+    candidate.draw(guarded ? 1030 : 34);
     candidate.gl.finish();
-    if (candidate.hooks.stats.two_stage_rows || candidate.hooks.stats.run_rejected || fault === 'limit') return;
+    if (candidate.hooks.stats.two_stage_rows || candidate.hooks.stats.run_rejected ||
+        (fault === 'limit' && (!guarded || i > 0))) return;
     await delay(2);
   }
   assert.fail('Optional Dawn pipeline did not resolve');
@@ -152,6 +153,11 @@ for (const fault of injectOom ? ['oom'] : ['', '', 'limit', 'pipeline']) {
     if (fault === 'oom') assert.equal(after.two_stage_fallback_rows - before.two_stage_fallback_rows, 51);
     if (!fault) {
       assert.equal(after.physical_draws - before.physical_draws, guarded ? 4 : 2);
+      if (guarded) {
+        // The short offset probe closed the prior-draw window.
+        candidate.draw(1024, 3, false);
+        candidate.gl.finish();
+      }
       const old = candidate.hooks.stats;
       // More than the entire 16-page storage pool. The tail must replay
       // ordinary with both saved rows after earlier chunks were committed.
@@ -180,6 +186,43 @@ for (const fault of injectOom ? ['oom'] : ['', '', 'limit', 'pipeline']) {
 report.deviceMemory = { cold: initial, afterEachStressDisposal: afterStress };
 
 if (guarded && !injectOom) {
+  const gateFactory = await build();
+  const gate = init(gateFactory);
+  try {
+    for (const size of [176, 1024]) {
+      gate.draw(size);
+      gate.gl.finish();
+    }
+    const cold = gate.hooks.stats;
+    assert.equal(cold.two_stage_fallback_rows, 0);
+    assert.equal(cold.two_stage_rows, 0);
+    async function ready() {
+      for (let i = 0; i < 40; i++) {
+        gate.draw(1030);
+        gate.gl.finish();
+        if (gate.hooks.stats.two_stage_rows > 0) return;
+        await delay(2);
+      }
+      assert.fail('Guarded pipeline did not warm after the prior draw window opened');
+    }
+    await ready();
+    const before = gate.hooks.stats;
+    for (let i = 0; i < 40; i++) {
+      gate.draw(3, i);
+      gate.gl.scissor(0, 0, width, height);
+    }
+    gate.draw(40);
+    gate.gl.finish();
+    const after = gate.hooks.stats;
+    const replayed = after.two_stage_fallback_rows - before.two_stage_fallback_rows;
+    assert(replayed > 0 && replayed <= 32, `short-burst cooldown replayed ${replayed} rows`);
+    assert.equal(after.two_stage_rows, before.two_stage_rows);
+    report.admission = { coldRows: cold.two_stage_rows, coldFallbackRows: cold.two_stage_fallback_rows,
+      shortBursts: 40, replayed, fusedDuringBackoff: 0 };
+  } finally {
+    await gate.hooks.dispose();
+    await gateFactory.dispose();
+  }
   const controlFactory = await prepareNodeContextFactory({ addonPath, compiler, audit: true, autoFlush: false });
   const guardFactory = await build();
   const control = init(controlFactory), constant = init(guardFactory);

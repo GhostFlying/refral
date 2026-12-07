@@ -4986,7 +4986,7 @@
       "profile": "webgl1-render-to-texture",
       "implementation": "crates/core",
       "binding": "crates/native + native/node-addon + packages/node",
-      "contract": "packages/core-api + private native ABI 7 (typed command FIFO and native executor)",
+      "contract": "packages/core-api + private native ABI 8 (typed command FIFO and native executor)",
       "facade": "packages/webgl",
       "host": "native/dawn-host",
       "scope": "Synchronous WebGL1 on a headless Node canvas after explicit preparation. Device-gated extensions and per-entry limits apply. No browser compositor, DOM media playback, or transferred OffscreenCanvas."

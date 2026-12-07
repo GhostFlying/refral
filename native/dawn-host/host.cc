@@ -2491,9 +2491,20 @@ struct Host::State {
       return nullptr;
     }
   }
+  void ObserveRunLength(uint32_t rows) {
+    if (rows >= kRunCutoff) {
+      short_runs = 0;
+      next_backoff = kFirstRunBackoff;
+    } else if (!backoff && ++short_runs == kRunCutoff) {
+      short_runs = 0;
+      backoff = next_backoff;
+      next_backoff = std::min(next_backoff * 2, kMaxRunBackoff);
+    }
+  }
   void DrainBoth() {
     if (!pending_both || !pending_both->rows) return;
     auto& run = *pending_both;
+    if (policy == RunPolicy::kAutoTwoStage) ObserveRunLength(run.rows);
     auto& p = *run.draw.program;
     auto* v = slab.get();
     auto* f = v + size_t(run.capacity) * p.meta.both_stride;
@@ -2605,21 +2616,11 @@ struct Host::State {
       DrainBoth();
       pending_both.reset();
     }
-    const auto* anchor = pending ? &pending->draw
-                        : ordinary_template ? &*ordinary_template
-                                            : nullptr;
-    if (IsAuto() && anchor && anchor->run_candidate) {
-      if (anchor_rows >= kRunCutoff) {
-        short_runs = 0;
-        next_backoff = kFirstRunBackoff;
-      } else if (!backoff) {
-        if (++short_runs == kRunCutoff) {
-          short_runs = 0;
-          backoff = next_backoff;
-          next_backoff = std::min(next_backoff * 2, kMaxRunBackoff);
-        }
-      }
-    }
+    const auto* anchor = pending             ? &pending->draw
+                         : ordinary_template ? &*ordinary_template
+                                             : nullptr;
+    if (IsAuto() && anchor && anchor->run_candidate)
+      ObserveRunLength(anchor_rows);
     DrainRows();
     pending.reset();
     ordinary_template.reset();
@@ -2661,11 +2662,13 @@ struct Host::State {
 
   uint32_t Draw(const RfDrawPlan& d) {
     const Program* changing_fragment = nullptr;
-    if (policy == RunPolicy::kAutoTwoStage && !both_disabled && !pending_both &&
-        d.target.is_default && d.mode == 4 && !d.fragment_adjacent &&
-        d.geometry_adjacent && (d.sampled_previous || !d.sampled_count)) {
-      const auto* anchor = pending ? &pending->draw
-                           : ordinary_template ? &*ordinary_template : nullptr;
+    if (policy == RunPolicy::kAutoTwoStage && prior_draws >= kRunWindow &&
+        !backoff && !both_disabled && !pending_both && d.target.is_default &&
+        d.mode == 4 && !d.fragment_adjacent && d.geometry_adjacent &&
+        (d.sampled_previous || !d.sampled_count)) {
+      const auto* anchor = pending             ? &pending->draw
+                           : ordinary_template ? &*ordinary_template
+                                               : nullptr;
       if (anchor && anchor->program->both_candidate &&
           anchor->program == previous_f_program &&
           anchor->f_version != d.fragment_version && previous_mode == d.mode &&
@@ -2741,7 +2744,8 @@ struct Host::State {
       }
       Break();
       if (eligible && !both_disabled &&
-          (policy == RunPolicy::kTwoStage || changing_fragment == &p)) {
+          (policy == RunPolicy::kTwoStage ||
+           (changing_fragment == &p && !backoff))) {
         plan.variant = BothPipeline(plan);
         if (plan.variant) {
           const auto f = plan.fragment;

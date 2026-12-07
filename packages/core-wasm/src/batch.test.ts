@@ -261,9 +261,10 @@ it('writes the same wire as generic dispatch for the promoted state and uniform 
   expect(read(typed.wire)).toEqual(read(generic.wire));
 });
 
-it('consumes vec3 words before capacity replay reenters, detaches the input and grows Wasm memory', () => {
+it.each([3, 4] as const)('consumes vec%i words before capacity replay reenters, detaches the input and grows Wasm memory', width => {
   const memory = new WebAssembly.Memory({ initial: 3, maximum: 5 });
-  const backing = new Uint32Array([0x7fa12345, 0x80000000, 0xffc01234]);
+  const words = [0x7fa12345, 0x80000000, 0xffc01234, 0x7f800000].slice(0, width);
+  const backing = new Uint32Array(words);
   const input = new Float32Array(backing.buffer);
   const actual: Uint8Array[] = [];
   const events: string[] = [];
@@ -292,15 +293,15 @@ it('consumes vec3 words before capacity replay reenters, detaches the input and 
   }, surface, 18)!;
 
   for (let i = 0; i < Math.floor(128 * 1024 / 36); i++) batch.writeDrawArrays(4, 1, 3);
-  expect(batch.writeUniform3fv(null, input)).toBe(true);
+  expect((width === 3 ? batch.writeUniform3fv : batch.writeUniform4fvFixed)(null, input)).toBe(true);
   batch.drain();
   expect(events).toEqual(['poll', 'replay', 'poll', 'replay']);
-  expect(actual.map(bytes => bytes.length)).toEqual([131040, 72]);
+  expect(actual.map(bytes => bytes.length)).toEqual([131040, 60 + 4 * width]);
   const tail = new DataView(actual[1]!.buffer);
   expect(tail.getUint32(0, true)).toBe(21);
   expect(tail.getFloat64(12, true)).toBe(2);
-  expect(Array.from({ length: 9 }, (_, i) => tail.getUint32(36 + 4 * i, true)))
-    .toEqual([10, 0, 0, 0, 0, 3, 0x7fa12345, 0x80000000, 0xffc01234]);
+  expect(Array.from({ length: 6 + width }, (_, i) => tail.getUint32(36 + 4 * i, true)))
+    .toEqual([width + 7, 0, 0, 0, 0, width, ...words]);
 });
 
 it('snapshots a borrowed matrix before a full arena replays and mutates the caller view', () => {

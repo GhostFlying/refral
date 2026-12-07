@@ -220,6 +220,14 @@ pub struct RfDrawPlan {
     pub sampled_count: usize,
     pub sampled_previous: u32,
     pub fragment_adjacent: u32,
+    pub geometry_adjacent: u32,
+}
+#[repr(C)]
+pub struct RfRepeatDraw {
+    pub first: u32,
+    pub count: u32,
+    pub vertex: RfBytes,
+    pub vertex_changed: u32,
 }
 #[repr(C)]
 pub struct RfClearPlan {
@@ -272,7 +280,7 @@ pub struct RfExecutorV1 {
     pub struct_bytes: u32,
     pub host: *mut c_void,
     pub accept_draw: Option<unsafe extern "C" fn(*mut c_void, *const RfDrawPlan) -> u32>,
-    pub accept_repeat: Option<unsafe extern "C" fn(*mut c_void, RfBytes) -> u32>,
+    pub accept_repeat: Option<unsafe extern "C" fn(*mut c_void, *const RfRepeatDraw) -> u32>,
     pub accept_clear: Option<unsafe extern "C" fn(*mut c_void, *const RfClearPlan) -> u32>,
     pub barrier: Option<unsafe extern "C" fn(*mut c_void, u32) -> u32>,
     pub read: Option<unsafe extern "C" fn(*mut c_void, *const RfReadPlan, *mut u8, usize) -> u32>,

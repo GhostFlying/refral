@@ -107,6 +107,14 @@ for (const [route, cases] of Object.entries(routes)) {
       rejected.push({ key, reason: 'Outstanding retirement after finish' });
     if (name === 'prefix' && String(row.observations?.uploads) !== '48,96,0,96,96,176')
       rejected.push({ key, uploads: row.observations?.uploads });
+    if (name === 'geometryEviction' && !row.fenced.peak_retired_bytes)
+      rejected.push({ key, reason: 'Did not exercise cache retirement' });
+    if (name === 'rangeRepeat' && route.endsWith('ordinary')) {
+      const expected = { misses: 1, repeats: 2, clean: 1, logical: 4, physical: 4,
+        fused: 0, bytes: 32, slot0: 2 };
+      if (JSON.stringify(row.observations) !== JSON.stringify(expected))
+        rejected.push({ key, actual: row.observations, expected });
+    }
     if (name === 'primitives' && row.observations?.fanPhysicalDraws !== 2)
       rejected.push({ key, fanPhysicalDraws: row.observations?.fanPhysicalDraws });
     if (name === 'fusion') {

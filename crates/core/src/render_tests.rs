@@ -1121,6 +1121,69 @@ fn repeat_proof_never_crosses_mutations_errors_or_reply_boundaries() {
 }
 
 #[test]
+fn varying_array_repeat_uses_the_current_logical_vertex_bound() {
+    let (mut core, program, _, _, _, _) = scene();
+    let anchor = [4.0, 0.0, 3.0, 0.0];
+    let tail = [4.0, 3.0, 3.0, 0.0];
+    let plan =
+        |core: &mut ContextCore, args| core.plan_draw(false, args, None, None, &mut Vec::new());
+    let arm = |core: &mut ContextCore| {
+        let draw = plan(core, anchor).unwrap();
+        core.arm_repeat_draw(false, anchor, &draw.snapshot);
+    };
+    core.buffer_data_bytes(ARRAY_BUFFER, &[0; 48], STATIC_DRAW);
+    core.begin_draw_reply();
+    for (args, error) in [
+        ([4.0, 4.0, 3.0, 0.0], INVALID_OPERATION),
+        ([4.0, -1.0, 3.0, 0.0], INVALID_VALUE),
+        ([4.0, 0.0, -1.0, 0.0], INVALID_VALUE),
+        ([4.0, i32::MAX as f64, 2.0, 0.0], INVALID_OPERATION),
+        ([4.0, i32::MAX as f64, 0.0, 0.0], NO_ERROR),
+        ([7.0, -1.0, 3.0, 0.0], INVALID_ENUM),
+    ] {
+        arm(&mut core);
+        let repeated = core.repeated_draw_range(false, tail).unwrap();
+        assert_eq!((repeated.first, repeated.count), (3, 3));
+        assert!(!repeated.vertex_changed);
+        assert!(core.repeated_draw_vertex(false, tail).is_none());
+        assert!(core.repeated_draw_range(false, args).is_none());
+        assert!(plan(&mut core, args).is_none());
+        assert_eq!(core.get_error(), error);
+    }
+    arm(&mut core);
+    let lines = [1.0, 0.0, 2.0, 0.0];
+    assert!(core.repeated_draw_range(false, lines).is_none());
+    let draw = plan(&mut core, lines).unwrap();
+    core.arm_repeat_draw(false, lines, &draw.snapshot);
+    assert!(core
+        .repeated_draw_range(false, [1.0, 2.0, 4.0, 0.0])
+        .is_some());
+
+    arm(&mut core);
+    core.buffer_data_bytes(ARRAY_BUFFER, &[0; 24], STATIC_DRAW);
+    assert!(core.repeated_draw_range(false, tail).is_none());
+    arm(&mut core);
+    assert!(core.repeated_draw_range(false, tail).is_none());
+    assert!(plan(&mut core, tail).is_none());
+    assert_eq!(core.get_error(), INVALID_OPERATION);
+
+    core.render_invoke("enableVertexArrayObjects", &[]);
+    let vao = handle(core.render_invoke("createVertexArrayOES", &[]));
+    arm(&mut core);
+    core.render_invoke("bindVertexArrayOES", &[h(vao)]);
+    assert!(core.repeated_draw_range(false, tail).is_none());
+    // This VAO uses a constant input, so the previous buffer limit must
+    // not leak into its new proof.
+    arm(&mut core);
+    assert!(core.repeated_draw_range(false, tail).is_some());
+    assert!(core
+        .repeated_draw_range(false, [4.0, i32::MAX as f64, 2.0, 0.0])
+        .is_none());
+    link(&mut core, program, 99, true);
+    assert!(core.repeated_draw_range(false, tail).is_none());
+}
+
+#[test]
 fn float_word_fast_paths_preserve_stage_layout_and_query_bits() {
     let (mut core, program, _, _, _, _) = scene();
     let Reply::Link(request) = core.prepare_link(Some(program)) else {

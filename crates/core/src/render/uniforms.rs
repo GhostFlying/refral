@@ -52,6 +52,19 @@ fn quiet_float(bits: u32) -> u32 {
 }
 
 impl UniformWrite {
+    pub(super) fn float_in_stage(&self) -> bool {
+        self.kind == ScalarKind::Float && (self.vertex.is_some() || self.fragment.is_some())
+    }
+
+    fn component_offset(&self, component: usize) -> usize {
+        let dimension = usize::from(self.dimension);
+        if dimension == 0 {
+            component * 4
+        } else {
+            component / dimension * self.matrix_stride + component % dimension * 4
+        }
+    }
+
     pub(super) fn fixed(&self, element: usize) -> Option<FixedWrite> {
         (self.kind == ScalarKind::Float
             && self.dimension == 0
@@ -156,20 +169,33 @@ fn write_stages<const N: usize>(
 }
 
 #[inline]
-fn pack_float_words<const N: usize>(query: &mut [u32], word: impl Fn(usize) -> u32) -> [u8; N] {
+fn pack_float_words<const N: usize>(word: impl Fn(usize) -> u32) -> [u8; N] {
     let mut packed = [0; N];
-    for (index, (bytes, slot)) in packed
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(query)
-        .enumerate()
-    {
-        let bits = word(index);
-        *slot = bits;
-        *bytes = bits.to_le_bytes();
+    for (index, bytes) in packed.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *bytes = word(index).to_le_bytes();
     }
     packed
+}
+
+fn float_words(
+    executable: &Executable,
+    uniform: usize,
+    element: usize,
+) -> impl Iterator<Item = u32> + '_ {
+    let write = &executable.uniform_writes[uniform];
+    let width = usize::from(write.width);
+    let source = write
+        .vertex
+        .map(|offset| (offset, &executable.vertex))
+        .or_else(|| write.fragment.map(|offset| (offset, &executable.fragment)));
+    (0..width).map(move |component| {
+        if let Some((start, bytes)) = source {
+            let at = start + element * write.stride + write.component_offset(component);
+            u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+        } else {
+            executable.values[uniform][element * width + component]
+        }
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -278,6 +304,14 @@ impl ContextCore {
             .get(uniform)
             .map_or(0x8b5e, |uniform| uniform.active.ty);
         let width = components(ty);
+        if executable.uniform_writes[uniform].kind == ScalarKind::Float {
+            let mut values = float_words(executable, uniform, element).map(f32::from_bits);
+            return if width == 1 {
+                Reply::Number(values.next().unwrap() as f64)
+            } else {
+                Reply::Floats(values.collect())
+            };
+        }
         let words = &executable.values[uniform][element * width..(element + 1) * width];
         if is_boolean(ty) {
             return if width == 1 {
@@ -286,17 +320,10 @@ impl ContextCore {
                 Reply::Booleans(words.iter().map(|word| *word != 0).collect())
             };
         }
-        if is_integer(ty) || ty == 0x8b5e {
-            return if width == 1 {
-                Reply::Number(words[0] as i32 as f64)
-            } else {
-                Reply::Ints(words.iter().map(|word| *word as i32).collect())
-            };
-        }
         if width == 1 {
-            Reply::Number(f32::from_bits(words[0]) as f64)
+            Reply::Number(words[0] as i32 as f64)
         } else {
-            Reply::Floats(words.iter().map(|word| f32::from_bits(*word)).collect())
+            Reply::Ints(words.iter().map(|word| *word as i32).collect())
         }
     }
 
@@ -389,15 +416,7 @@ impl ContextCore {
             self.record_error(INVALID_OPERATION);
             return true;
         }
-        let Some(program_index) = slot_index(
-            &self.render.programs,
-            location.program,
-            ObjectKind::Program,
-            self.context_id,
-        ) else {
-            self.record_error(INVALID_OPERATION);
-            return true;
-        };
+        let program_index = self.render.current_program_index.unwrap();
         let program = self.render.programs[program_index].value.as_mut().unwrap();
         if !program.linked || program.link_generation != location.link_generation {
             self.record_error(INVALID_OPERATION);
@@ -408,15 +427,18 @@ impl ContextCore {
             executable.fragment_uniform_version =
                 executable.fragment_uniform_version.saturating_add(1);
         }
-        let query = &mut executable.values[location.uniform][write.query..write.query + N];
-        let mut bytes = [0; BYTES];
-        for (i, bits) in words.into_iter().enumerate() {
-            let word = quiet_float(bits);
-            query[i] = word;
-            bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        let words = words.map(quiet_float);
+        if write.vertex.is_none() && write.fragment.is_none() {
+            executable.values[location.uniform][write.query..write.query + N]
+                .copy_from_slice(&words);
+            return true;
         }
+        let bytes = pack_float_words::<BYTES>(|i| words[i]);
         if let Some(start) = write.vertex {
             executable.vertex[start..start + BYTES].copy_from_slice(&bytes);
+            if let Some(proof) = &mut self.render.repeat_draw {
+                proof.vertex_changed = true;
+            }
         }
         if let Some(start) = write.fragment {
             executable.fragment[start..start + BYTES].copy_from_slice(&bytes);
@@ -520,10 +542,15 @@ impl ContextCore {
         }
         let first = element * setter.width;
         let values = &mut executable.values[uniform_index];
-        if write.kind == ScalarKind::Float {
+        let stage_float = write.float_in_stage();
+        if write.vertex.is_some() {
+            if let Some(proof) = &mut self.render.repeat_draw {
+                proof.vertex_changed = true;
+            }
+        }
+        if stage_float {
             if !setter.vector && setter.width == 1 {
                 let bits = word(0);
-                values[first] = bits;
                 write_stages(
                     write,
                     &mut executable.vertex,
@@ -539,20 +566,19 @@ impl ContextCore {
             if consumed == setter.width {
                 let vertex = &mut executable.vertex;
                 let fragment = &mut executable.fragment;
-                let query = &mut values[first..first + consumed];
                 match (setter.width, setter.dimension, write.matrix_stride) {
                     (3, 0, _) => {
-                        let packed = pack_float_words::<12>(query, &word);
+                        let packed = pack_float_words::<12>(&word);
                         write_stages(write, vertex, fragment, element, packed);
                         return Reply::Null;
                     }
                     (16, 4, 16) => {
-                        let packed = pack_float_words::<64>(query, &word);
+                        let packed = pack_float_words::<64>(&word);
                         write_stages(write, vertex, fragment, element, packed);
                         return Reply::Null;
                     }
                     (9, 3, 16) => {
-                        let packed = pack_float_words::<36>(query, &word);
+                        let packed = pack_float_words::<36>(&word);
                         for (stage, offset) in [(vertex, write.vertex), (fragment, write.fragment)]
                         {
                             if let Some(start) = offset {
@@ -569,8 +595,10 @@ impl ContextCore {
                 }
             }
         }
-        for index in 0..consumed {
-            values[first + index] = word(index);
+        if !stage_float {
+            for index in 0..consumed {
+                values[first + index] = word(index);
+            }
         }
         if !sampler {
             for (bytes, start) in [
@@ -579,17 +607,15 @@ impl ContextCore {
             ] {
                 if let Some(start) = start {
                     for index in 0..consumed {
-                        let component = index % setter.width;
-                        let position = if setter.dimension == 0 {
-                            component * 4
+                        let position = write.component_offset(index % setter.width);
+                        let bits = if stage_float {
+                            word(index)
                         } else {
-                            component / setter.dimension * write.matrix_stride
-                                + component % setter.dimension * 4
+                            values[first + index]
                         };
                         let offset =
                             start + (element + index / setter.width) * write.stride + position;
-                        bytes[offset..offset + 4]
-                            .copy_from_slice(&values[first + index].to_le_bytes());
+                        bytes[offset..offset + 4].copy_from_slice(&bits.to_le_bytes());
                     }
                 }
             }
@@ -682,7 +708,6 @@ mod tests {
             (
                 exe.vertex.clone(),
                 exe.fragment.clone(),
-                exe.values.clone(),
                 exe.fragment_uniform_version,
             )
         };
@@ -718,10 +743,23 @@ mod tests {
                     );
                 }
                 version += 1;
-                assert_eq!(read(&core).3, version);
+                assert_eq!(read(&core).2, version);
             }
             assert_eq!(core.get_error(), NO_ERROR);
-            let (v, f, query, _) = read(&core);
+            let (v, f, _) = read(&core);
+            let exe = core.render.programs[program.slot as usize - 1]
+                .value
+                .as_ref()
+                .unwrap()
+                .executable
+                .as_ref()
+                .unwrap();
+            assert!(exe.values.iter().all(Vec::is_empty));
+            let query = std::array::from_fn::<_, 2, _>(|uniform| {
+                (0..exe.uniform_writes[uniform].size)
+                    .flat_map(|element| float_words(exe, uniform, element))
+                    .collect::<Vec<_>>()
+            });
             let expected = [0x7fe12345, 0x80000000, 0xffc01234];
             assert_eq!(query[1], expected.repeat(2));
             assert_eq!(
@@ -767,7 +805,7 @@ mod tests {
             assert_eq!(core.get_error(), INVALID_OPERATION);
         }
         assert_eq!(core.error_revision(), initial_error + 3);
-        assert_eq!(read(&core).3, 12);
+        assert_eq!(read(&core).2, 12);
         link(&mut core, 201, false);
         core.set_uniform_typed(
             Some(scalars[0]),
@@ -785,7 +823,7 @@ mod tests {
             UniformInput::ListWords(&packed),
         );
         assert_eq!(core.get_error(), INVALID_OPERATION);
-        assert_eq!(read(&core).3, 0);
+        assert_eq!(read(&core).2, 0);
         core.set_uniform_typed(
             Some(fresh),
             FloatList(Three),
@@ -793,7 +831,7 @@ mod tests {
             UniformInput::ListWords(&packed[..2]),
         );
         assert_eq!(core.get_error(), INVALID_VALUE);
-        assert_eq!(read(&core).3, 0);
+        assert_eq!(read(&core).2, 0);
         assert!(core.mark_lost());
         assert_eq!(core.get_error(), CONTEXT_LOST_WEBGL);
         core.set_uniform_typed(

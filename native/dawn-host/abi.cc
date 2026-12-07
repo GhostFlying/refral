@@ -19,6 +19,7 @@ RF_TYPE(RfTextureVersion);
 RF_TYPE(RfSampledTexture);
 RF_TYPE(RfResourceOp);
 RF_TYPE(RfDrawPlan);
+RF_TYPE(RfRepeatDraw);
 RF_TYPE(RfExecutorV1);
 static_assert(sizeof(RfBytes) == 16 && sizeof(RfHandle) == 16);
 static_assert(offsetof(RfDrawPlan, index_offset) % alignof(uint64_t) == 0);
@@ -157,6 +158,12 @@ void CheckAbi() {
       RF_OFFSET(RfDrawPlan, sampled_count),
       RF_OFFSET(RfDrawPlan, sampled_previous),
       RF_OFFSET(RfDrawPlan, fragment_adjacent),
+      RF_OFFSET(RfDrawPlan, geometry_adjacent),
+      RF_LAYOUT(RfRepeatDraw),
+      RF_OFFSET(RfRepeatDraw, first),
+      RF_OFFSET(RfRepeatDraw, count),
+      RF_OFFSET(RfRepeatDraw, vertex),
+      RF_OFFSET(RfRepeatDraw, vertex_changed),
       RF_LAYOUT(RfClearPlan),
       RF_OFFSET(RfClearPlan, raster),
       RF_OFFSET(RfClearPlan, target),
@@ -215,7 +222,7 @@ void CheckAbi() {
       RF_OFFSET(RfContextOptions, depth_clip_control),
   };
   std::array<uint32_t, std::size(expected)> actual{};
-  if (rf_native_abi_version() != 5 ||
+  if (rf_native_abi_version() != 6 ||
       rf_native_layout(actual.data(), actual.size()) != actual.size() ||
       !std::equal(actual.begin(), actual.end(), std::begin(expected)))
     throw std::runtime_error(

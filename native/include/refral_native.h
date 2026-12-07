@@ -157,8 +157,15 @@ typedef struct {
   /* Reuse the preceding accepted plan's resolved sampled group when
    * sampled_previous is set. In that case the sampled span is empty.
    * fragment_adjacent is a reuse hint; both uniform slices remain valid. */
-  uint32_t sampled_previous, fragment_adjacent;
+  /* geometry_adjacent is a hint. Descriptors and bytes still cover the
+   * entire logical storage, so an executor can extend its packed prefix. */
+  uint32_t sampled_previous, fragment_adjacent, geometry_adjacent;
 } RfDrawPlan;
+typedef struct {
+  uint32_t first, count;
+  RfBytes vertex;
+  uint32_t vertex_changed;
+} RfRepeatDraw;
 typedef struct {
   RfRaster raster;
   RfTarget target;
@@ -188,9 +195,10 @@ typedef struct {
   uint32_t abi_version, struct_bytes;
   void* host;
   RfStatus (*accept_draw)(void*, const RfDrawPlan*);
-  /* Repeat borrows a V row. The prior template and F row are already owned by
-   * the executor. It must also work when executing every row ordinarily. */
-  RfStatus (*accept_repeat)(void*, RfBytes);
+  /* Repeat borrows the current V row (even if unchanged). Indexed repeats
+   * retain the template's exact operands; array repeats may vary first/count.
+   * Return RF_UNSUPPORTED without consuming a draw to request a full plan. */
+  RfStatus (*accept_repeat)(void*, const RfRepeatDraw*);
   RfStatus (*accept_clear)(void*, const RfClearPlan*);
   RfStatus (*barrier)(void*, uint32_t);
   RfStatus (*read)(void*, const RfReadPlan*, uint8_t*, size_t);

@@ -196,26 +196,37 @@ struct Result {
   }
 };
 struct ViewData {
-  std::shared_ptr<BackingStore> backing;
   const uint8_t* data = nullptr;
   size_t bytes = 0;
 };
-ViewData ReadView(Local<Value> value) {
+Local<ArrayBufferView> CheckedView(Local<Value> value,
+                                   Local<ArrayBuffer>& storage) {
   if (!value->IsArrayBufferView())
     throw std::invalid_argument("expected a native typed array");
   auto view = value.As<ArrayBufferView>();
-  auto storage = view->Buffer();
-  auto backing = storage->GetBackingStore();
-  if (backing->IsShared() || backing->IsResizableByUserJavaScript() ||
+  // Buffer() can return shared storage despite its Local<ArrayBuffer> type.
+  storage = view->Buffer();
+  if (storage->IsSharedArrayBuffer() || storage->IsResizableByUserJavaScript() ||
       storage->WasDetached())
     throw std::invalid_argument(
         "native calls require attached, fixed, non-shared storage");
-  auto* data = static_cast<const uint8_t*>(backing->Data());
-  return {std::move(backing), data ? data + view->ByteOffset() : nullptr,
-          view->ByteLength()};
+  return view;
+}
+ViewData ViewBytes(Local<ArrayBufferView> view, const void* data, size_t size) {
+  const size_t offset = view->ByteOffset(), bytes = view->ByteLength();
+  if (offset > size || bytes > size - offset || (bytes && !data))
+    throw std::invalid_argument("native view exceeds its backing storage");
+  return {data ? static_cast<const uint8_t*>(data) + offset : nullptr, bytes};
+}
+ViewData ReadView(Local<Value> value) {
+  Local<ArrayBuffer> storage;
+  const auto view = CheckedView(value, storage);
+  // The Local roots the ArrayBuffer for this callback. Fixed readers do not
+  // run JS between extraction and synchronous consumption.
+  return ViewBytes(view, storage->Data(), storage->ByteLength());
 }
 struct Argument {
-  ViewData view;
+  std::shared_ptr<BackingStore> backing;
   std::vector<uint16_t> text;
   void Convert(Isolate* i, Local<Value> v, RfValue& out) {
     if (v->IsNullOrUndefined()) return;
@@ -239,7 +250,11 @@ struct Argument {
       return;
     }
     if (v->IsArrayBufferView()) {
-      view = ReadView(v);
+      // A later generic operand can reenter JS and detach this buffer.
+      Local<ArrayBuffer> storage;
+      const auto array = CheckedView(v, storage);
+      backing = storage->GetBackingStore();
+      const auto view = ViewBytes(array, backing->Data(), backing->ByteLength());
       out.data = view.data;
       if (v->IsFloat32Array() || v->IsInt32Array()) {
         out.tag = v->IsFloat32Array() ? RF_F32 : RF_I32;
@@ -303,7 +318,12 @@ struct Context {
 };
 void Environment::Cleanup(void* raw) {
   auto* e = static_cast<Environment*>(raw);
-  while (!e->contexts.empty()) delete *e->contexts.begin();
+  HandleScope handles(e->isolate);
+  while (!e->contexts.empty()) {
+    auto* context = *e->contexts.begin();
+    context->handle.Get(e->isolate)->SetInternalField(0, Undefined(e->isolate));
+    delete context;
+  }
   e->type.Reset();
   delete e;
 }
@@ -343,15 +363,17 @@ void GuardFixed(const Call& args, F f) noexcept {
     Throw(i, "native Refral operation failed");
   }
 }
-Context& Receiver(const Call& args) {
-  auto* env = static_cast<Environment*>(args.Data().As<External>()->Value());
-  if (!env->type.Get(args.GetIsolate())->HasInstance(args.This()))
-    throw std::invalid_argument("expected a native Refral context receiver");
-  auto* ctx =
-      static_cast<Context*>(args.This()->GetAlignedPointerFromInternalField(0));
-  if (!ctx || !env->contexts.contains(ctx))
+Context& ContextReceiver(Local<Object> receiver) {
+  // The signature checks the template, but JS can construct an instance of
+  // that template without going through Create. Its slot is still undefined.
+  // Only Create can put an External in the slot.
+  auto field = receiver->GetInternalField(0).As<Value>();
+  if (!field->IsExternal())
     throw std::invalid_argument("invalid native Refral context");
-  return *ctx;
+  return *static_cast<Context*>(field.As<External>()->Value());
+}
+Context& Receiver(const Call& args) {
+  return ContextReceiver(args.This());
 }
 RfContext* Live(Context& c) {
   if (c.disposed || !c.rust)
@@ -382,21 +404,18 @@ void CountBinding(Context& c, HotSite site, bool fast) {
 }
 
 // V8's signed FunctionTemplate checks the receiver before entering either
-// callback. Check the actual receiver field and the environment registry too.
+// callback. A missing field can't refer to a live native context.
 template <HotSite Site, class F>
 void FastFixed(Local<Object> receiver, FastApiCallbackOptions& options,
                F perform) noexcept {
   auto* i = options.isolate;
   try {
+    HandleScope handles(i);
     if (receiver->InternalFieldCount() != 1)
       throw std::invalid_argument("expected a native Refral context receiver");
-    auto* env = static_cast<Environment*>(options.data.As<External>()->Value());
-    auto* c =
-        static_cast<Context*>(receiver->GetAlignedPointerFromInternalField(0));
-    if (!c || !env->contexts.contains(c))
-      throw std::invalid_argument("invalid native Refral context");
-    CountBinding(*c, Site, true);
-    Check(perform(Live(*c)), *c, kHotNames[Site]);
+    auto& c = ContextReceiver(receiver);
+    CountBinding(c, Site, true);
+    Check(perform(Live(c)), c, kHotNames[Site]);
   } catch (const std::invalid_argument& e) {
     HandleScope handles(i);
     Throw(i, e.what(), true);
@@ -466,6 +485,7 @@ void InvokeNormalized(const Call& args) {
 
 #define RF_NORMALIZED_OPERATIONS(X) \
   X(activeTexture)                  \
+  X(bindBuffer)                     \
   X(bindTexture)                    \
   X(texParameteri)                  \
   X(generateMipmap)                 \
@@ -580,6 +600,7 @@ void InvokeNormalized(const Call& args) {
   X(uniform3iv, 2)                          \
   X(uniform4iv, 2)                          \
   X(uniformMatrix2fv, 3)                    \
+  X(takeReleases, 0)                         \
   X(finish, 0)                              \
   X(flush, 0)
 
@@ -611,15 +632,30 @@ template <unsigned Matrix>
 void UniformSpan(const Call& args) {
   GuardFixed(args, [&] {
     auto& context = Receiver(args);
-    RF_COUNT_SLOW(context, Matrix == 3 ? kMat3 : Matrix == 4 ? kMat4 : kFour);
+    if constexpr (Matrix != 1) {
+      RF_COUNT_SLOW(context, Matrix == 3 ? kMat3 : Matrix == 4 ? kMat4 : kFour);
+    }
     const auto location = UniformHandle(args);
-    const auto input = args[Matrix ? 4 : 3];
+    const auto input = args[Matrix >= 3 ? 4 : 3];
     if (!input->IsFloat32Array())
       throw std::invalid_argument("expected normalized floats");
     const auto data = ReadView(input);
     const auto* floats = reinterpret_cast<const float*>(data.data);
     const auto len = data.bytes / sizeof(float);
-    if constexpr (Matrix == 3) {
+    if constexpr (Matrix == 1) {
+      constexpr char op[] = "uniform3fv";
+      RfValue operands[2]{};
+      if (location.kind) {
+        operands[0].tag = RF_HANDLE;
+        operands[0].handle = location;
+      }
+      operands[1].tag = RF_F32;
+      operands[1].data = floats;
+      operands[1].len = len;
+      Check(rf_native_invoke(Live(context), Bytes(op), operands, 2, nullptr,
+                             nullptr),
+            context, op);
+    } else if constexpr (Matrix == 3) {
       Check(rf_native_uniform_matrix3fv(Live(context), location, Bool(args[3]),
                                         floats, len),
             context, "uniformMatrix3fv");
@@ -1059,10 +1095,10 @@ void Create(const Call& args) {
              ->NewInstance(i->GetCurrentContext())
              .ToLocal(&object))
       return;
-    object->SetAlignedPointerInInternalField(0, c.get());
+    env.contexts.insert(c.get());
+    object->SetInternalField(0, External::New(i, c.get()));
     c->handle.Reset(i, object);
     c->handle.SetWeak(c.get(), Context::Collect, WeakCallbackType::kParameter);
-    env.contexts.insert(c.get());
     c.release();
     args.GetReturnValue().Set(object);
   });
@@ -1105,14 +1141,17 @@ NODE_MODULE_INIT() {
   auto signature = Signature::New(isolate, type);
   auto method = [&](const char* name, FunctionCallback callback) {
     prototype->Set(Key(isolate, name),
-                   FunctionTemplate::New(isolate, callback, data, signature));
+                   FunctionTemplate::New(isolate, callback, Local<Value>(),
+                                         signature, 0,
+                                         ConstructorBehavior::kThrow));
   };
   // Leave the original hot callbacks on the compact instance template. The
   // larger texture and state surface can share slots on the prototype.
   auto extended_method = [&](const char* name, FunctionCallback callback) {
     type->PrototypeTemplate()->Set(
         Key(isolate, name),
-        FunctionTemplate::New(isolate, callback, data, signature));
+        FunctionTemplate::New(isolate, callback, Local<Value>(), signature,
+                              0, ConstructorBehavior::kThrow));
   };
   method("invoke", Invoke);
   method("commit", Commit);
@@ -1123,8 +1162,8 @@ NODE_MODULE_INIT() {
     Local<Template> target = own ? Local<Template>(prototype)
                                  : Local<Template>(type->PrototypeTemplate());
     target->Set(Key(isolate, name),
-                FunctionTemplate::New(isolate, callback, data, signature,
-                                      length, ConstructorBehavior::kThrow,
+                FunctionTemplate::New(isolate, callback, Local<Value>(),
+                                      signature, length, ConstructorBehavior::kThrow,
                                       SideEffectType::kHasSideEffect, fast));
   };
 #define RF_HOT(name, slow, fast, length, own)                \
@@ -1149,6 +1188,7 @@ NODE_MODULE_INIT() {
   method("drawArrays", DrawArrays);
   method("drawElements", DrawElements);
 #endif
+  extended_method("uniform3fvList", UniformSpan<1>);
   extended_method("bufferSubData", BufferSubData);
   extended_method("texImage2D", TexturePixels<false>);
   extended_method("texSubImage2D", TexturePixels<true>);

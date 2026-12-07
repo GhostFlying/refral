@@ -4,6 +4,13 @@
 
 Both implementations execute the shared WebGL1 drawing and render-to-texture profile. `DrawingCore` extends `BufferCore` with normalized semantic dispatch and target capture. The facade selects `core: 'js' | 'rust'`, with JS as the default, and owns JS object wrappers and WebIDL conversion.
 
+Fixed-argument hot calls share the same validation and ordering as
+`DrawingCore.invoke`. The built-in cores provide the optional typed methods.
+The facade uses generic dispatch for implementations that omit them.
+Fixed vec3 and matrix setters can borrow attached, fixed, nonshared storage
+only until synchronous consumption. A transport that can replay or reenter
+before writing the command must snapshot the data first.
+
 The shared drawing profile includes ESSL100 shader/program lifecycle and reflection, FLOAT and 8-/16-bit integer attributes and constants, float/int/bool scalar/vector arrays, mat2/mat3/mat4, scalar sampler2D/samplerCube, TRIANGLES and TRIANGLE_STRIP arrays and u8/u16 indices, five-format UNSIGNED_BYTE and packed Texture2D/CubeMap uploads and explicit mip sampling, RGBA color/depth framebuffers, raster state, ordered snapshots, submission and asynchronous testing capture. Each core reports valid operations beyond its declared profile through an explicit library diagnostic. The support matrix records verified behavior per core.
 
 ## Handles and identity

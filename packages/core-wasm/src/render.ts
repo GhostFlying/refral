@@ -16,6 +16,7 @@ import type {
   LinkedProgram,
   RasterState,
   TextureVersion,
+  TextureHandle,
   TextureBinding,
   VertexArrayHandle,
   PixelUpload,
@@ -938,6 +939,40 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     attributes.depth ?? true,
     attributes.stencil ?? false,
   ]);
+  // The immediate compatibility protocol still needs a message, but skips
+  // the generic public dispatcher after the typed batch/direct attempt.
+  function immediateHot(operation: string, args: unknown[], writesTarget = false): unknown {
+    drain();
+    return sendImmediateHot(operation, args, writesTarget);
+  }
+  function sendImmediateHot(operation: string, args: unknown[], writesTarget = false): unknown {
+    if (abi.rf_is_context_lost()) {
+      const result = command(operation, []);
+      return decode(result.value, result.binary) ?? undefined;
+    }
+    if (writesTarget) syncSurface();
+    const result = command(operation, args);
+    try {
+      return decode(result.value, result.binary) ?? undefined;
+    } finally {
+      applyOperations(result.after);
+    }
+  }
+
+  function immediateUniformScalar(operation: string, opcode: number,
+    location: LogicalHandle | null, x: number, y?: number, z?: number): void {
+    drain();
+    if (!abi.rf_is_context_lost() && direct?.writeScalar(opcode, location, x, y, z)) return;
+    sendImmediateHot(operation, y === undefined ? [location, x] : [location, x, y, z]);
+  }
+
+  function immediateUniformList(operation: string, opcode: number,
+    location: LogicalHandle | null, values: Float32Array, transpose?: boolean): void {
+    drain();
+    if (!abi.rf_is_context_lost() && direct?.writeList(opcode, location, transpose ?? false, values)) return;
+    sendImmediateHot(operation, transpose === undefined ? [location, values] : [location, transpose, values]);
+  }
+
   const core = Object.freeze({
     kind: 'rust' as const,
     contextId,
@@ -1087,14 +1122,106 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     },
     uniform1f(location: LogicalHandle | null, x: number): void {
       if (batch?.writeUniform1f(location, x)) schedule();
-      else core.invoke('uniform1f', [location, x], true);
+      else immediateUniformScalar('uniform1f', 0, location, x);
+    },
+    uniform1i(location: LogicalHandle | null, x: number): void {
+      if (batch?.writeUniform1i(location, x)) schedule();
+      else immediateUniformScalar('uniform1i', 4, location, x);
+    },
+    uniform3f(location: LogicalHandle | null, x: number, y: number, z: number): void {
+      if (batch?.writeUniform3f(location, x, y, z)) schedule();
+      else immediateUniformScalar('uniform3f', 2, location, x, y, z);
     },
     uniform3fv(location: LogicalHandle | null, values: Float32Array): void {
       if (batch?.writeUniform3fv(location, values)) schedule();
-      else {
-        // The immediate path can also drain or grow memory. Own the bytes first.
-        core.invoke('uniform3fv', [location, new Float32Array(values)], true);
+      else immediateUniformList('uniform3fv', 2, location, new Float32Array(values));
+    },
+    uniform3fvList(location: LogicalHandle | null, values: Float32Array): void {
+      if (batch?.writeUniform3fvList(location, values)) schedule();
+      else immediateUniformList('uniform3fv', 2, location, values);
+    },
+    uniform4fv(location: LogicalHandle | null, values: Float32Array): void {
+      if (batch?.writeUniform4fv(location, values)) schedule();
+      else immediateUniformList('uniform4fv', 3, location, values);
+    },
+    uniformMatrix3fv(location: LogicalHandle | null, transpose: boolean, values: Float32Array): void {
+      if (batch?.writeUniformMatrix3fv(location, transpose, values)) schedule();
+      else immediateUniformList('uniformMatrix3fv', 9, location, new Float32Array(values), transpose);
+    },
+    uniformMatrix4fv(location: LogicalHandle | null, transpose: boolean, values: Float32Array): void {
+      if (batch?.writeUniformMatrix4fv(location, transpose, values)) schedule();
+      else immediateUniformList('uniformMatrix4fv', 10, location, new Float32Array(values), transpose);
+    },
+    bindVertexArrayOES(location: VertexArrayHandle | null): boolean | undefined {
+      drain();
+      if (!abi.rf_is_context_lost() && direct) {
+        const accepted = direct.bindArray(location);
+        if (accepted !== noDirectCommand) return accepted;
       }
+      return sendImmediateHot('bindVertexArrayOES', [location]) as boolean | undefined;
+    },
+    clear(mask: number): void {
+      const transport = batch;
+      if (transport) {
+        transport.surface(surface.width, surface.height);
+        if (batch === transport && transport.clear(mask)) {
+          schedule();
+          return;
+        }
+      }
+      immediateHot('clear', [mask], true);
+    },
+    bindTexture(target: number, texture: TextureHandle | null): void {
+      if (batch?.bindTexture(target, texture)) schedule();
+      else immediateHot('bindTexture', [target, texture]);
+    },
+    useProgram(program: LogicalHandle | null): void {
+      if (batch?.useProgram(program)) schedule();
+      else immediateHot('useProgram', [program]);
+    },
+    activeTexture(texture: number): void {
+      if (batch?.activeTexture(texture)) schedule();
+      else immediateHot('activeTexture', [texture]);
+    },
+    depthMask(enabled: boolean): void {
+      if (batch?.depthMask(enabled)) schedule();
+      else immediateHot('depthMask', [enabled]);
+    },
+    colorMask(r: boolean, g: boolean, b: boolean, a: boolean): void {
+      if (batch?.colorMask(r, g, b, a)) schedule();
+      else immediateHot('colorMask', [r, g, b, a]);
+    },
+    enable(capability: number): void {
+      if (batch?.enable(capability)) schedule();
+      else immediateHot('enable', [capability]);
+    },
+    disable(capability: number): void {
+      if (batch?.disable(capability)) schedule();
+      else immediateHot('disable', [capability]);
+    },
+    viewport(x: number, y: number, width: number, height: number): void {
+      if (batch?.viewport(x, y, width, height)) schedule();
+      else immediateHot('viewport', [x, y, width, height]);
+    },
+    scissor(x: number, y: number, width: number, height: number): void {
+      if (batch?.scissor(x, y, width, height)) schedule();
+      else immediateHot('scissor', [x, y, width, height]);
+    },
+    blendFunc(source: number, destination: number): void {
+      if (batch?.blendFunc(source, destination)) schedule();
+      else immediateHot('blendFunc', [source, destination]);
+    },
+    depthFunc(func: number): void {
+      if (batch?.depthFunc(func)) schedule();
+      else immediateHot('depthFunc', [func]);
+    },
+    cullFace(mode: number): void {
+      if (batch?.cullFace(mode)) schedule();
+      else immediateHot('cullFace', [mode]);
+    },
+    frontFace(mode: number): void {
+      if (batch?.frontFace(mode)) schedule();
+      else immediateHot('frontFace', [mode]);
     },
     drawArrays(mode: number, first: number, count: number): void {
       const transport = batch;
@@ -1106,7 +1233,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
           return;
         }
       }
-      core.invoke('drawArrays', [mode, first, count], true);
+      immediateHot('drawArrays', [mode, first, count], true);
     },
     drawElements(mode: number, count: number, type: number, offset: number): void {
       const transport = batch;
@@ -1118,7 +1245,15 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
           return;
         }
       }
-      core.invoke('drawElements', [mode, count, type, offset], true);
+      immediateHot('drawElements', [mode, count, type, offset], true);
+    },
+    flush(): void {
+      drain();
+      if (!abi.rf_is_context_lost()) services.host.flush();
+    },
+    finish(): void {
+      drain();
+      if (!abi.rf_is_context_lost()) services.host.finish();
     },
     invoke(operation: string, args: unknown[], triedBatch = false): unknown {
       const transport = batch;
@@ -1188,9 +1323,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
         return typeof version === 'function' && version() === 1;
       }
       if (operation === 'flush' || operation === 'finish') {
-        drain();
-        if (!abi.rf_is_context_lost()) services.host[operation]();
-        return undefined;
+        return core[operation]();
       }
       if (batch) {
         if (operation === 'clear') batch.surface(surface.width, surface.height);

@@ -275,6 +275,101 @@ export class JsDrawingCore extends JsBufferCore implements DrawingCore {
     this.context.uniform3f(this.resolveLocation(handle), x, y, z);
   }
 
+  uniform1i(location: LogicalHandle | null, x: number): void {
+    this.context.uniform1i(this.resolveLocation(location), x);
+  }
+
+  uniform3f(location: LogicalHandle | null, x: number, y: number, z: number): void {
+    this.context.uniform3f(this.resolveLocation(location), x, y, z);
+  }
+
+  uniform3fvList(location: LogicalHandle | null, values: Float32Array): void {
+    this.context.uniform3fv(this.resolveLocation(location), values);
+  }
+
+  uniform4fv(location: LogicalHandle | null, values: Float32Array): void {
+    this.context.uniform4fv(this.resolveLocation(location), values);
+  }
+
+  uniformMatrix3fv(location: LogicalHandle | null, transpose: boolean, values: Float32Array): void {
+    this.context.uniformMatrix3fv(this.resolveLocation(location), transpose, values);
+  }
+
+  uniformMatrix4fv(location: LogicalHandle | null, transpose: boolean, values: Float32Array): void {
+    this.context.uniformMatrix4fv(this.resolveLocation(location), transpose, values);
+  }
+
+  bindTexture(target: number, handle: TextureHandle | null): void {
+    if (this.isContextLost()) return;
+    const texture = handle === null ? null : this.resolveObject(handle, "texture") as TextureObject | null;
+    if (handle === null || texture) this.context.bindTexture(target, texture);
+  }
+
+  bindVertexArrayOES(handle: VertexArrayHandle | null): boolean | undefined {
+    if (this.isContextLost()) return;
+    const array = handle === null ? null
+      : this.resolveObject(handle, "vertex-array") as NonNullable<ReturnType<SemanticContext["createVertexArrayOES"]>> | null;
+    return (handle === null || array !== null) && this.context.bindVertexArrayOES(array);
+  }
+
+  useProgram(handle: LogicalHandle | null): void {
+    if (this.isContextLost()) return;
+    const program = handle === null ? null : this.resolveObject(handle, "program", true, GL.INVALID_OPERATION) as ProgramObject | null;
+    if (handle !== null && !program) return;
+    const previous = this.context.getParameter(GL.CURRENT_PROGRAM) as ProgramObject | null;
+    const attached = previous?.deleted ? previous.shaders : undefined;
+    this.context.useProgram(program);
+    if (attached) this.retireProgram(previous, attached);
+  }
+
+  activeTexture(texture: number): void {
+    if (!this.isContextLost()) this.context.activeTexture(texture);
+  }
+
+  depthMask(enabled: boolean): void {
+    if (!this.isContextLost()) this.context.depthMask(enabled);
+  }
+
+  colorMask(r: boolean, g: boolean, b: boolean, a: boolean): void {
+    if (!this.isContextLost()) this.context.colorMask(r, g, b, a);
+  }
+
+  enable(capability: number): void {
+    if (!this.isContextLost()) this.context.enable(capability);
+  }
+
+  disable(capability: number): void {
+    if (!this.isContextLost()) this.context.disable(capability);
+  }
+
+  viewport(x: number, y: number, width: number, height: number): void {
+    if (!this.isContextLost()) this.context.viewport(x, y, width, height);
+  }
+
+  scissor(x: number, y: number, width: number, height: number): void {
+    if (!this.isContextLost()) this.context.scissor(x, y, width, height);
+  }
+
+  clear(mask: number): void {
+    if (!this.isContextLost()) this.context.clear(mask);
+  }
+
+  blendFunc(source: number, destination: number): void {
+    if (!this.isContextLost()) this.context.blendFunc(source, destination);
+  }
+
+  depthFunc(func: number): void {
+    if (!this.isContextLost()) this.context.depthFunc(func);
+  }
+
+  cullFace(mode: number): void {
+    if (!this.isContextLost()) this.context.cullFace(mode);
+  }
+
+  frontFace(mode: number): void {
+    if (!this.isContextLost()) this.context.frontFace(mode);
+  }
+
   drawArrays(mode: number, first: number, count: number): void {
     this.context.drawArrays(mode, first, count);
   }
@@ -282,6 +377,9 @@ export class JsDrawingCore extends JsBufferCore implements DrawingCore {
   drawElements(mode: number, count: number, type: number, offset: number): void {
     this.context.drawElements(mode, count, type, offset);
   }
+
+  flush(): void { this.context.flush(); }
+  finish(): void { this.context.finish(); }
 
   invoke(operation: string, args: unknown[]): unknown {
     const context = this.context;
@@ -308,10 +406,7 @@ export class JsDrawingCore extends JsBufferCore implements DrawingCore {
       const array = this.resolveObject(args[0], 'vertex-array', false);
       return !!array && this.context.invoke(operation, [array]);
     }
-    if (operation === 'bindVertexArrayOES') {
-      const array = args[0] === null ? null : this.resolveObject(args[0], 'vertex-array');
-      return (args[0] === null || array !== null) && this.context.invoke(operation, [array]);
-    }
+    if (operation === 'bindVertexArrayOES') return this.bindVertexArrayOES(args[0] as VertexArrayHandle | null);
     if (operation === 'deleteVertexArrayOES') {
       const array = this.resolveDeletion(args[0], 'vertex-array');
       if (array) { this.context.invoke(operation, [array]); this.retire(array); }
@@ -372,15 +467,7 @@ export class JsDrawingCore extends JsBufferCore implements DrawingCore {
       else this.retireProgram(value as ProgramObject, attached);
       return;
     }
-    if (operation === "useProgram") {
-      const program = args[0] === null ? null : this.resolveObject(args[0], "program", true, GL.INVALID_OPERATION);
-      if (args[0] !== null && !program) return;
-      const previous = this.context.getParameter(GL.CURRENT_PROGRAM) as ProgramObject | null;
-      const attached = previous ? [...previous.shaders] : [];
-      this.context.invoke(operation, [program]);
-      this.retireProgram(previous, attached);
-      return;
-    }
+    if (operation === "useProgram") return this.useProgram(args[0] as LogicalHandle | null);
     if (operation === "attachShader" || operation === "detachShader") {
       const program = this.resolveObject(args[0], "program");
       const shader = this.resolveObject(args[1], "shader");

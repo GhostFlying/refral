@@ -38,41 +38,53 @@ export function createDirectCommands(exports: WebAssembly.Exports,
   if (typeof version !== 'function' || version() !== 1 || typeof scalar !== 'function'
     || typeof prepare !== 'function' || typeof commit !== 'function') return null;
 
+  function writeScalar(opcode: number, location: unknown, x: number, y = 0, z = 0, w = 0): boolean {
+    const object = handle(location, 'uniform-location');
+    if (!object) return false;
+    scalar(opcode, object.contextId, object.slot, object.generation, x, y, z, w);
+    return true;
+  }
+  function writeList(opcode: number, location: unknown, transpose: boolean, values: Float32Array | Int32Array): boolean {
+    const object = handle(location, 'uniform-location');
+    if (!object || !littleEndian || !u32(values.byteLength)) return false;
+    const pointer = prepare(values.byteLength);
+    if (pointer !== 0) {
+      memory(pointer, values.byteLength).set(new Uint8Array(values.buffer, values.byteOffset, values.byteLength));
+      commit(opcode, object.contextId, object.slot, object.generation, Number(transpose));
+    }
+    return true;
+  }
+  function bindArray(value: unknown): boolean | typeof noDirectCommand {
+    const object = handle(value, 'vertex-array');
+    if (!object) return noDirectCommand;
+    return scalar(bindVertexArray, object.contextId, object.slot, object.generation, 0, 0, 0, 0) === 1;
+  }
   return {
+    writeScalar,
+    writeList,
+    bindArray,
     surface(width: number, height: number): void {
       scalar(setSurfaceSize, 0, 0, 0, width, height, 0, 0);
     },
     invoke(operation: string, args: unknown[]): boolean | undefined | typeof noDirectCommand {
-      if (operation === 'bindVertexArrayOES') {
-        const object = handle(args[0], 'vertex-array');
-        if (!object) return noDirectCommand;
-        return scalar(bindVertexArray, object.contextId, object.slot, object.generation, 0, 0, 0, 0) === 1;
-      }
+      if (operation === 'bindVertexArrayOES') return bindArray(args[0]);
       const scalarOpcode = scalars.get(operation);
       if (scalarOpcode !== undefined) {
-        const object = handle(args[0], 'uniform-location');
-        if (!object || args.length !== scalarOpcode % 4 + 2) return noDirectCommand;
+        if (args.length !== scalarOpcode % 4 + 2) return noDirectCommand;
         const [, x, y = 0, z = 0, w = 0] = args;
         if (typeof x !== 'number' || typeof y !== 'number' || typeof z !== 'number' || typeof w !== 'number')
           return noDirectCommand;
-        scalar(scalarOpcode, object.contextId, object.slot, object.generation, x, y, z, w);
-        return undefined;
+        return writeScalar(scalarOpcode, args[0], x, y, z, w) ? undefined : noDirectCommand;
       }
       const listOpcode = lists.get(operation);
-      if (listOpcode === undefined || !littleEndian) return noDirectCommand;
-      const object = handle(args[0], 'uniform-location');
+      if (listOpcode === undefined) return noDirectCommand;
       const matrix = listOpcode >= 8;
       const integer = listOpcode >= 4 && listOpcode < 8;
       const transpose = matrix ? args[1] : false;
       const values = args[matrix ? 2 : 1];
-      if (!object || typeof transpose !== 'boolean' || !(values instanceof (integer ? Int32Array : Float32Array))
-        || !u32(values.byteLength)) return noDirectCommand;
-      const pointer = prepare(values.byteLength);
-      if (pointer !== 0) {
-        memory(pointer, values.byteLength).set(new Uint8Array(values.buffer, values.byteOffset, values.byteLength));
-        commit(listOpcode, object.contextId, object.slot, object.generation, Number(transpose));
-      }
-      return undefined;
+      if (typeof transpose !== 'boolean' || !(values instanceof (integer ? Int32Array : Float32Array)))
+        return noDirectCommand;
+      return writeList(listOpcode, args[0], transpose, values) ? undefined : noDirectCommand;
     },
   };
 }

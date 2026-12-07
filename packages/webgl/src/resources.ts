@@ -1,10 +1,10 @@
-import type { ContextMethods } from "./interfaces.js";
+import type { ContextMethods, ContextSubmission } from './interfaces.js';
 import { webglInterfaces } from './interfaces.js';
 import { GL } from '@refral/core-api';
 import type {
   DrawingCore, FramebufferHandle, LogicalHandle, PixelUpload, RenderbufferHandle, TextureHandle,
 } from '@refral/core-api';
-import { bufferSourceBytes, requireArguments, toEnum } from './buffers.js';
+import { bufferSourceBytes, requireArity, requireArguments, toEnum } from './buffers.js';
 import { createDomTextureUploads } from './dom-upload.js';
 import type { CanvasCapture, PlatformImageSource } from './dom-upload.js';
 
@@ -99,12 +99,11 @@ export function createResourceFacade(core: DrawingCore, captureCanvas: CanvasCap
       }
       return wrap(core.invoke(`create${suffix}`, []));
     };
-    method(`bind${suffix}`, 2, args => [toEnum(args[0]), unwrap(args[1], kind)]);
+    if (suffix !== 'Texture') method(`bind${suffix}`, 2, args => [toEnum(args[0]), unwrap(args[1], kind)]);
     method(`delete${suffix}`, 1, args => [unwrap(args[0], kind)]);
     method(`is${suffix}`, 1, args => [unwrap(args[0], kind)]);
   }
   method('generateMipmap', 1, args => [toEnum(args[0])]);
-  method('activeTexture', 1, args => [toEnum(args[0])]);
   method('texParameteri', 3, args => [toEnum(args[0]), toEnum(args[1]), integer(args[2])]);
   method('texParameterf', 3, args => [toEnum(args[0]), toEnum(args[1]), float(args[2])]);
   method('pixelStorei', 2, args => [toEnum(args[0]), integer(args[1])]);
@@ -152,7 +151,7 @@ export function createResourceFacade(core: DrawingCore, captureCanvas: CanvasCap
   method('getFramebufferAttachmentParameter', 3, args => [toEnum(args[0]), toEnum(args[1]), toEnum(args[2])],
     (value, args) => args[2] === GL.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME ? wrap(value) : value);
 
-  for (const name of ['enable', 'disable', 'isEnabled', 'depthFunc', 'frontFace', 'cullFace', 'blendEquation']) {
+  for (const name of ['isEnabled', 'blendEquation']) {
     method(name, 1, args => [toEnum(args[0])]);
   }
   method('hint', 2, args => [toEnum(args[0]), toEnum(args[1])]);
@@ -160,7 +159,6 @@ export function createResourceFacade(core: DrawingCore, captureCanvas: CanvasCap
   method('polygonOffsetClampEXT', 3, args => [float(args[0]), float(args[1]), float(args[2])]);
   method('sampleCoverage', 2, args => [float(args[0]), Boolean(args[1])]);
   method('lineWidth', 1, args => [float(args[0])]);
-  method('depthMask', 1, args => [Boolean(args[0])]);
   method('clearStencil', 1, args => [integer(args[0])]);
   method('stencilMask', 1, args => [toEnum(args[0])]);
   method('stencilMaskSeparate', 2, args => args.slice(0, 2).map(toEnum));
@@ -168,14 +166,91 @@ export function createResourceFacade(core: DrawingCore, captureCanvas: CanvasCap
   method('stencilFuncSeparate', 4, args => [toEnum(args[0]), toEnum(args[1]), integer(args[2]), toEnum(args[3])]);
   method('stencilOp', 3, args => args.slice(0, 3).map(toEnum));
   method('stencilOpSeparate', 4, args => args.slice(0, 4).map(toEnum));
-  method('colorMask', 4, args => args.slice(0, 4).map(Boolean));
-  method('scissor', 4, args => args.slice(0, 4).map(integer));
   method('depthRange', 2, args => args.slice(0, 2).map(float));
   method('blendColor', 4, args => args.slice(0, 4).map(float));
-  for (const name of ['blendFunc', 'blendEquationSeparate']) method(name, 2, args => args.slice(0, 2).map(toEnum));
+  method('blendEquationSeparate', 2, args => args.slice(0, 2).map(toEnum));
   method('blendFuncSeparate', 4, args => args.slice(0, 4).map(toEnum));
+  const submission = {
+    bindTexture(length, target, texture) {
+      requireArity('bindTexture', length, 2, ErrorType);
+      const targetValue = toEnum(target), textureValue = unwrap(texture, 'texture') as TextureHandle | null;
+      if (core.bindTexture) core.bindTexture(targetValue, textureValue);
+      else return core.invoke('bindTexture', [targetValue, textureValue]);
+    },
+    activeTexture(length, texture) {
+      requireArity('activeTexture', length, 1, ErrorType);
+      const textureValue = toEnum(texture);
+      if (core.activeTexture) core.activeTexture(textureValue);
+      else return core.invoke('activeTexture', [textureValue]);
+    },
+    enable(length, capability) {
+      requireArity('enable', length, 1, ErrorType);
+      const capabilityValue = toEnum(capability);
+      if (core.enable) core.enable(capabilityValue);
+      else return core.invoke('enable', [capabilityValue]);
+    },
+    disable(length, capability) {
+      requireArity('disable', length, 1, ErrorType);
+      const capabilityValue = toEnum(capability);
+      if (core.disable) core.disable(capabilityValue);
+      else return core.invoke('disable', [capabilityValue]);
+    },
+    depthMask(length, enabled) {
+      requireArity('depthMask', length, 1, ErrorType);
+      const enabledValue = Boolean(enabled);
+      if (core.depthMask) core.depthMask(enabledValue);
+      else return core.invoke('depthMask', [enabledValue]);
+    },
+    colorMask(length, r, g, b, a) {
+      requireArity('colorMask', length, 4, ErrorType);
+      const rValue = Boolean(r), gValue = Boolean(g), bValue = Boolean(b), aValue = Boolean(a);
+      if (core.colorMask) core.colorMask(rValue, gValue, bValue, aValue);
+      else return core.invoke('colorMask', [rValue, gValue, bValue, aValue]);
+    },
+    scissor(length, x, y, width, height) {
+      requireArity('scissor', length, 4, ErrorType);
+      const xValue = integer(x), yValue = integer(y), widthValue = integer(width), heightValue = integer(height);
+      if (core.scissor) core.scissor(xValue, yValue, widthValue, heightValue);
+      else return core.invoke('scissor', [xValue, yValue, widthValue, heightValue]);
+    },
+    blendFunc(length, source, destination) {
+      requireArity('blendFunc', length, 2, ErrorType);
+      const sourceValue = toEnum(source), destinationValue = toEnum(destination);
+      if (core.blendFunc) core.blendFunc(sourceValue, destinationValue);
+      else return core.invoke('blendFunc', [sourceValue, destinationValue]);
+    },
+    depthFunc(length, func) {
+      requireArity('depthFunc', length, 1, ErrorType);
+      const funcValue = toEnum(func);
+      if (core.depthFunc) core.depthFunc(funcValue);
+      else return core.invoke('depthFunc', [funcValue]);
+    },
+    cullFace(length, mode) {
+      requireArity('cullFace', length, 1, ErrorType);
+      const modeValue = toEnum(mode);
+      if (core.cullFace) core.cullFace(modeValue);
+      else return core.invoke('cullFace', [modeValue]);
+    },
+    frontFace(length, mode) {
+      requireArity('frontFace', length, 1, ErrorType);
+      const modeValue = toEnum(mode);
+      if (core.frontFace) core.frontFace(modeValue);
+      else return core.invoke('frontFace', [modeValue]);
+    },
+  } satisfies Partial<ContextSubmission>;
+  methods.bindTexture = args => submission.bindTexture(args.length, args[0], args[1]);
+  methods.activeTexture = args => submission.activeTexture(args.length, args[0]);
+  methods.enable = args => submission.enable(args.length, args[0]);
+  methods.disable = args => submission.disable(args.length, args[0]);
+  methods.depthMask = args => submission.depthMask(args.length, args[0]);
+  methods.colorMask = args => submission.colorMask(args.length, args[0], args[1], args[2], args[3]);
+  methods.scissor = args => submission.scissor(args.length, args[0], args[1], args[2], args[3]);
+  methods.blendFunc = args => submission.blendFunc(args.length, args[0], args[1]);
+  methods.depthFunc = args => submission.depthFunc(args.length, args[0]);
+  methods.cullFace = args => submission.cullFace(args.length, args[0]);
+  methods.frontFace = args => submission.frontFace(args.length, args[0]);
   return {
-    methods,
+    methods, submission,
     domUploads,
     setUnpackColorSpace(value: unknown) {
       const colorSpace = `${value}`;

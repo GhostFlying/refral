@@ -9,15 +9,17 @@ import { aquariumRenderAssets, cubemapRenderAssets } from '../../packages/node/f
 
 const [baseArg, outputArg, strategy] = process.argv.slice(2);
 const ipc = strategy === '--ipc-overhaul';
-const strict = strategy === '--strict-base-parity' || ipc;
-assert(strategy === undefined || strict, 'Expected --strict-base-parity or --ipc-overhaul');
-assert(baseArg && outputArg, 'Usage: three-backend.mjs BASE_WORKTREE OUTPUT [--strict-base-parity|--ipc-overhaul]');
+const hotloops = strategy === '--core-hotloops';
+const defaultLanes = ipc || hotloops;
+const strict = strategy === '--strict-base-parity' || defaultLanes;
+assert(strategy === undefined || strict, 'Expected --strict-base-parity, --ipc-overhaul, or --core-hotloops');
+assert(baseArg && outputArg, 'Usage: three-backend.mjs BASE_WORKTREE OUTPUT [--strict-base-parity|--ipc-overhaul|--core-hotloops]');
 const task = process.cwd(), base = resolve(baseArg), out = resolve(outputArg);
 const read = path => JSON.parse(readFileSync(path, 'utf8'));
 const frozen = read('benchmarks/browser-baseline-v1.json');
 const scenes = [...Object.keys(frozen.externalDraws), ...frozen.three];
-const baseLanes = ['base-js', 'base-rust', 'base-dawn', ...(!ipc ? ['base-dawn-guard'] : [])];
-const taskLanes = ['task-js', 'task-rust', 'task-dawn', ...(!ipc ? ['task-dawn-guard'] : []), 'native', 'metal'];
+const baseLanes = ['base-js', 'base-rust', 'base-dawn', ...(!defaultLanes ? ['base-dawn-guard'] : [])];
+const taskLanes = ['task-js', 'task-rust', 'task-dawn', ...(!defaultLanes ? ['task-dawn-guard'] : []), 'native', 'metal'];
 const run = (cmd, args, cwd = task) => execFileSync(cmd, args, { cwd, encoding: 'utf8' }).trim();
 const hash = data => createHash('sha256').update(data).digest('hex');
 const save = (name, obj) => writeFileSync(resolve(out, name + '.json'), JSON.stringify(obj, null, 2) + '\n');
@@ -32,7 +34,7 @@ const revision = cwd => ({
 });
 const chromium = process.env.CHROMIUM_SRC ?? resolve(process.env.HOME, 'WORKSPACE/chromium/src');
 const environment = {
-  base: revision(base), task: revision(task), frozen, strict, ipc, node: process.version, v8: process.versions.v8,
+  base: revision(base), task: revision(task), frozen, strict, ipc, ...(hotloops ? { hotloops } : {}), node: process.version, v8: process.versions.v8,
   os: run('sw_vers', []), cpu: run('sysctl', ['-n', 'machdep.cpu.brand_string']), rust: run('rustc', ['-Vv']),
   chromium: Object.fromEntries(['.', 'third_party/dawn', 'third_party/angle'].map(path =>
     [path, run('git', ['rev-parse', 'HEAD'], resolve(chromium, path))])),
@@ -40,6 +42,7 @@ const environment = {
 };
 if (!strict) assert.match(environment.base.head, /^5f8f038/);
 if (ipc) assert.match(environment.base.head, /^7d29b50/);
+if (hotloops) assert.match(environment.base.head, /^4df86ec/);
 assert.equal(environment.base.runtimeDiff, hash(''));
 mkdirSync(out, { recursive: true });
 const environmentPath = resolve(out, 'environment.json');
@@ -133,7 +136,7 @@ for (const scene of scenes) {
   }
   const audit = Object.fromEntries(lanes.map(lane => [lane, cell(scene, lane, 'audit', `pixels/${scene}-${lane}`)]));
   audits[scene] = Object.fromEntries(lanes.map(lane => [lane, drawCounts(audit[lane])]));
-  if (ipc) ipcAudit[scene] = Object.fromEntries(lanes.filter(lane => /-(js|rust)(-guard)?$/.test(lane)).map(lane => {
+  if (defaultLanes) ipcAudit[scene] = Object.fromEntries(lanes.filter(lane => /-(js|rust)(-guard)?$/.test(lane)).map(lane => {
     const row = audit[lane];
     return [lane, Object.fromEntries(ipcKeys.map(key => [key, row.afterFlush[key] - row.before[key]]))];
   }));
@@ -163,8 +166,9 @@ for (const scene of scenes) {
   if (ipc) {
     if (auditedScenes.includes(scene)) for (const core of ['js', 'rust'])
       pair('base-' + core + '-guard', 'task-' + core + '-guard', 'exact');
-    save('ipc-audit', ipcAudit);
-  } else {
+  }
+  if (defaultLanes) save('ipc-audit', ipcAudit);
+  else {
     pair('base-dawn-guard', 'task-dawn-guard', 'exact');
     pair('task-dawn', 'task-dawn-guard', 'exact');
   }
@@ -183,7 +187,7 @@ for (let round = 0; round < frozen.rounds; round++) {
   for (const [index, scene] of scenes.entries()) {
     const lanes = [...baseLanes, ...taskLanes];
     if (ipc && scene === 'interactive-cubes') lanes.push(...guardLanes);
-    if (strict && !ipc) lanes.push('task-dawn-aa');
+    if (strict && !defaultLanes) lanes.push('task-dawn-aa');
     else if (!strict && scene === 'interactive-cubes') lanes.push('task-js-guard', 'task-rust-guard');
     for (let i = 0; i < lanes.length; i++) {
       const lane = lanes[(i + round + index) % lanes.length];
@@ -207,7 +211,7 @@ for (const [scene, group] of Object.entries(rows)) {
       .map(ref => [ref, Object.fromEntries(clocks.map(clock => [clock, values[clock].map((value, i) => ({
         deltaMs: value - summary[ref][clock][i], ratio: value / summary[ref][clock][i],
       }))]))]))]));
-  if (strict && !ipc) {
+  if (strict && !defaultLanes) {
     const auto = summary['task-dawn'], aa = summary['task-dawn-aa'], guard = summary['task-dawn-guard'];
     guardNoise[scene] = Object.fromEntries(clocks.map(clock => [clock, [0, 1].map(i => {
       const delta = (left, right) => left[clock][i] - right[clock][i];
@@ -222,6 +226,6 @@ for (const [scene, group] of Object.entries(rows)) {
 }
 save('timing', timing);
 save('ratios', ratios);
-if (strict && !ipc) save('guard-noise', guardNoise);
+if (strict && !defaultLanes) save('guard-noise', guardNoise);
 assert(pixels.filter(row => row.expectation === 'exact').every(row => row.maxDelta === 0),
   'Unexpected pixel difference in pixel-comparison.json');

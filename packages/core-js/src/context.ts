@@ -51,7 +51,8 @@ interface UniformState {
   boolean: boolean;
   array: boolean;
   stages: DataView[];
-  scalarStage?: Float32Array;
+  floatStage: Float32Array | undefined;
+  secondFloatStage: Float32Array | undefined;
 }
 
 interface SamplerState {
@@ -85,6 +86,16 @@ class ProgramObject extends LogicalObject {
 export class UniformLocation {
   constructor(readonly owner: object, readonly program: ProgramObject,
     readonly generation: number, readonly target: LinkedUniform, readonly index: number) {}
+}
+
+function sameFour<T>(values: readonly T[], x: T, y: T, z: T, w: T): boolean {
+  return Object.is(values[0], x) && Object.is(values[1], y) && Object.is(values[2], z) && Object.is(values[3], w);
+}
+
+function isBlendFactor(value: number): boolean {
+  return Number.isInteger(value) && (value === GL.ZERO || value === GL.ONE ||
+    (value >= GL.SRC_COLOR && value <= GL.SRC_ALPHA_SATURATE) ||
+    (value >= GL.CONSTANT_COLOR && value <= GL.ONE_MINUS_CONSTANT_ALPHA));
 }
 
 function clamp(value: number): number { return Math.max(0, Math.min(1, Number(value) || 0)); }
@@ -285,9 +296,9 @@ export class SemanticContext {
   private valid<T extends LogicalObject>(object: unknown, type: new (...args: never[]) => T,
     allowDeleted = false): object is T {
     if (this.lost) return false;
-    const retained = (object instanceof ShaderObject || object instanceof ProgramObject) && this.objects.has(object);
     if (!(object instanceof type) || object.owner !== this.owner ||
-        (!allowDeleted && object.deleted && !retained)) {
+        (!allowDeleted && object.deleted &&
+          (!(object instanceof ShaderObject || object instanceof ProgramObject) || !this.objects.has(object)))) {
       this.error(GL.INVALID_OPERATION);
       return false;
     }
@@ -339,7 +350,7 @@ export class SemanticContext {
   }
   private target(): TargetSnapshot | null {
     if (!this.framebuffer) {
-      const { width, height } = this.canvas;
+      const { width, height } = this.canvas.readSize?.() ?? this.canvas;
       const cached = this.lastDefaultTarget;
       if (cached && cached.width === width && cached.height === height) return cached;
       return this.lastDefaultTarget = Object.freeze({
@@ -606,15 +617,19 @@ export class SemanticContext {
       const stages: DataView[] = [];
       if (uniform.vertexOffset !== null) stages.push(new DataView(program.vertexUniforms.buffer, uniform.vertexOffset));
       if (uniform.fragmentOffset !== null) stages.push(new DataView(program.fragmentUniforms.buffer, uniform.fragmentOffset));
-      // Aligned little-endian float scalars can use a native typed write.
-      // Leave unusual layouts and other setters on the existing DataView path.
-      const view = stages[0];
-      const stride = uniform.arrayStride || 4;
-      const scalarStage = littleEndian && !integer && components === 1 && view && stages.length === 1 &&
-        view.byteOffset % 4 === 0 && stride % 4 === 0 && (uniform.size - 1) * stride + 4 <= view.byteLength
+      // A mapped float begins at the linked stage offset. Check the last
+      // occupied word as well as each stride before using native indexing.
+      const arrayStride = uniform.arrayStride || components * 4;
+      const matrixStride = uniform.matrixStride || 16;
+      const extent = (uniform.size - 1) * arrayStride +
+        (dimension ? (dimension - 1) * matrixStride + dimension * 4 : components * 4);
+      const typed = littleEndian && !integer && arrayStride % 4 === 0 && matrixStride % 4 === 0 &&
+        stages.every(view => view.byteOffset % 4 === 0 && extent <= view.byteLength);
+      const floatView = (view: DataView | undefined) => typed && view
         ? new Float32Array(view.buffer, view.byteOffset, Math.floor(view.byteLength / 4)) : undefined;
       program.uniforms.set(baseName(uniform.name), { kind: "numeric", uniform, components, dimension, boolean,
-        integer, stages, scalarStage, array: isUniformArray(uniform),
+        integer, stages, floatStage: floatView(stages[0]), secondFloatStage: floatView(stages[1]),
+        array: isUniformArray(uniform),
         values: integer ? new Int32Array(size) : stages.length ? undefined : new Float32Array(size) });
     }
     for (const uniform of executable.samplers) {
@@ -724,9 +739,9 @@ export class SemanticContext {
   }
 
   private validUniformLocation(location: UniformLocation): boolean {
-    if (location instanceof UniformLocation && location.owner === this.owner &&
-        location.program === this.program && location.program.linkStatus &&
-        location.generation === location.program.generation) return true;
+    const program = this.program;
+    if (program && location.program === program && location.owner === this.owner &&
+        location.generation === program.generation && program.linkStatus) return true;
     this.error(GL.INVALID_OPERATION);
     return false;
   }
@@ -739,6 +754,10 @@ export class SemanticContext {
         const stored = values[index]!;
         for (const view of state.stages) view.setInt32(position, stored, true);
       }
+    } else if (state.floatStage) {
+      const word = position / 4;
+      state.floatStage[word] = value;
+      if (state.secondFloatStage) state.secondFloatStage[word] = value;
     } else {
       for (const view of state.stages) view.setFloat32(position, value, true);
     }
@@ -752,6 +771,16 @@ export class SemanticContext {
       values[index + 1] = y;
       values[index + 2] = z;
       if (w !== undefined) values[index + 3] = w;
+    } else if (state.floatStage) {
+      const word = offset / 4;
+      const stage = state.floatStage;
+      stage[word] = x; stage[word + 1] = y; stage[word + 2] = z;
+      if (w !== undefined) stage[word + 3] = w;
+      const second = state.secondFloatStage;
+      if (second) {
+        second[word] = x; second[word + 1] = y; second[word + 2] = z;
+        if (w !== undefined) second[word + 3] = w;
+      }
     } else {
       for (const view of state.stages) {
         view.setFloat32(offset, x, true);
@@ -838,16 +867,16 @@ export class SemanticContext {
         this.advanceUniformVersions(location, state);
         return;
       }
-      if (stride === 16 && state.stages.length === 1 && (dimension === 3 || dimension === 4)) {
-        const view = state.stages[0]!;
-        if (dimension === 4) {
-          for (let i = 0; i < 16; i++) view.setFloat32(i * 4, values[i]!, true);
-        } else {
-          for (let column = 0; column < 3; column++) {
-            const word = column * 3, byte = column * stride;
-            view.setFloat32(byte, values[word]!, true);
-            view.setFloat32(byte + 4, values[word + 1]!, true);
-            view.setFloat32(byte + 8, values[word + 2]!, true);
+      const stage = state.floatStage;
+      if (stage && (dimension === 3 || dimension === 4)) {
+        const second = state.secondFloatStage;
+        const columnWords = stride / 4;
+        for (let column = 0; column < dimension; column++) {
+          const source = column * dimension, dest = column * columnWords;
+          for (let row = 0; row < dimension; row++) {
+            const value = values[source + row]!;
+            stage[dest + row] = value;
+            if (second) second[dest + row] = value;
           }
         }
         this.advanceUniformVersions(location, state);
@@ -875,12 +904,7 @@ export class SemanticContext {
         state.components !== 1) return this.error(GL.INVALID_OPERATION);
     const index = location.index;
     const offset = index * (state.uniform.arrayStride || 4);
-    const stage = state.scalarStage;
-    if (stage) {
-      stage[offset / 4] = Number(x);
-    } else {
-      this.writeUniformComponent(state, index, offset, Number(x));
-    }
+    this.writeUniformComponent(state, index, offset, Number(x));
     this.advanceUniformVersions(location, state);
   }
   uniform2f(location: UniformLocation | null, x: number, y: number): void { this.uniformScalar(location, false, 2, x, y); }
@@ -1189,8 +1213,12 @@ export class SemanticContext {
           elementIndexUint === this.elementIndexUint && this.matchesDrawState(proof)) {
         const vertexVersion = program.vertexUniformVersion, fragmentVersion = program.fragmentUniformVersion;
         const cleanVertex = vertexVersion === proof.vertexVersion && vertexVersion < Number.MAX_SAFE_INTEGER;
-        if (!varyingRange || fragmentVersion !== proof.fragmentVersion || fragmentVersion === Number.MAX_SAFE_INTEGER ||
-            !this.host.drawRangeRepeat!(proof.anchor, first, count, cleanVertex ? undefined : program.vertexUniforms)) {
+        const cleanFragment = fragmentVersion === proof.fragmentVersion && fragmentVersion < Number.MAX_SAFE_INTEGER;
+        const surfaceObserved = this.canvas.readSize !== undefined;
+        const appended = varyingRange
+          ? cleanFragment && this.host.drawRangeRepeat!(proof.anchor, first, count, cleanVertex ? undefined : program.vertexUniforms, surfaceObserved)
+          : this.host.drawRepeatUniforms?.(proof.anchor, program.vertexUniforms, program.fragmentUniforms, cleanFragment, surfaceObserved);
+        if (!appended) {
           proof.anchor = this.emitDraw(program, executable, drawMode, first, count, target, proof.raster,
             plan.attributes, indexType === undefined ? end : proof.vertexCount, proof.indices, proof.textures);
         } else this.schedule();
@@ -1273,7 +1301,7 @@ export class SemanticContext {
       attributes, vertexCount: vertices, first, count, indices,
       vertexUniforms, fragmentUniforms, fragmentUniformUnchanged,
       textures };
-    this.host.draw(draw);
+    this.host.draw(draw, target.isDefault && this.canvas.readSize !== undefined);
     this.wroteColorTarget();
     this.schedule();
     return draw;
@@ -1949,14 +1977,14 @@ export class SemanticContext {
   enable(capability: number): void { this.setCapability(capability, true); }
   disable(capability: number): void { this.setCapability(capability, false); }
   private setCapability(capability: number, enabled: boolean): void {
-    if (capability === GL.BLEND) this.writableRaster.blend = enabled;
-    else if (capability === GL.DEPTH_TEST) this.writableRaster.depthTest = enabled;
-    else if (capability === 0x864f && this.depthClampEnabled) this.writableRaster.depthClamp = enabled;
-    else if (capability === GL.CULL_FACE) this.writableRaster.cull = enabled;
-    else if (capability === GL.SCISSOR_TEST) this.writableRaster.scissorTest = enabled;
+    if (capability === GL.BLEND) { if (this.state.blend !== enabled) this.writableRaster.blend = enabled; }
+    else if (capability === GL.DEPTH_TEST) { if (this.state.depthTest !== enabled) this.writableRaster.depthTest = enabled; }
+    else if (capability === 0x864f && this.depthClampEnabled) { if (this.state.depthClamp !== enabled) this.writableRaster.depthClamp = enabled; }
+    else if (capability === GL.CULL_FACE) { if (this.state.cull !== enabled) this.writableRaster.cull = enabled; }
+    else if (capability === GL.SCISSOR_TEST) { if (this.state.scissorTest !== enabled) this.writableRaster.scissorTest = enabled; }
     else if (capability === GL.DITHER) this.dither = enabled;
-    else if (capability === GL.STENCIL_TEST) this.writableRaster.stencilTest = enabled;
-    else if (capability === GL.POLYGON_OFFSET_FILL) this.writableRaster.polygonOffsetFill = enabled;
+    else if (capability === GL.STENCIL_TEST) { if (this.state.stencilTest !== enabled) this.writableRaster.stencilTest = enabled; }
+    else if (capability === GL.POLYGON_OFFSET_FILL) { if (this.state.polygonOffsetFill !== enabled) this.writableRaster.polygonOffsetFill = enabled; }
     else if (capability === GL.SAMPLE_COVERAGE) this.sampleCoverageEnabled = enabled;
     else if (capability === GL.SAMPLE_ALPHA_TO_COVERAGE) this.sampleAlphaToCoverage = enabled;
     else this.error(GL.INVALID_ENUM);
@@ -1977,11 +2005,13 @@ export class SemanticContext {
   viewport(x: number, y: number, width: number, height: number): void {
     if (width < 0 || height < 0) return this.error(GL.INVALID_VALUE);
     const maximum = this.host.limits.maxTextureDimension2D;
-    this.writableRaster.viewport = [x, y, Math.min(width, maximum), Math.min(height, maximum)];
+    const w = Math.min(width, maximum), h = Math.min(height, maximum);
+    const current = this.state.viewport;
+    if (!sameFour(current, x, y, w, h)) this.writableRaster.viewport = [x, y, w, h];
   }
   scissor(x: number, y: number, width: number, height: number): void {
     if (width < 0 || height < 0) return this.error(GL.INVALID_VALUE);
-    this.writableRaster.scissor = [x, y, width, height];
+    if (!sameFour(this.state.scissor, x, y, width, height)) this.writableRaster.scissor = [x, y, width, height];
   }
   clearColor(r: number, g: number, b: number, a: number): void { this.clearColorValue = [clamp(r), clamp(g), clamp(b), clamp(a)]; }
   clearDepth(depth: number): void { this.clearDepthValue = clamp(depth); }
@@ -1993,7 +2023,14 @@ export class SemanticContext {
     if (face !== GL.FRONT) Object.assign(state.stencilBack, values);
   }
   stencilMask(mask: number): void { this.stencilMaskSeparate(GL.FRONT_AND_BACK, mask); }
-  stencilMaskSeparate(face: number, mask: number): void { this.updateStencilFaces(face, { writeMask: mask }); }
+  stencilMaskSeparate(face: number, mask: number): void {
+    if (face !== GL.FRONT && face !== GL.BACK && face !== GL.FRONT_AND_BACK) return this.error(GL.INVALID_ENUM);
+    if ((face === GL.BACK || this.state.stencilFront.writeMask === mask) &&
+        (face === GL.FRONT || this.state.stencilBack.writeMask === mask)) return;
+    const state = this.writableRaster;
+    if (face !== GL.BACK) state.stencilFront.writeMask = mask;
+    if (face !== GL.FRONT) state.stencilBack.writeMask = mask;
+  }
   stencilFunc(func: number, reference: number, mask: number): void {
     this.stencilFuncSeparate(GL.FRONT_AND_BACK, func, reference, mask);
   }
@@ -2009,19 +2046,26 @@ export class SemanticContext {
     if (![fail, depthFail, pass].every(operation => operations.includes(operation))) return this.error(GL.INVALID_ENUM);
     this.updateStencilFaces(face, { fail, depthFail, pass });
   }
-  colorMask(r: boolean, g: boolean, b: boolean, a: boolean): void { this.writableRaster.colorMask = [!!r, !!g, !!b, !!a]; }
-  depthMask(enabled: boolean): void { this.writableRaster.depthMask = !!enabled; }
+  colorMask(r: boolean, g: boolean, b: boolean, a: boolean): void {
+    if (!sameFour(this.state.colorMask, !!r, !!g, !!b, !!a)) this.writableRaster.colorMask = [!!r, !!g, !!b, !!a];
+  }
+  depthMask(enabled: boolean): void {
+    if (this.state.depthMask !== !!enabled) this.writableRaster.depthMask = !!enabled;
+  }
   depthFunc(func: number): void {
-    if (func < GL.NEVER || func > GL.ALWAYS) return this.error(GL.INVALID_ENUM); this.writableRaster.depthFunc = func;
+    if (func < GL.NEVER || func > GL.ALWAYS) return this.error(GL.INVALID_ENUM);
+    if (this.state.depthFunc !== func) this.writableRaster.depthFunc = func;
   }
   depthRange(near: number, far: number): void {
     if (near > far) return this.error(GL.INVALID_OPERATION); this.writableRaster.depthRange = [clamp(near), clamp(far)];
   }
   frontFace(mode: number): void {
-    if (mode !== GL.CW && mode !== GL.CCW) return this.error(GL.INVALID_ENUM); this.writableRaster.frontFace = mode;
+    if (mode !== GL.CW && mode !== GL.CCW) return this.error(GL.INVALID_ENUM);
+    if (this.state.frontFace !== mode) this.writableRaster.frontFace = mode;
   }
   cullFace(mode: number): void {
-    if (mode !== GL.FRONT && mode !== GL.BACK && mode !== GL.FRONT_AND_BACK) return this.error(GL.INVALID_ENUM); this.writableRaster.cullFace = mode;
+    if (mode !== GL.FRONT && mode !== GL.BACK && mode !== GL.FRONT_AND_BACK) return this.error(GL.INVALID_ENUM);
+    if (this.state.cullFace !== mode) this.writableRaster.cullFace = mode;
   }
   blendColor(r: number, g: number, b: number, a: number): void { this.writableRaster.blendColor = [clamp(r), clamp(g), clamp(b), clamp(a)]; }
   blendEquation(mode: number): void { this.blendEquationSeparate(mode, mode); }
@@ -2034,17 +2078,21 @@ export class SemanticContext {
   }
   blendFunc(source: number, destination: number): void { this.blendFuncSeparate(source, destination, source, destination); }
   blendFuncSeparate(srcRGB: number, dstRGB: number, srcAlpha: number, dstAlpha: number): void {
-    const factors = [GL.ZERO, GL.ONE, GL.SRC_COLOR, GL.ONE_MINUS_SRC_COLOR, GL.DST_COLOR,
-      GL.ONE_MINUS_DST_COLOR, GL.SRC_ALPHA, GL.ONE_MINUS_SRC_ALPHA, GL.DST_ALPHA,
-      GL.ONE_MINUS_DST_ALPHA, GL.CONSTANT_COLOR, GL.ONE_MINUS_CONSTANT_COLOR,
-      GL.CONSTANT_ALPHA, GL.ONE_MINUS_CONSTANT_ALPHA, GL.SRC_ALPHA_SATURATE] as number[];
-    if (![srcRGB, dstRGB, srcAlpha, dstAlpha].every(value => factors.includes(value))) return this.error(GL.INVALID_ENUM);
-    if (dstRGB === GL.SRC_ALPHA_SATURATE || dstAlpha === GL.SRC_ALPHA_SATURATE) return this.error(GL.INVALID_ENUM);
-    const colorFactors = [GL.CONSTANT_COLOR, GL.ONE_MINUS_CONSTANT_COLOR] as number[];
-    const alphaFactors = [GL.CONSTANT_ALPHA, GL.ONE_MINUS_CONSTANT_ALPHA] as number[];
-    if ((colorFactors.includes(srcRGB) && alphaFactors.includes(dstRGB)) ||
-        (alphaFactors.includes(srcRGB) && colorFactors.includes(dstRGB))) return this.error(GL.INVALID_OPERATION);
-    Object.assign(this.writableRaster, { blendSrcRGB: srcRGB, blendDstRGB: dstRGB, blendSrcAlpha: srcAlpha, blendDstAlpha: dstAlpha });
+    const current = this.state;
+    if (current.blendSrcRGB === srcRGB && current.blendDstRGB === dstRGB &&
+        current.blendSrcAlpha === srcAlpha && current.blendDstAlpha === dstAlpha) return;
+    if (!isBlendFactor(srcRGB) || !isBlendFactor(dstRGB) || !isBlendFactor(srcAlpha) || !isBlendFactor(dstAlpha) ||
+        dstRGB === GL.SRC_ALPHA_SATURATE || dstAlpha === GL.SRC_ALPHA_SATURATE) return this.error(GL.INVALID_ENUM);
+    const srcColor = srcRGB === GL.CONSTANT_COLOR || srcRGB === GL.ONE_MINUS_CONSTANT_COLOR;
+    const dstColor = dstRGB === GL.CONSTANT_COLOR || dstRGB === GL.ONE_MINUS_CONSTANT_COLOR;
+    const srcConstantAlpha = srcRGB === GL.CONSTANT_ALPHA || srcRGB === GL.ONE_MINUS_CONSTANT_ALPHA;
+    const dstConstantAlpha = dstRGB === GL.CONSTANT_ALPHA || dstRGB === GL.ONE_MINUS_CONSTANT_ALPHA;
+    if ((srcColor && dstConstantAlpha) || (srcConstantAlpha && dstColor)) return this.error(GL.INVALID_OPERATION);
+    const state = this.writableRaster;
+    state.blendSrcRGB = srcRGB;
+    state.blendDstRGB = dstRGB;
+    state.blendSrcAlpha = srcAlpha;
+    state.blendDstAlpha = dstAlpha;
   }
   clear(mask: number): void {
     if (mask & ~(GL.COLOR_BUFFER_BIT | GL.DEPTH_BUFFER_BIT | GL.STENCIL_BUFFER_BIT)) return this.error(GL.INVALID_VALUE);

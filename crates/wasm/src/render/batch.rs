@@ -19,6 +19,7 @@ const DRAW_ARRAYS: u32 = 21;
 const DRAW_ELEMENTS: u32 = 22;
 const FIRST_NUMERIC: u32 = 23;
 const UNIFORM_1F: u32 = 29;
+const UNIFORM_1F_LOCAL: u32 = 64;
 const UNIFORM_3FV: u32 = 10;
 const FIRST_STATE: u32 = 30;
 const STATE_BINDS: [(&str, ObjectKind); 2] = [
@@ -166,6 +167,11 @@ pub extern "C" fn rf_batch_uniform1f_opcode() -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn rf_batch_uniform1f_local_opcode() -> u32 {
+    UNIFORM_1F_LOCAL
+}
+
+#[no_mangle]
 pub extern "C" fn rf_batch_state_opcodes() -> u32 {
     1
 }
@@ -179,11 +185,11 @@ pub extern "C" fn rf_batch_finish_state_reply() {
 pub extern "C" fn rf_batch_input_pointer() -> usize {
     with_state(0, |state| {
         let input = &mut state.render_transport.batch.input;
-        if input.is_empty() && !reserve(input, INPUT_BYTES) {
+        if input.is_empty() && !reserve(input, INPUT_BYTES + 7) {
             state.core.record_error(OUT_OF_MEMORY);
             return 0;
         }
-        input.as_mut_ptr() as usize
+        input.as_mut_ptr() as usize + input.as_ptr().align_offset(8)
     })
 }
 
@@ -223,7 +229,11 @@ fn run(length: u32, width: u32, height: u32, supported: u32, state_opcodes: bool
         let storage = &mut state.render_transport.batch;
         storage.output.clear();
         storage.resource_owners.clear();
-        let Some(data) = storage.input.get(..length as usize) else {
+        if length as usize > INPUT_BYTES {
+            return INVALID_BATCH;
+        }
+        let start = storage.input.as_ptr().align_offset(8);
+        let Some(data) = storage.input.get(start..start + length as usize) else {
             return INVALID_BATCH;
         };
         let mut input = Input(data);
@@ -268,7 +278,7 @@ fn run(length: u32, width: u32, height: u32, supported: u32, state_opcodes: bool
                 }
                 continue;
             }
-            if opcode <= 18 || opcode == UNIFORM_1F {
+            if opcode <= 18 || matches!(opcode, UNIFORM_1F | UNIFORM_1F_LOCAL) {
                 let errors = core.error_revision();
                 if uniform(core, &mut input, opcode).is_none() {
                     return INVALID_BATCH;
@@ -308,6 +318,24 @@ fn run(length: u32, width: u32, height: u32, supported: u32, state_opcodes: bool
 }
 
 fn uniform(core: &mut BufferCore, input: &mut Input<'_>, opcode: u32) -> Option<()> {
+    if opcode == UNIFORM_1F_LOCAL {
+        let slot = input.u32()?;
+        let generation = input.u32()?;
+        let value = f32::from_bits(input.u32()?);
+        let location = (slot != 0 || generation != 0).then(|| ObjectHandle {
+            kind: ObjectKind::UniformLocation,
+            context_id: core.context_id(),
+            slot,
+            generation,
+        });
+        core.set_uniform_typed(
+            location,
+            Float(One),
+            false,
+            UniformInput::Scalar([value.into(), 0.0, 0.0, 0.0]),
+        );
+        return Some(());
+    }
     if opcode == UNIFORM_1F {
         let (payload, tail) = input.0.split_first_chunk::<20>()?;
         input.0 = tail;

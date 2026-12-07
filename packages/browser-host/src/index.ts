@@ -294,6 +294,8 @@ interface PendingRun {
   data: Uint8Array<ArrayBuffer>;
   fragmentStart: number;
   count: number;
+  bulk?: boolean;
+  anchor?: DrawOperation;
 }
 
 function sameSnapshot(a: unknown, b: unknown): boolean {
@@ -655,6 +657,7 @@ export class BrowserHost implements SemanticHost {
   private readonly sizeObserver: MutationObserver | null;
   private readonly sizeGuard = canvasXPath;
   private canvasSizeToken: XPathResult | null = null;
+  private drawingSurfaceSize: { width: number; height: number; unclamped: boolean };
   private observingCanvasSize = false;
   private resizeChurn = 0;
   private resizeChurnHits = 0;
@@ -718,7 +721,9 @@ export class BrowserHost implements SemanticHost {
     this.surface = {
       get width() { return Math.max(1, Math.min(canvas.width, dimensionLimit)); },
       get height() { return Math.max(1, Math.min(canvas.height, dimensionLimit)); },
+      readSize: () => this.readDrawingSurfaceSize(),
     };
+    this.drawingSurfaceSize = this.measureDrawingSurfaceSize();
     this.environment = {
       runPolicy: this.runPolicy,
       allowImplicitGradientDrawRuns,
@@ -1058,6 +1063,22 @@ export class BrowserHost implements SemanticHost {
     return texture;
   }
 
+  private measureDrawingSurfaceSize() {
+    const { width: rawWidth, height: rawHeight } = this.canvas;
+    const limit = this.limits.maxTextureDimension2D;
+    const width = Math.max(1, Math.min(rawWidth, limit)), height = Math.max(1, Math.min(rawHeight, limit));
+    const cached = this.drawingSurfaceSize;
+    const unclamped = width === rawWidth && height === rawHeight;
+    return cached?.width === width && cached.height === height && cached.unclamped === unclamped
+      ? cached : { width, height, unclamped };
+  }
+
+  private readDrawingSurfaceSize() {
+    if (!this.sizeObserver || this.observingCanvasSize || this.disposed) return this.measureDrawingSurfaceSize();
+    this.pollCanvasSize();
+    return this.drawingSurfaceSize;
+  }
+
   private pollCanvasSize(): void {
     if (this.disposed) return;
     const token = this.canvasSizeToken;
@@ -1117,6 +1138,7 @@ export class BrowserHost implements SemanticHost {
         this.canvasSizeToken = candidate;
       }
     } finally {
+      if (!this.disposed) this.drawingSurfaceSize = this.measureDrawingSurfaceSize();
       this.observingCanvasSize = false;
     }
   }
@@ -1157,10 +1179,10 @@ export class BrowserHost implements SemanticHost {
     }
   }
 
-  private resolveTarget(snapshot: TargetSnapshot): Target {
+  private resolveTarget(snapshot: TargetSnapshot, surfaceObserved = false): Target {
     if (snapshot.isDefault) {
       const canvas = this.canvas as HTMLCanvasElement;
-      if (this.sizeObserver && this.batchReplayDepth === 0 && !this.replayingBeforeResize) {
+      if (!surfaceObserved && this.sizeObserver && this.batchReplayDepth === 0 && !this.replayingBeforeResize) {
         this.pollCanvasSize();
       }
       if (this.offscreenDiscard && this.defaultTarget?.width === snapshot.width &&
@@ -1168,7 +1190,7 @@ export class BrowserHost implements SemanticHost {
         this.resetDefaultDrawingBuffer();
       }
       if (this.isDomCanvas && !this.replayingBeforeResize && this.lastPresentedTexture && this.defaultTarget &&
-          canvas.width === this.surface.width && canvas.height === this.surface.height &&
+          (this.observingCanvasSize ? this.measureDrawingSurfaceSize() : this.drawingSurfaceSize).unclamped &&
           canvas.isConnected && canvas.checkVisibility({ visibilityProperty: true })) {
         if (this.context.getCurrentTexture() !== this.lastPresentedTexture) {
           this.resetDefaultDrawingBuffer();
@@ -1915,20 +1937,57 @@ export class BrowserHost implements SemanticHost {
   }
 
   private appendDrawRun(pending: PendingRun, operation: DrawOperation): void {
+    pending.anchor = operation;
+    this.appendRunUniforms(pending, operation.vertexUniforms, operation.fragmentUniforms);
+  }
+
+  private appendRunUniforms(pending: PendingRun, vertex: Uint8Array, fragment: Uint8Array): void {
     const { data, count, variant, fragmentStart } = pending;
-    data.set(operation.vertexUniforms, count * variant.stride);
-    if (variant.fragmentStride) data.set(operation.fragmentUniforms, fragmentStart + count * variant.fragmentStride);
-    pending.count++;
-    this.stats.draws++;
+    data.set(vertex, count * variant.stride);
+    if (variant.fragmentStride) data.set(fragment, fragmentStart + count * variant.fragmentStride);
+    this.countRunRows(pending, 1);
+  }
+
+  private countRunRows(pending: PendingRun, added: number): void {
+    pending.count += added;
+    this.stats.draws += added;
     this.defaultDirty = true;
     if (pending.count === pending.capacity) this.flushDrawRun('capacity');
   }
 
-  draw(operation: DrawOperation): void {
+  drawRepeatUniforms(anchor: DrawOperation, vertex: Uint8Array, fragment: Uint8Array,
+    fragmentUnchanged: boolean, surfaceObserved = false): boolean {
+    const pending = this.pendingRun;
+    if (!pending || pending.anchor !== anchor || pending.seed.pass !== this.pass ||
+        pending.seed.epoch !== this.textureWriteEpoch || vertex.byteLength !== pending.variant.stride ||
+        fragment.byteLength !== pending.seed.operation.fragmentUniforms.byteLength ||
+        (!pending.variant.fragmentStride && fragment.byteLength && !fragmentUnchanged)) return false;
+    // Unlike an ordinary draw, these stage views are still mutable. A
+    // resize replay or presentation check could reenter the core before
+    // we copy them. Decline when the native guard cannot prove a clean hit.
+    if (this.offscreenDiscard || this.lastPresentedTexture) return false;
+    if (this.sizeObserver) {
+      if (this.observingCanvasSize || this.batchReplayDepth || this.replayingBeforeResize) return false;
+      if (!surfaceObserved) {
+        const token = this.canvasSizeToken;
+        if (!token || this.sizeGuard!.invalid.call(token)) return false;
+        this.stats.canvasResizeGuardHits++;
+      }
+    }
+    this.appendRunUniforms(pending, vertex, fragment);
+    return true;
+  }
+
+  draw(operation: DrawOperation, surfaceObserved = false): void {
+    if (this.pendingRangeCount) surfaceObserved = false;
     this.flushRange();
     const pending = this.pendingRun;
-    if (pending && this.continueDrawRun(pending, operation)) return;
-    this.drawChecked(operation);
+    if (pending && this.continueDrawRun(pending, operation, surfaceObserved)) return;
+    if (pending?.bulk) {
+      this.flushDrawRun('bulk-mismatch');
+      surfaceObserved = false;
+    }
+    this.drawChecked(operation, surfaceObserved);
     if (!operation.target.isDefault) {
       this.textureWriteEpoch++;
       const previous = this.lastPassDraw;
@@ -1936,7 +1995,7 @@ export class BrowserHost implements SemanticHost {
     }
   }
 
-  drawRangeRepeat(anchor: DrawOperation, first: number, count: number, vertex?: Uint8Array): boolean {
+  drawRangeRepeat(anchor: DrawOperation, first: number, count: number, vertex?: Uint8Array, surfaceObserved = false): boolean {
     const previous = this.lastPassDraw;
     if (!previous || previous.anchor !== anchor || this.pendingRun || previous.pass !== this.pass ||
         previous.geometry.kind !== 'array' || anchor.indices || previous.mode !== GL.TRIANGLES ||
@@ -1955,8 +2014,8 @@ export class BrowserHost implements SemanticHost {
       this.flushRange();
       return false;
     }
-    if (this.offscreenDiscard || this.lastPresentedTexture) this.resolveTarget(anchor.target);
-    else if (this.sizeObserver && this.batchReplayDepth === 0 && !this.replayingBeforeResize) this.pollCanvasSize();
+    if (this.offscreenDiscard || this.lastPresentedTexture) this.resolveTarget(anchor.target, surfaceObserved);
+    else if (!surfaceObserved && this.sizeObserver && this.batchReplayDepth === 0 && !this.replayingBeforeResize) this.pollCanvasSize();
     if (this.lastPassDraw !== previous || previous.anchor !== anchor || this.pendingRun) return false;
     const { pass, resources } = previous;
     if (vertex) {
@@ -2002,61 +2061,81 @@ export class BrowserHost implements SemanticHost {
       }
       return;
     }
-    // This is a transport boundary, not a speculative continuation of the
-    // ordinary draw admission window. Do not keep a view of the reply slab.
-    this.flushDrawRun('bulk');
     const { program, target: snapshot, indices } = operation;
-    if (!snapshot.isDefault) this.textureWriteEpoch++;
-    if (this.drawClipped(operation)) {
-      this.lastPassDraw = null;
-      this.uniforms.invalidateFragment();
-      return;
+    const clipped = this.drawClipped(operation);
+    if (!snapshot.isDefault || clipped) {
+      this.flushDrawRun('bulk-target');
+      if (!snapshot.isDefault) this.textureWriteEpoch++;
+      if (clipped) {
+        this.lastPassDraw = null;
+        this.uniforms.invalidateFragment();
+        return;
+      }
     }
     const target = this.resolveTarget(snapshot);
     const total = extraCount + 1;
     let emitted = 0;
-    if ((this.runWindow || total >= this.runBulkMinRows) && !this.runsDiscarded &&
+    let pending = this.pendingRun;
+    if (pending) {
+      const { seed, variant } = pending;
+      const prior = seed.operation;
+      // Reply-local identities are deliberately not trusted across drains.
+      if (!pending.bulk || seed.target !== target || seed.pass !== this.pass || seed.epoch !== this.textureWriteEpoch ||
+          prior.program !== program || prior.mode !== operation.mode || variant.stride !== stride ||
+          !sameRunGeometry(prior, operation) || !sameSnapshot(prior.state, operation.state) ||
+          !sameTextureBindings(prior.textures, operation.textures) || !sameFragment(prior, operation)) {
+        this.flushDrawRun('bulk-mismatch');
+        pending = undefined;
+      }
+    } else {
+      this.runSeed = undefined;
+    }
+    if (pending || ((this.runWindow || total >= this.runBulkMinRows) && !this.runsDiscarded &&
         this.runPolicy !== 'ordinary' && this.runPolicy !== 'two-stage' && this.runSlots >= 1 &&
         this.allowsFragmentDrawRuns(program) && operation.mode === GL.TRIANGLES &&
         target === this.defaultTarget && operation.count > 0 &&
         (!indices || operation.attributes.length > 0) && program.buildVertexRunVariant &&
         stride === program.vertexUniformBufferSize && operation.vertexUniforms.byteLength === stride &&
-        operation.fragmentUniforms.byteLength === program.fragmentUniformBufferSize && total >= this.runCutoff) {
-      const { draw: bindings, resources } = this.prepareDraw(operation, target, false, false, false, false);
-      const pass = this.beginPass(target);
-      const seed: RunSeed = { operation, target, pass, bindings, resources, epoch: this.textureWriteEpoch, streak: total };
-      const variant = this.runPipelines.vertex.get(bindings.pipeline);
+        operation.fragmentUniforms.byteLength === program.fragmentUniformBufferSize && total >= this.runCutoff)) {
+      let seed: RunSeed, variant: RunPipeline | undefined;
+      if (pending) {
+        ({ seed, variant } = pending);
+      } else {
+        const { draw: bindings, resources } = this.prepareDraw(operation, target, false, false, false, false);
+        const pass = this.beginPass(target);
+        const template = { ...operation, vertexUniforms: emptyRunUniforms, fragmentUniforms: operation.fragmentUniforms.slice() };
+        seed = { operation: template, target, pass, bindings, resources, epoch: this.textureWriteEpoch, streak: total };
+        variant = this.runPipelines.vertex.get(bindings.pipeline);
+      }
       if (!variant) this.requestDrawRun(seed, 'vertex');
       else if (typeof variant !== 'string') {
-        while (total - emitted >= this.runCutoff) {
-          const capacity = this.runStorage.available(stride, this.runCutoff);
-          const size = Math.min(total - emitted, capacity);
-          if (!size) {
-            this.runFallback('storage');
-            break;
-          }
-          let data = extraRows;
-          let start = (emitted - 1) * stride;
-          if (!emitted) {
-            // Row zero lives in the template. Pack it with the first slab
-            // segment for one upload. Later pages use the owned slab directly.
+        while (emitted < total) {
+          if (!pending) {
+            const capacity = this.runStorage.available(stride, this.runCutoff);
+            if (!capacity) {
+              this.runFallback('storage');
+              break;
+            }
             try {
-              data = this.runStorage.staging();
-              data.set(operation.vertexUniforms);
-              data.set(extraRows.subarray(0, (size - 1) * stride), stride);
-              start = 0;
+              this.pendingRun = pending = { seed, variant, capacity, data: this.runStorage.staging(),
+                count: 0, fragmentStart: 0, bulk: true };
             } catch {
               this.runFallback('staging');
               break;
             }
           }
-          if (!this.emitDrawRun(seed, variant, data, start, size)) {
-            this.runFallback('storage');
-            break;
+          const size = Math.min(total - emitted, pending.capacity - pending.count);
+          let dest = pending.count * stride;
+          const end = emitted + size;
+          if (!emitted) {
+            pending.data.set(operation.vertexUniforms, dest);
+            dest += stride;
           }
-          emitted += size;
-          this.stats.draws += size;
-          this.defaultDirty = true;
+          const from = Math.max(0, emitted - 1) * stride, to = (end - 1) * stride;
+          if (from < to) pending.data.set(from === 0 && to === extraRows.byteLength ? extraRows : extraRows.subarray(from, to), dest);
+          this.countRunRows(pending, size);
+          pending = this.pendingRun;
+          emitted = end;
         }
       }
     }
@@ -2077,7 +2156,7 @@ export class BrowserHost implements SemanticHost {
       || x + width <= 0 || y + height <= 0 || !operation.target.width || !operation.target.height;
   }
 
-  private continueDrawRun(pending: PendingRun, operation: DrawOperation): boolean {
+  private continueDrawRun(pending: PendingRun, operation: DrawOperation, surfaceObserved: boolean): boolean {
     const seed = pending.seed, prior = seed.operation;
     if (operation.target !== prior.target || !operation.target.isDefault ||
         seed.target !== this.defaultTarget || seed.pass !== this.pass || seed.epoch !== this.textureWriteEpoch ||
@@ -2089,15 +2168,17 @@ export class BrowserHost implements SemanticHost {
         operation.fragmentUniforms.byteLength !== prior.fragmentUniforms.byteLength ||
         (!pending.variant.fragmentStride && prior.fragmentUniforms.byteLength && !operation.fragmentUniformUnchanged)) return false;
 
-    // Identity proves both the match and the original clipping result, not
-    // that the canvas is still current. Keep synchronous observation. Only
-    // skip target resolution when there is no presentation texture to check.
-    if (this.offscreenDiscard || this.lastPresentedTexture) this.resolveTarget(operation.target);
-    else if (this.sizeObserver && this.batchReplayDepth === 0 && !this.replayingBeforeResize) this.pollCanvasSize();
-    // An observation can flush the old run or replay other draws.
-    if (this.pendingRun !== pending) return false;
+    if (!this.observeRunTarget(pending, operation.target, surfaceObserved)) return false;
     this.appendDrawRun(pending, operation);
     return true;
+  }
+
+  private observeRunTarget(pending: PendingRun, target: TargetSnapshot, surfaceObserved: boolean): boolean {
+    // Identity proves the original clipping result, not that the canvas
+    // backing attachment is still current.
+    if (this.offscreenDiscard || this.lastPresentedTexture) this.resolveTarget(target, surfaceObserved);
+    else if (!surfaceObserved && this.sizeObserver && this.batchReplayDepth === 0 && !this.replayingBeforeResize) this.pollCanvasSize();
+    return this.pendingRun === pending;
   }
 
   private allowsFragmentDrawRuns(program: LinkedProgram): boolean {
@@ -2113,7 +2194,7 @@ export class BrowserHost implements SemanticHost {
       program.fragmentUniformBufferSize > 0 && !state.blend && !state.stencilTest;
   }
 
-  private drawChecked(operation: DrawOperation): void {
+  private drawChecked(operation: DrawOperation, surfaceObserved: boolean): void {
     // The core may advance the attachment reference even for a clipped draw.
     if (!operation.target.isDefault) {
       this.flushDrawRun('target');
@@ -2124,7 +2205,7 @@ export class BrowserHost implements SemanticHost {
       this.uniforms.invalidateFragment();
       return;
     }
-    const target = this.resolveTarget(operation.target);
+    const target = this.resolveTarget(operation.target, surfaceObserved);
     const inWindow = this.runWindow && !this.runBackoff;
     const vertex = inWindow && this.runPolicy !== 'two-stage';
     const both = this.admitsTwoStage(inWindow) && this.canTryTwoStage(operation);

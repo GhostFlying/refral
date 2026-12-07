@@ -27,7 +27,7 @@ After kind 6 no RFD8 group, executable cache entry, or host fragment-adjacency t
 
 The adapter owns one copy of the whole reply before calling arbitrary code. The template and slab are immutable views of that copy, not of reusable Wasm memory. Buffer-version bytes are owned separately and deferred Rust reclamation stays bracketed through nested replies. Consequently memory growth, nested drains, and release callbacks cannot overwrite the rows. A missing executable, retired unavailable buffer version, or malformed frame rejects the record without issuing any of its draws.
 
-`SemanticHost.drawRun` has the same ordering and resource semantics as the corresponding ordinary calls. An ordinary-only host sees row zero and each slab row in order. The browser host resolves the template once for ready eligible runs, combines its first row with the first storage upload, and streams further chunks from the slab. Storage limits, pipeline readiness, and unsupported shapes can fall back to ordinary draws. An already encoded prefix is never replayed, and no code retains a borrowed slab in pending host state.
+`SemanticHost.drawRun` has the same ordering and resource semantics as the corresponding ordinary calls. An ordinary-only host sees row zero and each slab row in order. The browser host resolves the template once per compatible ready streak and copies its rows into bounded storage staging. Storage limits, pipeline readiness, and unsupported shapes can fall back to ordinary draws. An already encoded prefix is never replayed, and no code retains a borrowed slab in pending host state.
 
 ## Task 186 range-repeat reply
 
@@ -48,3 +48,23 @@ The adapter owns the same reply copy and remembers the newest V bytes
 even when the host cannot reuse the bound pass or covering prefix.
 An ordinary fallback extends the prefix with those bytes and identical
 F, textures, raster and geometry. No host ever needs to accept a repeat.
+
+## Task 191 input records and host accumulation
+
+[Task 191](../tasks/191-core-js-wasm-hotloops.md) adds a separate input
+capability, `rf_batch_uniform1f_local_opcode() == 64`. Its little-endian
+record is four words: opcode 64, slot, generation, and binary32. A zero
+slot and generation mean null. Rust takes the owner from the selected
+core. The adapter never omits a foreign owner. Opcode 29 still carries
+the full handle and binary64, and opcode 0 still carries four binary64
+values. Batch v1, ABI7 and the RFD8 replies are unchanged.
+
+A BrowserHost V-only run can now outlive one synchronous reply. A fresh
+template must match the canonical target/pass, texture write epoch,
+executable, exact geometry and draw range, raster values, sampled
+resources and F bytes. The host copies all pending V rows and seed F
+bytes to its own storage before returning. Capacity, a mismatched
+draw or execution barrier finalizes the accumulated prefix. A short
+or unavailable run executes its owned rows in order. This does not
+extend RFD8 reference lifetimes or the Rust producer's proof across
+drains.

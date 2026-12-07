@@ -756,3 +756,66 @@ test('the pinned Three.js Lambert workload fuses on both cores with the same pix
     }
   }
 });
+
+test('Wasm drains keep compatible V-only rows in one physical draw until readPixels', async ({ page }) => {
+  await page.goto('/packages/compiler/test/browser.html');
+  const result = await page.evaluate(async () => {
+    const hostURL = '/packages/browser-host/src/draw-runs.ts';
+    const runtimeURL = '/packages/webgl/src/index.ts';
+    const { drawRunTesting } = await import(hostURL) as typeof import('../../packages/browser-host/src/draw-runs.js');
+    const { createWebGLOnWebGPU, getTestingHooks } = await import(runtimeURL) as typeof import('../../packages/webgl/src/index.js');
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 4;
+    document.body.append(canvas);
+    let settle!: (value: string) => void;
+    const verdict = new Promise<string>(resolve => { settle = resolve; });
+    drawRunTesting.set(canvas, { mode: 'ready', cutoff: 2, pipeline: settle });
+    const context = await createWebGLOnWebGPU(canvas, { version: 1, core: 'rust', depth: false, preserveDrawingBuffer: true });
+    const gl = context as unknown as WebGLRenderingContext;
+    const hooks = getTestingHooks(context)!;
+    const compile = (type: number, source: string) => {
+      const shader = gl.createShader(type)!;
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      return shader;
+    };
+    const program = gl.createProgram()!;
+    gl.attachShader(program, compile(gl.VERTEX_SHADER,
+      'attribute vec2 p; uniform float r; varying float red; void main(){red=r;gl_Position=vec4(p,0.,1.);}'));
+    gl.attachShader(program, compile(gl.FRAGMENT_SHADER,
+      'precision mediump float; varying float red; void main(){gl_FragColor=vec4(red,0.,0.,1.);}'));
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) ?? '');
+    gl.useProgram(program);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    const p = gl.getAttribLocation(program, 'p');
+    const loc = gl.getUniformLocation(program, 'r');
+    gl.enableVertexAttribArray(p);
+    gl.vertexAttribPointer(p, 2, gl.FLOAT, false, 0, 0);
+    const rows = (values: number[]) => {
+      for (const value of values) {
+        gl.uniform1f(loc, value);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      }
+      return gl.getError();
+    };
+    gl.flush(); // Leave only numeric uniform writes and draws in subsequent drains.
+    rows([0, 0, 0]);
+    gl.flush();
+    const pipeline = await Promise.race([verdict, new Promise(resolve => setTimeout(() => resolve('unrequested'), 3000))]);
+    const before = { ...hooks.stats };
+    const errors = [rows([0, 0.25, 0.5]), rows([0.5, 0.25, 1])];
+    const beforeRead = hooks.stats.physicalDraws - before.physicalDraws;
+    const pixels = new Uint8Array(4);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    errors.push(gl.getError());
+    const result = { pipeline, errors, hostErrors: [...hooks.errors], pixels: [...pixels], beforeRead,
+      logical: hooks.stats.draws - before.draws, physical: hooks.stats.physicalDraws - before.physicalDraws,
+      fused: hooks.stats.fusedDraws - before.fusedDraws };
+    await hooks.dispose();
+    return result;
+  });
+  expect(result).toEqual({ pipeline: 'ready', errors: [0, 0, 0], hostErrors: [], pixels: [255, 0, 0, 255],
+    beforeRead: 0, logical: 6, physical: 1, fused: 6 });
+});

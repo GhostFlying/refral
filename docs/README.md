@@ -47,6 +47,7 @@ Current direction is parallel JS/TypeScript and Rust/Wasm semantic cores sharing
 | [Opt-in implicit-gradient draw runs](tasks/188-implicit-gradient-run-switch.md) | Shared admission switch and paired Aquarium 20K Metal measurements |
 | [Facade flattening and guarded V+F admission](tasks/189-facade-flatten-and-vf-gate.md) | Shared hot dispatch, Node FIFO compaction and the paired eight-scene Metal campaign |
 | [Browser host IPC and triangle-range coalescing](tasks/190-browser-host-ipc-overhaul.md) | Shared BrowserHost caches, ordered cube refresh, symmetric Dawn range execution, and paired three-backend hardware results |
+| [Browser JS and Wasm core hot loops](tasks/191-core-js-wasm-hotloops.md) | Typed stage and command writes, direct repeat staging, cross-drain fusion, and the five-route Apple M6 scorecard |
 
 ADR 003 records the current [parallel-core direction](adr/003-parallel-cores.md). ADR 001 records the earlier [small-core experiment and initial JS implementation choice](adr/001-runtime-core.md). ADR 002 documents the [ANGLE Wasm compiler](adr/002-compiler.md).
 

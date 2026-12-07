@@ -1087,7 +1087,7 @@ describe("JS draw plans", () => {
 });
 
 describe("JS hot uniform setters", () => {
-  it("takes the canonical handle shortcut while retaining structural fallback and slot retirement", () => {
+  it("resolves canonical and structural locations in the same generational slot table", () => {
     const layout = {
       uniforms: [{ name: "u", type: GL.FLOAT, size: 1, vertexOffset: 0, fragmentOffset: null,
         arrayStride: 0, matrixStride: 0 }],
@@ -1107,7 +1107,7 @@ describe("JS hot uniform setters", () => {
     set(null);
     expect(lookup).not.toHaveBeenCalled();
     set({ ...old }, 3);
-    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(lookup).not.toHaveBeenCalled();
     expect(core.invoke("getUniform", [program, old])).toBe(3);
     set(foreign);
     expect(core.getError()).toBe(GL.INVALID_OPERATION);
@@ -1123,9 +1123,9 @@ describe("JS hot uniform setters", () => {
       set(stale);
       expect(core.getError()).toBe(GL.INVALID_OPERATION);
     }
-    expect(lookup).toHaveBeenCalledTimes(2);
+    expect(lookup).not.toHaveBeenCalled();
     set(fresh, 4);
-    expect(lookup).toHaveBeenCalledTimes(2);
+    expect(lookup).not.toHaveBeenCalled();
     expect(core.invoke("getUniform", [program, fresh])).toBe(4);
     core.invoke("deleteProgram", [program]);
     set(fresh, 5);
@@ -1133,7 +1133,7 @@ describe("JS hot uniform setters", () => {
     core.invoke("useProgram", [null]);
     lookup.mockClear();
     set(fresh);
-    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(lookup).not.toHaveBeenCalled();
     expect(core.getError()).toBe(GL.INVALID_OPERATION);
     core.markLost();
     expect(core.getError()).toBe(GL.CONTEXT_LOST_WEBGL);
@@ -1144,6 +1144,67 @@ describe("JS hot uniform setters", () => {
     expect(lookup).not.toHaveBeenCalled();
     expect(core.getError()).toBe(GL.NO_ERROR);
     foreignCore.dispose();
+    core.dispose();
+  });
+
+  it("writes aligned matrix columns without overwriting padding or the other stage", () => {
+    const { core, host } = createContext([], {
+      uniforms: [
+        { name: "m", type: GL.FLOAT_MAT3, size: 1, vertexOffset: 0, fragmentOffset: 16, arrayStride: 0, matrixStride: 16 },
+        { name: "p", type: GL.FLOAT, size: 1, vertexOffset: 12, fragmentOffset: 28, arrayStride: 0, matrixStride: 0 },
+        { name: "n", type: GL.FLOAT_MAT4, size: 1, vertexOffset: 48, fragmentOffset: null, arrayStride: 0, matrixStride: 16 },
+      ],
+      vertexUniformBufferSize: 112, fragmentUniformBufferSize: 64,
+    });
+    const { program } = createLinkedProgram(core);
+    core.invoke("useProgram", [program]);
+    const loc = (name: string) => core.invoke("getUniformLocation", [program, name]);
+    const m = loc("m"), n = loc("n");
+    const values = new Float32Array([1, 2, 3, 4, -0, 6, 7, 8, 9]);
+    const mat4 = Float32Array.from({ length: 16 }, (_, i) => i + 1);
+    core.invoke("uniform1f", [loc("p"), 99]);
+    core.invoke("uniformMatrix3fv", [m, false, values]);
+    core.invoke("uniformMatrix4fv", [n, false, mat4]);
+    expect(core.invoke("getUniform", [program, m])).toEqual(values);
+    expect(core.invoke("getUniform", [program, n])).toEqual(mat4);
+    core.drawArrays!(GL.TRIANGLES, 0, 3);
+    const { vertexUniforms, fragmentUniforms } = host.draw.mock.lastCall![0];
+    const words = (bytes: Uint8Array, offset: number) =>
+      Array.from({ length: 12 }, (_, i) => new DataView(bytes.buffer, bytes.byteOffset).getFloat32(offset + i * 4, true));
+    expect(words(vertexUniforms, 0)).toEqual([1, 2, 3, 99, 4, -0, 6, 0, 7, 8, 9, 0]);
+    expect(words(fragmentUniforms, 16)).toEqual(words(vertexUniforms, 0));
+    core.dispose();
+  });
+
+  it("keeps repeat proof after no-op raster setters and falls back on a real state change", () => {
+    const { core, host } = createContext([]);
+    const repeat = vi.fn<NonNullable<SemanticHost["drawRepeatUniforms"]>>(() => true);
+    Object.assign(host, { drawRepeatUniforms: repeat });
+    const { program } = createLinkedProgram(core);
+    core.invoke("useProgram", [program]);
+    const draw = () => core.drawArrays!(GL.TRIANGLES, 0, 3);
+    draw();
+    const [anchor] = host.draw.mock.lastCall!;
+    core.invoke("disable", [GL.BLEND]);
+    core.invoke("enable", [GL.DITHER]);
+    core.invoke("depthMask", [true]);
+    core.invoke("colorMask", [true, true, true, true]);
+    core.invoke("viewport", [0, 0, 64, 32]);
+    core.invoke("scissor", [0, 0, 64, 32]);
+    core.invoke("blendFunc", [GL.ONE, GL.ZERO]);
+    core.invoke("blendFuncSeparate", [GL.ONE, GL.ZERO, GL.ONE, GL.ZERO]);
+    core.invoke("cullFace", [GL.BACK]);
+    core.invoke("frontFace", [GL.CCW]);
+    core.invoke("depthFunc", [GL.LESS]);
+    core.invoke("stencilMask", [0xffffffff]);
+    draw();
+    expect(host.draw).toHaveBeenCalledTimes(1);
+    expect(repeat).toHaveBeenCalledExactlyOnceWith(anchor, expect.any(Uint8Array), expect.any(Uint8Array), true, false);
+    core.invoke("depthMask", [false]);
+    draw();
+    expect(host.draw).toHaveBeenCalledTimes(2);
+    expect(host.draw.mock.lastCall![0].state.depthMask).toBe(false);
+    expect(anchor.state.depthMask).toBe(true);
     core.dispose();
   });
 
@@ -1287,12 +1348,12 @@ it('keeps one validated array proof through prefix decline and covered changes',
     f.draw(false, 0, 1);
     const first = f.last(), proof = f.internal.lastDrawProof;
     f.draw(false, 0, 3);
-    expect(range).toHaveBeenLastCalledWith(first, 0, 3, undefined);
+    expect(range).toHaveBeenLastCalledWith(first, 0, 3, undefined, false);
     const expanded = f.last();
     expect(expanded).toMatchObject({ first: 0, count: 3, vertexCount: 3 });
     expect(expanded.attributes).toBe(first.attributes);
     f.draw(false, 1, 2);
-    expect(range).toHaveBeenLastCalledWith(expanded, 1, 2, undefined);
+    expect(range).toHaveBeenLastCalledWith(expanded, 1, 2, undefined, false);
     expect(f.host.draw).toHaveBeenCalledTimes(2);
     expect(f.internal.lastDrawProof).toBe(proof);
     f.draw(false, 1, 3);

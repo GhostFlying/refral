@@ -1,5 +1,5 @@
 import { createRasterState, GL, isDrawMode, vertexComponentBytes } from '@refral/core-api';
-import { createDirectCommands, noDirectCommand } from './direct.js';
+import { bindContextExport, createDirectCommands, noDirectCommand } from './direct.js';
 import {
   createCommandBatch, Reader, compactFragmentUniforms, geometryReference, rasterReference, textureReference,
   drawReferenceMask, validatedDrawRuns, validatedRangeRepeats, resetDrawReferences, drawRunFrame, type BatchDrawReferences,
@@ -191,12 +191,12 @@ export function prepareRustDrawingCores(module: WebAssembly.Module) {
     const id = next++;
     const instance = raw ??= new WebAssembly.Instance(module, {}).exports;
     const select = instance.rf_select_context as (id: number) => void;
+    const ensureSelected = () => {
+      if (active !== id) { select(id); active = id; }
+    };
     const bound: Record<string, WebAssembly.ExportValue> = {};
     for (const [name, entry] of Object.entries(instance)) {
-      bound[name] = typeof entry !== 'function' ? entry : (...args: number[]) => {
-        if (active !== id) { select(id); active = id; }
-        return entry(...args);
-      };
+      bound[name] = typeof entry === 'function' ? bindContextExport(entry, ensureSelected) : entry;
     }
     try {
       const core = drawingCoreFromExports(bound, options, services);
@@ -381,7 +381,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     }
   }
   function syncSurface(): void {
-    const { width, height } = surface;
+    const { width, height } = surface.readSize?.() ?? surface;
     if (direct) direct.surface(width, height);
     else command('setSurfaceSize', [width, height]);
   }
@@ -1201,7 +1201,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     clear(mask: number): void {
       const transport = batch;
       if (transport) {
-        transport.surface(surface.width, surface.height);
+        transport.surface();
         if (batch === transport && transport.clear(mask)) {
           schedule();
           return;
@@ -1264,7 +1264,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     drawArrays(mode: number, first: number, count: number): void {
       const transport = batch;
       if (transport) {
-        transport.surface(surface.width, surface.height);
+        transport.surface();
         if (batch === transport) {
           transport.writeDrawArrays(mode, first, count);
           schedule();
@@ -1276,7 +1276,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     drawElements(mode: number, count: number, type: number, offset: number): void {
       const transport = batch;
       if (transport) {
-        transport.surface(surface.width, surface.height);
+        transport.surface();
         if (batch === transport) {
           transport.writeDrawElements(mode, count, type, offset);
           schedule();
@@ -1306,7 +1306,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
           case 'drawArrays':
           case 'drawElements':
             triedBatch = true;
-            transport.surface(surface.width, surface.height);
+            transport.surface();
             queued = batch === transport && (operation === 'drawArrays' ? transport.drawArrays(args) : transport.drawElements(args));
             break;
           default: break;
@@ -1364,8 +1364,9 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
         return core[operation]();
       }
       if (batch) {
-        if (operation === 'clear') batch.surface(surface.width, surface.height);
-        if (!triedBatch && batch.enqueue(operation, args)) {
+        const current = batch;
+        if (operation === 'clear') current.surface();
+        if (!triedBatch && batch === current && current.enqueue(operation, args)) {
           schedule();
           return undefined;
         }

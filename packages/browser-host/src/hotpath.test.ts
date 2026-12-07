@@ -851,7 +851,11 @@ it('continues a live run by identity without resolving the target, but observes 
   const resolveTarget = vi.spyOn(host as unknown as { resolveTarget: typeof host['resolveTarget'] }, 'resolveTarget');
   const polls = takeRecords.mock.calls.length;
   const guardHits = host.stats.canvasResizeGuardHits;
-  host.draw(op);
+  const vertex = new Uint8Array(16).fill(7);
+  expect(host.drawRepeatUniforms({ ...op }, vertex, op.fragmentUniforms, true)).toBe(false);
+  expect(host.drawRepeatUniforms(op, vertex, op.fragmentUniforms, true)).toBe(true);
+  vertex.fill(9);
+  expect([...host['pendingRun']!.data.subarray(16, 32)]).toEqual(new Array(16).fill(7));
   expect(resolveTarget).not.toHaveBeenCalled();
   expect(takeRecords).toHaveBeenCalledTimes(polls);
   expect(host.stats.canvasResizeGuardHits).toBe(guardHits + 1);
@@ -861,6 +865,7 @@ it('continues a live run by identity without resolving the target, but observes 
   // assignments must nevertheless drain the old rows before drawing again.
   mutate(5);
   mutate(4);
+  expect(host.drawRepeatUniforms(op, vertex, op.fragmentUniforms, true)).toBe(false);
   host.draw(op);
   expect(takeRecords.mock.calls.length).toBeGreaterThan(polls);
   expect(host['pendingRun']).toBeUndefined();
@@ -892,12 +897,69 @@ it('uploads a validated slab in chunks, including row zero exactly once and an o
   expect(await status).toBe('ready');
   pass.draw.mockClear();
   host.drawRun(op, slab, 16, 4);
-  expect(pass.draw.mock.calls).toEqual([[3, 2, 0, 0], [3, 2, 0, 0], [3, 1, 0]]);
+  expect(pass.draw.mock.calls).toEqual([[3, 2, 0, 0], [3, 2, 0, 0]]);
   expect(upload).toEqual([]);
   host.flush();
+  expect(pass.draw.mock.calls.slice(0, 3)).toEqual([[3, 2, 0, 0], [3, 2, 0, 0], [3, 1, 0]]);
   expect(upload).toEqual([[...new Array(16).fill(1), ...new Array(16).fill(2),
     ...new Array(224).fill(0), ...new Array(16).fill(3), ...new Array(16).fill(4)]]);
   expect(host.stats).toMatchObject({ draws: 10, physicalDraws: 8, fusedDraws: 4, fusedRuns: 2, ordinaryDraws: 6 });
+  await host.dispose();
+});
+
+it('packs owned rows from distinct replies into one run and closes it before a fragment change', async () => {
+  const ready = deferred<string>();
+  const { host, pass } = fixture(true, undefined, { mode: 'ready', cutoff: 2, bindingBytes: 64, pipeline: ready.resolve });
+  const op = { ...operation(), program: certified(), fragmentUniforms: new Uint8Array(16).fill(5) };
+  const row = (n: number) => new Uint8Array(16).fill(n);
+  host.drawRun(op, row(0), 16, 1);
+  expect(await ready.promise).toBe('ready');
+  host.flush();
+  pass.draw.mockClear();
+
+  const submit = (first: number, second: number, fragment = 5) => {
+    const template = { ...op, target: { ...op.target }, state: { ...op.state },
+      vertexUniforms: row(first), fragmentUniforms: row(fragment) };
+    const extra = row(second);
+    host.drawRun(template, extra, 16, 1);
+    template.vertexUniforms.fill(99);
+    template.fragmentUniforms.fill(99);
+    extra.fill(99);
+  };
+  submit(1, 2);
+  expect(pass.draw).not.toHaveBeenCalled();
+  expect([...host['pendingRun']!.data.slice(0, 32)]).toEqual([...row(1), ...row(2)]);
+  submit(3, 4);
+  expect(pass.draw.mock.calls).toEqual([[3, 4, 0, 0]]);
+  submit(5, 6);
+  submit(7, 8, 9);
+  expect(pass.draw.mock.calls).toEqual([[3, 4, 0, 0], [3, 2, 0, 0]]);
+  expect(host['pendingRun']!.seed.operation.fragmentUniforms).toEqual(row(9));
+  host.orderedDrawBarrier();
+  expect(pass.draw.mock.calls).toEqual([[3, 4, 0, 0], [3, 2, 0, 0], [3, 2, 0, 0]]);
+  expect(host.stats).toMatchObject({ draws: 10, fusedDraws: 8, physicalDraws: 5 });
+  await host.dispose();
+});
+
+it('observes dimension getters only when the DOM resize guard misses', async () => {
+  const { host, canvas, mutate, guard } = canvasResizeFixture();
+  let width = canvas.width;
+  const getter = vi.fn(() => width);
+  Object.defineProperty(canvas, 'width', { get: getter, set(value: number) { width = value; } });
+  const read = host.surface.readSize!;
+  expect(read()).toMatchObject({ width: 4, height: 4 });
+  getter.mockClear();
+  for (let i = 0; i < 20_000; i++) expect(read().width).toBe(4);
+  expect(getter).not.toHaveBeenCalled();
+  mutate(5);
+  expect(read().width).toBe(5);
+  expect(getter).toHaveBeenCalled();
+  guard.arm.mockReturnValueOnce(null as never);
+  mutate();
+  read();
+  const reads = getter.mock.calls.length;
+  read();
+  expect(getter.mock.calls.length).toBeGreaterThan(reads);
   await host.dispose();
 });
 
@@ -1526,6 +1588,8 @@ it('admits only the configured validated bulk length outside the ordinary predic
   expect(await ready.promise).toBe('ready');
   host.flush();
   host.drawRun(op, new Uint8Array(63 * 16), 16, 63);
+  expect(host.stats).toMatchObject({ draws: 191, fusedDraws: 0, physicalDraws: 127 });
+  host.flush();
   expect(host.stats).toMatchObject({ draws: 191, fusedDraws: 64, physicalDraws: 128 });
   await host.dispose();
 });

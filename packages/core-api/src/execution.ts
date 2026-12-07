@@ -5,6 +5,8 @@ import type { TextureVersion } from './resources.js';
 export interface DrawingSurface {
   readonly width: number;
   readonly height: number;
+  /** Synchronously observe both dimensions. The host may reuse a guarded snapshot. */
+  readSize?(): { readonly width: number; readonly height: number };
   /** Replay preceding draws before an observed canvas resize. Check synchronously before queuing or replaying draws. */
   bindResizeBarrier?(replay: () => void): () => void;
   /** Consume a synchronous batch reply after the resize barrier has already been polled. */
@@ -226,7 +228,13 @@ export interface DrawOperation {
 }
 export interface SemanticHost {
   readonly limits: { readonly maxTextureDimension2D: number; readonly maxBufferSize?: number };
-  draw(operation: DrawOperation): void;
+  /** surfaceObserved records a synchronous readSize() for this default draw
+   * with no intervening external calls. */
+  draw(operation: DrawOperation, surfaceObserved?: boolean): void;
+  /** Append an identical validated draw to an active run. On success the host
+   * has consumed both live stage blocks and retains no views of them. */
+  drawRepeatUniforms?(anchor: DrawOperation, vertex: Uint8Array, fragment: Uint8Array,
+    fragmentUnchanged: boolean, surfaceObserved?: boolean): boolean;
   /**
    * Execute a validated sequence in arrival order. The template is row zero;
    * the immutable slab contains exactly extraCount additional stride-byte
@@ -236,7 +244,7 @@ export interface SemanticHost {
   /** Try an adjacent, validated array draw with the same state and fragment bytes as the anchor.
    * Undefined vertex bytes mean the preceding draw's V is still current. Consume supplied bytes
    * synchronously. False leaves the draw unissued, so the caller can submit a full operation. */
-  drawRangeRepeat?(anchor: DrawOperation, first: number, count: number, vertex?: Uint8Array): boolean;
+  drawRangeRepeat?(anchor: DrawOperation, first: number, count: number, vertex?: Uint8Array, surfaceObserved?: boolean): boolean;
   /** Close deferred execution before a mutation without a resource publication callback. */
   orderedDrawBarrier?(): void;
   /** Drop unencoded draws and suppress pending optional work on a lost context. */

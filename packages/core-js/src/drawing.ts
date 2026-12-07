@@ -6,7 +6,7 @@ import type {
   ReadPixelsPlan, ReadPixelsRequest, DomTextureUploadPlan, DomTextureUploadRequest,
 } from "@refral/core-api";
 import { JsBufferCore } from "./buffers.js";
-import { SemanticContext, UniformLocation } from "./context.js";
+import { SemanticContext, type UniformLocation } from "./context.js";
 import { framebufferAttachmentPoint } from "./resources.js";
 import type { LogicalObject } from "./resources.js";
 
@@ -133,10 +133,9 @@ class RegistryCompiler implements Compiler {
 export class JsDrawingCore extends JsBufferCore implements DrawingCore {
   private readonly context: SemanticContext;
   private readonly registryCompiler: RegistryCompiler;
-  private readonly objectSlots = new Map<number, ObjectSlot>();
+  private readonly objectSlots: (ObjectSlot | undefined)[] = [];
   private readonly reusableSlots: number[] = [];
   private readonly objectHandles = new WeakMap<object, DrawingHandle>();
-  private canonicalHandles = new WeakMap<object, DrawingObject>();
   private readonly locations = new Map<ProgramObject, Set<number>>();
   private nextObjectSlot = 1;
   private drawingDisposed = false;
@@ -154,7 +153,7 @@ export class JsDrawingCore extends JsBufferCore implements DrawingCore {
     const handle = value as LogicalHandle;
     if (handle.kind !== kind || handle.contextId !== this.contextId ||
         !isPositiveU32(handle.slot) || !isPositiveU32(handle.generation)) return null;
-    const slot = this.objectSlots.get(handle.slot);
+    const slot = this.objectSlots[handle.slot - 1];
     return slot ? { handle, slot } : null;
   }
 
@@ -201,11 +200,10 @@ export class JsDrawingCore extends JsBufferCore implements DrawingCore {
       this.context.recordError(GL.OUT_OF_MEMORY);
       return null;
     }
-    const generation = (this.objectSlots.get(number)?.generation ?? 0) + 1;
+    const generation = (this.objectSlots[number - 1]?.generation ?? 0) + 1;
     const handle = Object.freeze({ kind, contextId: this.contextId, slot: number, generation }) as DrawingHandle;
-    this.objectSlots.set(number, { kind, generation, value });
+    this.objectSlots[number - 1] = { kind, generation, value };
     this.objectHandles.set(value, handle);
-    this.canonicalHandles.set(handle, value);
     if (kind === "texture") (value as TextureObject).handle = handle as TextureHandle;
     else if (kind === "renderbuffer") (value as RenderbufferObject).handle = handle as RenderbufferHandle;
     if (kind === "uniform-location") {
@@ -220,10 +218,9 @@ export class JsDrawingCore extends JsBufferCore implements DrawingCore {
   private retire(value: object): void {
     const handle = this.objectHandles.get(value);
     if (!handle) return;
-    const slot = this.objectSlots.get(handle.slot)!;
+    const slot = this.objectSlots[handle.slot - 1]!;
     slot.value = null;
     this.objectHandles.delete(value);
-    this.canonicalHandles.delete(handle);
     if (slot.generation < MAX_U32) this.reusableSlots.push(handle.slot);
   }
 
@@ -231,7 +228,7 @@ export class JsDrawingCore extends JsBufferCore implements DrawingCore {
     const locations = this.locations.get(program);
     if (!locations) return;
     for (const number of locations) {
-      const value = this.objectSlots.get(number)?.value;
+      const value = this.objectSlots[number - 1]?.value;
       if (value) this.retire(value);
     }
     this.locations.delete(program);
@@ -260,9 +257,16 @@ export class JsDrawingCore extends JsBufferCore implements DrawingCore {
 
   private resolveLocation(handle: unknown): LocationObject | null {
     if (handle === null || this.context.isContextLost()) return null;
-    const canonical = this.canonicalHandles.get(handle as object);
-    return canonical instanceof UniformLocation ? canonical
-      : this.resolveObject(handle, "uniform-location") as LocationObject | null;
+    const location = handle as LogicalHandle | undefined;
+    if (location?.contextId === this.contextId && location.kind === "uniform-location" &&
+        typeof location.slot === "number") {
+      const entry = this.objectSlots[location.slot - 1];
+      if (entry?.generation === location.generation && entry.kind === "uniform-location" && entry.value) {
+        return entry.value as LocationObject;
+      }
+    }
+    this.context.recordError(GL.INVALID_OPERATION);
+    return null;
   }
 
   uniform1f(handle: LogicalHandle | null, x: number): void {
@@ -536,8 +540,7 @@ export class JsDrawingCore extends JsBufferCore implements DrawingCore {
     super.dispose();
     this.context.dispose();
     this.registryCompiler.dispose();
-    this.canonicalHandles = new WeakMap();
-    this.objectSlots.clear();
+    this.objectSlots.length = 0;
     this.reusableSlots.length = 0;
     this.locations.clear();
   }

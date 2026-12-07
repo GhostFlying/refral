@@ -27,6 +27,26 @@ export function handle(arg: unknown, kind: LogicalHandle['kind']) {
   return value.contextId || value.slot || value.generation ? value : undefined;
 }
 
+/** Keep the shared-instance selection check without creating an argument
+ * array or calling the Wasm hot exports with a spread. */
+export function bindContextExport(entry: Function, select: () => void): WebAssembly.ExportValue {
+  switch (entry.length) {
+    case 0: return () => { select(); return entry(); };
+    case 1: return (a: number) => { select(); return entry(a); };
+    case 2: return (a: number, b: number) => { select(); return entry(a, b); };
+    case 3: return (a: number, b: number, c: number) => { select(); return entry(a, b, c); };
+    case 4: return (a: number, b: number, c: number, d: number) =>
+      { select(); return entry(a, b, c, d); };
+    case 5: return (a: number, b: number, c: number, d: number, e: number) =>
+      { select(); return entry(a, b, c, d, e); };
+    case 6: return (a: number, b: number, c: number, d: number, e: number, f: number) =>
+      { select(); return entry(a, b, c, d, e, f); };
+    case 8: return (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) =>
+      { select(); return entry(a, b, c, d, e, f, g, h); };
+    default: return function () { select(); return entry.apply(undefined, arguments); };
+  }
+}
+
 export function createDirectCommands(exports: WebAssembly.Exports,
   memory: (pointer: number, bytes: number) => Uint8Array) {
   const version = exports.rf_direct_command_protocol_version;

@@ -2620,6 +2620,36 @@ it('retains owned vertex bytes and drain-local executable and default-target cac
   } finally { core.dispose(); }
 });
 
+it('retains a local compact scalar when a genuine foreign location has the same slot and generation', () => {
+  const prepared = prepareRustDrawingCores(module);
+  const states = [setup(31, undefined, undefined, undefined, prepared), setup(32, undefined, undefined, undefined, prepared)];
+  try {
+    const linked = states.map(state => {
+      state.setLayout({
+        vertexUniformBufferSize: 16, fragmentUniformBufferSize: 0,
+        uniforms: [{ name: 'u_value', type: GL.FLOAT, size: 1, vertexOffset: 0, fragmentOffset: null,
+          arrayStride: 0, matrixStride: 0 }],
+      });
+      const { program } = scene(state.core);
+      return { program, loc: state.core.invoke('getUniformLocation', [program, 'u_value']) as LogicalHandle };
+    });
+    const [{ core }, peer] = states as [typeof states[number], typeof states[number]];
+    const [local, foreign] = linked as [typeof linked[number], typeof linked[number]];
+    expect(foreign.loc).toMatchObject({ slot: local.loc.slot, generation: local.loc.generation });
+    core.uniform1f!(local.loc, -0);
+    peer.core.uniform1f!(foreign.loc, Infinity);
+    core.uniform1f!(foreign.loc, 7);
+    core.uniform1f!(null, 8);
+    expect(core.getError()).toBe(GL.INVALID_OPERATION);
+    expect(core.getError()).toBe(GL.NO_ERROR);
+    expect(core.invoke('getUniform', [local.program, local.loc])).toBe(-0);
+    expect(peer.core.invoke('getUniform', [foreign.program, foreign.loc])).toBe(Infinity);
+    expect(peer.core.getError()).toBe(GL.NO_ERROR);
+  } finally {
+    for (const { core } of states) core.dispose();
+  }
+});
+
 it('checks the skipped inactive fragment length against the draw record boundary', () => {
   const { state } = observeBatchDraws(() => setup(), {
     drawRecord(records, offset, size) {
@@ -2809,12 +2839,17 @@ it('keeps owned run rows and retired geometry through a capacity drain, memory g
       expect(core.getError()).toBe(GL.NO_ERROR);
       core.invoke('bindVertexArrayOES', [vao]);
     });
-    for (let i = 0; i < 2500; i++) run.draw(i);
+    const drawCount = 2700;
+    const compactScalar = WebAssembly.Module.exports(module).some(entry => entry.name === 'rf_batch_uniform1f_local_opcode');
+    const firstDrain = Math.floor((128 * 1024) / (compactScalar ? 52 : 60));
+    for (let i = 0; i < drawCount; i++) run.draw(i);
     core.invoke('bindVertexArrayOES', [null]);
     core.invoke('deleteVertexArrayOES', [vao]);
     expect(core.getError()).toBe(GL.NO_ERROR);
     expect(batches.filter(b => b.kinds.includes(6)).length).toBeGreaterThan(1);
-    expect(draws.map(d => firstFloat(d.vertexUniforms))).toEqual([0, 2184, ...Array.from({ length: 2499 }, (_, i) => i + 1)]);
+    expect(draws.map(d => firstFloat(d.vertexUniforms))).toEqual(
+      [0, firstDrain, ...Array.from({ length: drawCount - 1 }, (_, i) => i + 1)],
+    );
     expect(draws.filter((_, i) => i !== 1).every(d => d.attributes[0].data?.[0] === 73)).toBe(true);
     expect(core.createBuffer()).toMatchObject({ slot: retired.slot, generation: retired.generation + 1 });
   } finally { core.dispose(); }

@@ -3,16 +3,13 @@ import { handle, lists, littleEndian, scalars } from './direct.js';
 import type { DrawGeometry } from './render.js';
 
 const capacity = 128 * 1024;
-const typedArray = Object.getPrototypeOf(Uint8Array.prototype);
-const typedArrayBuffer = Object.getOwnPropertyDescriptor(typedArray, 'buffer')!.get!;
-const typedArrayOffset = Object.getOwnPropertyDescriptor(typedArray, 'byteOffset')!.get!;
-const fixedVectorWords = new WeakMap<Float32Array, Uint32Array>();
 const baseNumericCommands = new Map([
   ['clear', [23, 1]],
   ['viewport', [24, 4]], ['scissor', [25, 4]], ['enable', [26, 1]], ['disable', [27, 1]],
 ]);
 const frontFaceOpcode = 28;
 const uniform1fOpcode = 29;
+const uniform1fLocalOpcode = 64;
 const extendedNumericCommands = new Map(baseNumericCommands).set('frontFace', [frontFaceOpcode, 1]);
 const bindBufferOpcode = 30;
 const bindTextureOpcode = 31;
@@ -188,19 +185,59 @@ export function createCommandBatch(exports: WebAssembly.Exports,
   const numericMax = exports.rf_batch_numeric_opcode_max;
   const scalarOpcode = exports.rf_batch_uniform1f_opcode;
   const narrowScalar = typeof scalarOpcode === 'function' && scalarOpcode() === uniform1fOpcode;
+  const localOpcode = exports.rf_batch_uniform1f_local_opcode;
+  const localScalar = typeof localOpcode === 'function' && localOpcode() === uniform1fLocalOpcode;
   const hasFrontFace = typeof numericMax === 'function' && numericMax() >= frontFaceOpcode;
   const numericCommands = hasFrontFace ? extendedNumericCommands : baseNumericCommands;
   const pointer = open() as number;
   if (!pointer) return null;
   let bytes = memory(pointer, capacity);
-  let view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const floatView = () => bytes.byteOffset % 4 === 0 ? new Float32Array(bytes.buffer, bytes.byteOffset, capacity / 4) : undefined;
-  let floats = floatView();
-  const intView = () => floats && new Int32Array(floats.buffer, floats.byteOffset, floats.length);
-  let ints = intView();
+  let words: Uint32Array | undefined;
+  let ints: Int32Array | undefined;
+  let floats: Float32Array | undefined;
+  let doubles: Float64Array | undefined;
+  let unaligned: DataView | undefined;
+  let doubleOffset: number;
+  const scratch = new Float64Array(4);
+  const doubleWords = new Uint32Array(scratch.buffer);
+  function bindViews(): void {
+    const { buffer, byteOffset } = bytes;
+    doubleOffset = byteOffset % 8;
+    // Current Rust aligns the slab. Accept legacy allocations even when
+    // their allocator provided only byte alignment.
+    if (byteOffset % 4) {
+      unaligned = new DataView(buffer, byteOffset, capacity);
+      words = ints = floats = doubles = undefined;
+    } else {
+      unaligned = undefined;
+      words = new Uint32Array(buffer, byteOffset, capacity / 4);
+      ints = new Int32Array(buffer, byteOffset, capacity / 4);
+      floats = new Float32Array(buffer, byteOffset, capacity / 4);
+      doubles = new Float64Array(buffer, byteOffset - doubleOffset, capacity / 8);
+    }
+  }
+  bindViews();
+
+  function u32(at: number, value: number): void {
+    if (words) words[at >>> 2] = value;
+    else unaligned!.setUint32(at, value, true);
+  }
+
+  function f64(at: number, value: number): void {
+    if (!words) {
+      unaligned!.setFloat64(at, value, true);
+    } else if ((at + doubleOffset) % 8 === 0) {
+      doubles![(at + doubleOffset) >>> 3] = value;
+    } else {
+      // V1 records are word-aligned, so some doubles straddle two
+      // aligned entries. Keep their original IEEE words and framing.
+      scratch[0] = value;
+      words[at >>> 2] = doubleWords[0]!;
+      words[(at >>> 2) + 1] = doubleWords[1]!;
+    }
+  }
   let cursor = 0;
-  let width = surface.width;
-  let height = surface.height;
+  let { width, height } = surface;
   const pollResize = surface.bindResizeBarrier?.(replay);
   let pendingAcknowledgments: Acknowledge[] | undefined;
   const stats: RustCommandBatchStats = {
@@ -257,11 +294,9 @@ export function createCommandBatch(exports: WebAssembly.Exports,
     while (cursor + length > capacity) drain();
     if (bytes.byteLength === 0) {
       bytes = memory(pointer, capacity);
-      view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      floats = floatView();
-      ints = intView();
+      bindViews();
     }
-    view.setUint32(cursor, opcode, true);
+    u32(cursor, opcode);
     const start = cursor + 4;
     cursor += length;
     stats.commands++;
@@ -269,31 +304,43 @@ export function createCommandBatch(exports: WebAssembly.Exports,
   }
 
   function writeHandle(start: number, object: NonNullable<ReturnType<typeof handle>>): void {
-    view.setUint32(start, object.contextId, true);
-    view.setUint32(start + 4, object.slot, true);
-    view.setUint32(start + 8, object.generation, true);
+    u32(start, object.contextId);
+    u32(start + 4, object.slot);
+    u32(start + 8, object.generation);
+  }
+
+  function writeFourDoubles(start: number, x: number, y: number, z: number, w: number): void {
+    if (!words) {
+      unaligned!.setFloat64(start, x, true);
+      unaligned!.setFloat64(start + 8, y, true);
+      unaligned!.setFloat64(start + 16, z, true);
+      unaligned!.setFloat64(start + 24, w, true);
+    } else if ((start + doubleOffset) % 8 === 0) {
+      const i = (start + doubleOffset) >>> 3, f = doubles!;
+      f[i] = x; f[i + 1] = y; f[i + 2] = z; f[i + 3] = w;
+    } else {
+      scratch[0] = x; scratch[1] = y; scratch[2] = z; scratch[3] = w;
+      words.set(doubleWords, start >>> 2);
+    }
   }
 
   function writeNumbers(start: number, args: unknown[], first: number): void {
-    for (let i = 0; i < 4; i++) view.setFloat64(start + 8 * i, (args[first + i] as number | undefined) ?? 0, true);
+    writeFourDoubles(start, args[first] as number, (args[first + 1] as number | undefined) ?? 0,
+      (args[first + 2] as number | undefined) ?? 0, (args[first + 3] as number | undefined) ?? 0);
   }
 
-  function writeNumeric(opcode: number, x: number, y = 0, z = 0, w = 0): boolean {
-    const start = begin(36, opcode);
-    view.setFloat64(start, x, true);
-    view.setFloat64(start + 8, y, true);
-    view.setFloat64(start + 16, z, true);
-    view.setFloat64(start + 24, w, true);
+  function writeNumeric(opcode: number, x: number, y: number = 0, z: number = 0, w: number = 0): boolean {
+    writeFourDoubles(begin(36, opcode), x, y, z, w);
     return true;
   }
 
   function writeState(state: typeof activeTextureState, x: number, y?: number, z?: number, w?: number): boolean {
     if (!hasState) return false;
     const start = begin(state.length, state.opcode);
-    view.setUint32(start, x, true);
-    if (y !== undefined) view.setUint32(start + 4, y, true);
-    if (z !== undefined) view.setUint32(start + 8, z, true);
-    if (w !== undefined) view.setUint32(start + 12, w, true);
+    u32(start, x);
+    if (y !== undefined) u32(start + 4, y);
+    if (z !== undefined) u32(start + 8, z);
+    if (w !== undefined) u32(start + 12, w);
     return true;
   }
 
@@ -302,10 +349,7 @@ export function createCommandBatch(exports: WebAssembly.Exports,
     if (!object) return false;
     const start = begin(48, opcode);
     writeHandle(start, object);
-    view.setFloat64(start + 12, x, true);
-    view.setFloat64(start + 20, y, true);
-    view.setFloat64(start + 28, z, true);
-    view.setFloat64(start + 36, 0, true);
+    writeFourDoubles(start + 12, x, y, z, 0);
     return true;
   }
 
@@ -323,7 +367,7 @@ export function createCommandBatch(exports: WebAssembly.Exports,
     // immediate path, including its original error and validation order.
     if (!object || (value !== null && (object.contextId !== contextId || !object.slot || !object.generation))) return false;
     const start = begin(20, opcode);
-    view.setUint32(start, target, true);
+    u32(start, target);
     writeHandle(start + 4, object);
     return true;
   }
@@ -348,10 +392,11 @@ export function createCommandBatch(exports: WebAssembly.Exports,
       const value = args[index];
       const kind = state.signature[index];
       if (kind === 'd') {
-        view.setFloat64(start, value as number, true);
+        f64(start, value as number);
         start += 8;
       } else {
-        view.setUint32(start, kind === 'b' ? Number(value) : value as number, true);
+        if (kind === 'i' && ints) ints[start >>> 2] = value as number;
+        else u32(start, kind === 'b' ? Number(value) : value as number);
         start += 4;
       }
     }
@@ -361,41 +406,41 @@ export function createCommandBatch(exports: WebAssembly.Exports,
   function writeUniform1f(location: unknown, x: number): boolean {
     const object = handle(location, 'uniform-location');
     if (!object) return false;
-    const start = narrowScalar ? begin(24, uniform1fOpcode) : begin(48, 0);
-    writeHandle(start, object);
-    view.setFloat64(start + 12, x, true);
-    if (!narrowScalar) {
-      view.setFloat64(start + 20, 0, true);
-      view.setFloat64(start + 28, 0, true);
-      view.setFloat64(start + 36, 0, true);
+    if (localScalar && (location === null || (object.contextId === contextId && object.slot && object.generation))) {
+      const start = begin(16, uniform1fLocalOpcode);
+      u32(start, object.slot);
+      u32(start + 4, object.generation);
+      if (floats) floats[(start + 8) >>> 2] = x;
+      else unaligned!.setFloat32(start + 8, x, true);
+    } else if (narrowScalar) {
+      const start = begin(24, uniform1fOpcode);
+      writeHandle(start, object);
+      f64(start + 12, x);
+    } else {
+      return writeScalar(0, location, x);
     }
     return true;
   }
 
   function uniform1f(args: unknown[]): boolean {
-    return narrowScalar && args.length === 2 && typeof args[1] === 'number' && writeUniform1f(args[0], args[1]);
+    return (localScalar || narrowScalar) && args.length === 2 &&
+      typeof args[1] === 'number' && writeUniform1f(args[0], args[1]);
   }
 
   function writeFixedFloatVector(location: unknown, values: Float32Array, width: 3 | 4): boolean {
-    let words = fixedVectorWords.get(values);
-    if (!words) {
-      words = new Uint32Array(typedArrayBuffer.call(values) as ArrayBufferLike,
-        typedArrayOffset.call(values) as number, width);
-      fixedVectorWords.set(values, words);
-    }
-    // Reserve only after consumption. begin() can drain, reenter JS and grow Wasm memory.
-    // Read the original words, including noncanonical NaNs, without converting to JS floats.
-    const x = words[0]!, y = words[1]!, z = words[2]!, w = width === 4 ? words[3]! : 0;
     const object = handle(location, 'uniform-location');
     if (!object) return false;
-    const start = begin(24 + width * 4, width === 3 ? 10 : 11);
+    const length = 24 + width * 4;
+    // The ordinary path consumes the typed words directly. Take a private
+    // copy only if capacity can replay JS and detach/mutate the source.
+    if (cursor + length > capacity) values = new Float32Array(values);
+    const start = begin(length, width === 3 ? 10 : 11);
     writeHandle(start, object);
-    view.setUint32(start + 12, 0, true);
-    view.setUint32(start + 16, width, true);
-    view.setUint32(start + 20, x, true);
-    view.setUint32(start + 24, y, true);
-    view.setUint32(start + 28, z, true);
-    if (width === 4) view.setUint32(start + 32, w, true);
+    u32(start + 12, 0);
+    u32(start + 16, width);
+    // Same-kind set preserves even noncanonical NaN payloads.
+    if (floats) floats.set(values, (start + 20) >>> 2);
+    else bytes.set(new Uint8Array(values.buffer, values.byteOffset, width * 4), start + 20);
     return true;
   }
 
@@ -409,12 +454,7 @@ export function createCommandBatch(exports: WebAssembly.Exports,
   }
 
   function writeDrawArrays(mode: number, first: number, count: number): boolean {
-    const start = begin(36, 21);
-    view.setFloat64(start, mode, true);
-    view.setFloat64(start + 8, first, true);
-    view.setFloat64(start + 16, count, true);
-    view.setFloat64(start + 24, 0, true);
-    return true;
+    return writeNumeric(21, mode, first, count);
   }
 
   function drawArrays(args: unknown[]): boolean {
@@ -424,12 +464,7 @@ export function createCommandBatch(exports: WebAssembly.Exports,
   }
 
   function writeDrawElements(mode: number, count: number, type: number, offset: number): boolean {
-    const start = begin(36, 22);
-    view.setFloat64(start, mode, true);
-    view.setFloat64(start + 8, count, true);
-    view.setFloat64(start + 16, type, true);
-    view.setFloat64(start + 24, offset, true);
-    return true;
+    return writeNumeric(22, mode, count, type, offset);
   }
 
   function drawElements(args: unknown[]): boolean {
@@ -451,15 +486,14 @@ export function createCommandBatch(exports: WebAssembly.Exports,
     const object = handle(location, 'uniform-location');
     if (!object || values.byteLength + 24 > capacity) return false;
     const integer = list >= 4 && list < 8;
-    // Matrices can still reference caller storage. A full arena drains and
-    // may run JavaScript before returning the writable command region.
-    if (list >= 8 && cursor + 24 + values.byteLength > capacity) {
-      values = new Float32Array(values);
+    // A full arena may run JavaScript before the writable region is ready.
+    if (cursor + 24 + values.byteLength > capacity) {
+      values = integer ? new Int32Array(values) : new Float32Array(values);
     }
     const start = begin(24 + values.byteLength, 8 + list);
     writeHandle(start, object);
-    view.setUint32(start + 12, Number(transpose), true);
-    view.setUint32(start + 16, values.length, true);
+    u32(start + 12, Number(transpose));
+    u32(start + 16, values.length);
     if (integer && ints) ints.set(values, (start + 20) / 4);
     else if (!integer && floats) floats.set(values, (start + 20) / 4);
     else bytes.set(new Uint8Array(values.buffer, values.byteOffset, values.byteLength), start + 20);
@@ -491,8 +525,11 @@ export function createCommandBatch(exports: WebAssembly.Exports,
       cursor = 0;
       pendingAcknowledgments = undefined;
     },
-    surface(nextWidth: number, nextHeight: number) {
-      pollResize?.();
+    surface() {
+      const dimensions = surface.readSize?.();
+      const nextWidth = (dimensions ?? surface).width;
+      const nextHeight = (dimensions ?? surface).height;
+      if (!dimensions) pollResize?.();
       if (width !== nextWidth || height !== nextHeight) {
         replay();
         width = nextWidth;
@@ -547,7 +584,7 @@ export function createCommandBatch(exports: WebAssembly.Exports,
       }
       const scalar = scalars.get(operation);
       if (scalar !== undefined) {
-        if (scalar === 0 && narrowScalar) return uniform1f(args);
+        if (scalar === 0 && (localScalar || narrowScalar)) return uniform1f(args);
         const object = handle(args[0], 'uniform-location');
         if (!object || !scalarArgs(args, 1, scalar % 4 + 1)) return false;
         const start = begin(48, scalar);

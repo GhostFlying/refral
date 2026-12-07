@@ -2,26 +2,27 @@ import { expect, it, vi } from 'vitest';
 import type { DrawingSurface } from '@refral/core-api';
 import { Reader, createCommandBatch } from './batch';
 
-function setup(version: number | undefined = 1, exportsToOmit: string[] = []) {
-  const bytes = new Uint8Array(128 * 1024 + 8);
+function setup(version: number | undefined = 1, exportsToOmit: string[] = [], offset = 8) {
+  const bytes = new Uint8Array(128 * 1024 + offset);
   const stateRun = vi.fn(() => 0);
   const finish = vi.fn();
   const regularRun = vi.fn(() => 0);
   const exports: Record<string, WebAssembly.ExportValue> = {
     rf_batch_protocol_version: () => 1,
-    rf_batch_input_pointer: () => 8,
+    rf_batch_input_pointer: () => offset,
     rf_batch_run: regularRun,
     rf_batch_output_pointer: () => 0,
     rf_batch_state_opcodes: () => version,
     rf_batch_numeric_opcode_max: () => 28,
     rf_batch_uniform1f_opcode: () => 29,
+    rf_batch_uniform1f_local_opcode: () => 64,
     rf_batch_run_state: stateRun,
     rf_batch_finish_state_reply: finish,
   };
   for (const name of exportsToOmit) delete exports[name];
   const batch = createCommandBatch(exports, (start, length) => bytes.subarray(start, start + length),
     () => {}, { width: 2, height: 3 }, 18)!;
-  return { batch, stateRun, regularRun, finish, wire: new DataView(bytes.buffer, 8) };
+  return { batch, stateRun, regularRun, finish, wire: new DataView(bytes.buffer, offset) };
 }
 
 it('writes exact u32, i32, Boolean, f64 and generational bind records without eliding repeats', () => {
@@ -163,8 +164,22 @@ it('writes the exact v1 bytes for the fixed scalar, vec3 and draw records', () =
   expect(stateRun).toHaveBeenCalledExactlyOnceWith(132, 2, 3, 15);
 });
 
+it.each([8, 4, 3])('encodes local and null scalars compactly, preserving the owner of foreign locations (offset %i)', offset => {
+  const { batch, wire, stateRun } = setup(1, [], offset);
+  const local = { kind: 'uniform-location', contextId: 18, slot: 7, generation: 8 };
+  expect(batch.writeUniform1f(local, -0)).toBe(true);
+  expect(batch.writeUniform1f(null, Infinity)).toBe(true);
+  expect(batch.writeUniform1f({ ...local, contextId: 19 }, 1 / 3)).toBe(true);
+  expect([0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44].map(i => wire.getUint32(i, true))).toEqual(
+    [64, 7, 8, 0x80000000, 64, 0, 0, 0x7f800000, 29, 19, 7, 8],
+  );
+  expect(wire.getFloat64(48, true)).toBe(1 / 3);
+  batch.drain();
+  expect(stateRun).toHaveBeenCalledExactlyOnceWith(56, 2, 3, 15);
+});
+
 it('keeps legacy uniform1f and variable-length vec3 on the existing wire paths', () => {
-  const { batch, wire, stateRun } = setup(1, ['rf_batch_uniform1f_opcode']);
+  const { batch, wire, stateRun } = setup(1, ['rf_batch_uniform1f_opcode', 'rf_batch_uniform1f_local_opcode']);
   expect(batch.uniform1f([null, -0])).toBe(false);
   expect(batch.enqueue('uniform1f', [null, -0])).toBe(true);
   expect(batch.uniform3fv([null, new Float32Array([1, 2, 3, 4, 5, 6])])).toBe(true);
@@ -197,7 +212,8 @@ it('skips bounded length-prefixed fields and views owned bytes with a nonzero ba
 });
 
 it.each([true, false])('keeps typed and generic FIFO bytes identical with narrow scalar = %s', narrow => {
-  const omit = narrow ? [] : ['rf_batch_uniform1f_opcode'];
+  const omit = narrow ? ['rf_batch_uniform1f_local_opcode'] :
+    ['rf_batch_uniform1f_opcode', 'rf_batch_uniform1f_local_opcode'];
   const typed = setup(1, omit), generic = setup(1, omit);
   const loc = { kind: 'uniform-location', contextId: 18, slot: 7, generation: 42 };
   const values = new Float32Array(new Uint32Array([0x7fa12345, 0x80000000, 0xff800000]).buffer);

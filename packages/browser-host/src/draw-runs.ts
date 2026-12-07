@@ -1,3 +1,5 @@
+import type { DrawRunPolicy } from '@refral/core-api';
+
 const pageBudget = 256 * 1024;
 const maxPages = 16;
 export const drawRunCutoff = 16;
@@ -6,6 +8,16 @@ export const drawRunCutoff = 16;
 export const drawRunWindowDraws = 1024;
 
 export type DrawRunMode = 'vertex' | 'both';
+
+/** Select a layout only after proving adjacency. A promoted streak keeps
+ * its V+F layout until a barrier or a structural mismatch. */
+export function selectRunMode(policy: DrawRunPolicy, vertex: boolean, both: boolean,
+  unchangedFragment: boolean): DrawRunMode | undefined {
+  if (policy === 'two-stage') return both ? 'both' : undefined;
+  if (policy === 'ordinary') return undefined;
+  if (unchangedFragment) return vertex ? 'vertex' : undefined;
+  return policy === 'auto-two-stage' && both ? 'both' : undefined;
+}
 
 export interface DrawRunTestOptions {
   mode?: 'ordinary' | 'ready';

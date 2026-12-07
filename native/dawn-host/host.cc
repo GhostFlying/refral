@@ -321,7 +321,7 @@ struct SampledLayout {
 struct Program {
   Executable meta;
   Shader vertex, fragment, run, both_vertex, run_fragment;
-  bool separate_fragment_draws = false, both_candidate = false;
+  bool both_candidate = false;
   GroupLayout ordinary_group, run_group, fragment_group, both_group;
   std::map<uint32_t, SampledLayout> layouts;
   std::unordered_map<PipelineKeyWords, Pipeline, ArrayHash> ordinary;
@@ -1628,20 +1628,7 @@ struct Host::State {
   void Install(uint32_t id, Executable executable) {
     Program p;
     p.meta = std::move(executable);
-    // On Metal, merging draws can change a fragment's implicit gradients
-    // and mip selection. The V-only proof only certifies the *vertex*
-    // transform. Keep the ordinary draw boundary whenever WGSL can use
-    // implicit gradients, including calls in generated shader helpers.
-    // Scan the whole module conservatively (unused entries may veto fusion).
     const std::string_view fragment = p.meta.fragment;
-    for (const auto builtin :
-         {"textureSample(", "textureSampleBias(", "textureSampleCompare(",
-          "dpdx", "dpdy", "fwidth"}) {
-      if (fragment.find(builtin) != std::string_view::npos) {
-        p.separate_fragment_draws = true;
-        break;
-      }
-    }
     if (p.meta.sampled.size() > 32)
       throw std::runtime_error("too many native sampled texture elements");
     p.vertex = MakeShader(p.meta.vertex);
@@ -1673,9 +1660,10 @@ struct Host::State {
     };
     p.ordinary_group = layout(false);
     const auto& limits = gpu.limits();
-    p.both_candidate = (policy == RunPolicy::kTwoStage ||
-                        policy == RunPolicy::kAutoTwoStage) &&
-        !p.separate_fragment_draws && !p.meta.both_vertex.empty() &&
+    p.both_candidate =
+        (policy == RunPolicy::kTwoStage ||
+         policy == RunPolicy::kAutoTwoStage) &&
+        !p.meta.separate_fragment_draws && !p.meta.both_vertex.empty() &&
         !p.meta.run_fragment.empty() && p.meta.both_stride == p.meta.v_bytes &&
         p.meta.run_f_stride == p.meta.f_bytes && p.meta.both_stride >= 16 &&
         p.meta.run_f_stride >= 16 && BothCapacity(p) >= kRunCutoff &&
@@ -1683,12 +1671,11 @@ struct Host::State {
         limits.maxDynamicStorageBuffersPerPipelineLayout >= 2 &&
         p.meta.run_locations <= limits.maxInterStageShaderVariables &&
         p.meta.run_variables <= limits.maxInterStageShaderVariables;
-    if (!p.separate_fragment_draws && !p.meta.run.empty() &&
-               p.meta.run_stride == p.meta.v_bytes && p.meta.run_stride >= 16 &&
-               p.meta.run_stride <= kPageBytes / kRunCutoff &&
-               policy != RunPolicy::kOrdinary &&
-               policy != RunPolicy::kRejected &&
-               policy != RunPolicy::kPending) {
+    if (!p.meta.separate_fragment_draws && !p.meta.run.empty() &&
+        p.meta.run_stride == p.meta.v_bytes && p.meta.run_stride >= 16 &&
+        p.meta.run_stride <= kPageBytes / kRunCutoff &&
+        policy != RunPolicy::kOrdinary && policy != RunPolicy::kRejected &&
+        policy != RunPolicy::kPending) {
       p.run = MakeShader(p.meta.run);
       p.run_group = layout(true);
     }
@@ -2672,7 +2659,9 @@ struct Host::State {
           anchor->program == previous_f_program &&
           anchor->f_version != d.fragment_version && previous_mode == d.mode &&
           anchor->first == d.first && anchor->count == d.count &&
-          Same(&anchor->raster, &d.raster, sizeof(d.raster)))
+          Same(&anchor->raster, &d.raster, sizeof(d.raster)) &&
+          anchor->fragment.len == d.fragment.len && d.fragment.len &&
+          !Same(anchor->fragment.data, d.fragment.data, d.fragment.len))
         changing_fragment = anchor->program;
     }
     if (!pending_both || !d.target.is_default) Break();
@@ -2728,10 +2717,11 @@ struct Host::State {
     plan.sample_mask = sample_mask;
     if (policy == RunPolicy::kTwoStage || pending_both ||
         changing_fragment == &p) {
-      const bool eligible = !both_disabled && d.target.is_default &&
-                            d.mode == 4 && p.both_candidate &&
-                            d.vertex.len == p.meta.both_stride &&
-                            plan.fragment.len == p.meta.run_f_stride;
+      const bool eligible =
+          !both_disabled && d.target.is_default && d.mode == 4 &&
+          !(r.flags & (RF_BLEND | RF_STENCIL)) && p.both_candidate &&
+          d.vertex.len == p.meta.both_stride &&
+          plan.fragment.len == p.meta.run_f_stride;
       if (pending_both && eligible && SameBothDraw(pending_both->draw, plan)) {
         AppendBoth(d.vertex, plan.fragment);
         ++frame_draws;
@@ -2756,11 +2746,15 @@ struct Host::State {
     }
     const bool suppressed = backoff != 0;
     if (suppressed) --backoff;
+    // Guarded programs do not build a storage executable or have a run
+    // stride. Audit denied draw shapes against the ordinary linked V block.
+    if (p.meta.separate_fragment_draws && IsAuto() &&
+        prior_draws >= kRunWindow && d.target.is_default && d.mode == 4 &&
+        d.vertex.len >= 16 && d.vertex.len == p.meta.v_bytes &&
+        MaxRows(d.vertex.len) >= kRunCutoff)
+      RF_COUNT(run_derivative_denied, 1);
     if (d.target.is_default && d.mode == 4 && d.vertex.len &&
         d.vertex.len == p.meta.run_stride && MaxRows(d.vertex.len) >= kRunCutoff) {
-      if (p.separate_fragment_draws && IsAuto() &&
-          prior_draws >= kRunWindow)
-        RF_COUNT(run_derivative_denied, 1);
       if (policy == RunPolicy::kRejected) RF_COUNT(run_rejected, 1);
       if (policy == RunPolicy::kPending) RF_COUNT(run_pending, 1);
       plan.run_candidate = p.run &&

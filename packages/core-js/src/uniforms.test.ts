@@ -13,6 +13,10 @@ const uniforms: ProgramUniform[] = [
   { name: "u_mat3", type: GL.FLOAT_MAT3, size: 1, vertexOffset: 224, fragmentOffset: 192, arrayStride: 0, matrixStride: 16 },
   { name: "u_mat4", type: GL.FLOAT_MAT4, size: 1, vertexOffset: 272, fragmentOffset: 304, arrayStride: 0, matrixStride: 16 },
   { name: "u_bool", type: GL.BOOL_VEC4, size: 1, vertexOffset: 176, fragmentOffset: 176, arrayStride: 0, matrixStride: 0 },
+  { name: "u_color", type: GL.FLOAT_VEC4, size: 1, vertexOffset: null, fragmentOffset: 368, arrayStride: 0, matrixStride: 0 },
+  { name: "u_unmapped", type: GL.FLOAT_VEC3, size: 1, vertexOffset: null, fragmentOffset: null, arrayStride: 0, matrixStride: 0 },
+  { name: "u_fragment_mat3", type: GL.FLOAT_MAT3, size: 1, vertexOffset: null, fragmentOffset: 384, arrayStride: 0, matrixStride: 16 },
+  { name: "u_fragment_mat4", type: GL.FLOAT_MAT4, size: 1, vertexOffset: null, fragmentOffset: 432, arrayStride: 0, matrixStride: 16 },
 ];
 
 function createContext() {
@@ -29,7 +33,7 @@ function createContext() {
     link() {
       return { success: true, log: "", vertexWGSL: "", fragmentWGSL: "", vertexEntryPoint: "main", fragmentEntryPoint: "main",
         attributes: [], uniforms: activeFragment ? uniforms : uniforms.filter(u => u.fragmentOffset === null), samplers: [{ name: "u_texture", type: GL.SAMPLER_2D, size: 1, samplerBinding: 0, textureBinding: 1 }],
-        vertexUniformBufferSize: 336, fragmentUniformBufferSize: activeFragment ? 368 : 0, driverUniformBufferSize: 32 };
+        vertexUniformBufferSize: 336, fragmentUniformBufferSize: activeFragment ? 496 : 0, driverUniformBufferSize: 32 };
     },
   };
   const core = new SemanticContext({ width: 64, height: 32 }, host, compiler, {}, {
@@ -153,6 +157,36 @@ describe("JS typed uniform semantics", () => {
     expect(core.getError()).toBe(GL.INVALID_OPERATION);
     expect(core.getUniform(program, location)).toBe(3);
   });
+});
+
+it('stores mapped floats only in owned stage bytes and keeps unmapped queries', () => {
+  const { core, host, program } = createContext();
+  const scalar = core.getUniformLocation(program, 'u_vertex')!;
+  const color = core.getUniformLocation(program, 'u_color')!;
+  const mat3 = core.getUniformLocation(program, 'u_fragment_mat3')!;
+  const mat4 = core.getUniformLocation(program, 'u_fragment_mat4')!;
+  const unmapped = core.getUniformLocation(program, 'u_unmapped')!;
+  const data = Float32Array.from({ length: 16 }, (_, i) => i + 1);
+  core.uniform1f(scalar, 1 / 3);
+  core.uniform4fv(color, data.subarray(1, 5));
+  core.uniformMatrix3fv(mat3, false, data.subarray(0, 9));
+  core.uniformMatrix4fv(mat4, false, data);
+  core.uniform3f(unmapped, 1 / 3, -0, 2);
+  data.fill(0);
+  for (const location of [scalar, color, mat3, mat4]) {
+    expect(location.target).toHaveProperty('values', undefined);
+  }
+  expect(core.getUniform(program, scalar)).toBe(Math.fround(1 / 3));
+  expect(core.getUniform(program, color)).toEqual(Float32Array.of(2, 3, 4, 5));
+  expect(core.getUniform(program, mat3)).toEqual(Float32Array.of(1, 2, 3, 4, 5, 6, 7, 8, 9));
+  expect(core.getUniform(program, mat4)).toEqual(Float32Array.from({ length: 16 }, (_, i) => i + 1));
+  expect(core.getUniform(program, unmapped)).toEqual(Float32Array.of(1 / 3, -0, 2));
+  core.drawArrays(GL.TRIANGLES, 0, 3);
+  const old = host.draw.mock.lastCall![0];
+  core.uniform4fv(color, Float32Array.of(6, 7, 8, 9));
+  core.drawArrays(GL.TRIANGLES, 0, 3);
+  expect(new DataView(old.fragmentUniforms.buffer, old.fragmentUniforms.byteOffset).getFloat32(368, true)).toBe(2);
+  expect(core.getUniform(program, color)).toEqual(Float32Array.of(6, 7, 8, 9));
 });
 
 it("only reuses an adjacent active fragment snapshot at the same executable version", () => {

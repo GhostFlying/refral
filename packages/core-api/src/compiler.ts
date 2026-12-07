@@ -82,6 +82,8 @@ export interface TwoStageRunVariant {
 }
 
 export interface LinkedProgram {
+  /** A fragment builtin observes implicit gradients or derivatives. Missing metadata cannot certify fusion. */
+  readonly fragmentUsesImplicitGradients?: boolean;
   /** Private optional executable, built lazily without changing the linked shader or its diagnostics. */
   readonly buildVertexRunVariant?: (linked: LinkedProgram) => VertexRunVariant | null;
   readonly buildTwoStageRunVariant?: (linked: LinkedProgram) => TwoStageRunVariant | null;

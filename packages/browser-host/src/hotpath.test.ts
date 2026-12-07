@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ExecutionResources, GL, createRasterState } from '@refral/core-api';
-import type { AttributeSnapshot, DrawOperation, LinkedProgram, TargetSnapshot, TextureParameters, TextureStorage,
+import type { AttributeSnapshot, DrawOperation, DrawRunPolicy, LinkedProgram, TargetSnapshot, TextureParameters, TextureStorage,
   TextureVersion } from '@refral/core-api';
 import { BrowserHost } from './index.js';
 import { drawRunTesting } from './draw-runs.js';
@@ -38,7 +38,7 @@ function deferred<T>() {
 }
 
 function fixture(float32Filterable = true, canvas: object = { width: 4, height: 4 },
-  options?: DrawRunTestOptions) {
+  options?: DrawRunTestOptions, runPolicy?: DrawRunPolicy) {
   if (options) drawRunTesting.set(canvas as OffscreenCanvas, options);
   const pass = {
     end: vi.fn(), setPipeline: vi.fn(), setViewport: vi.fn(), setScissorRect: vi.fn(), setBlendConstant: vi.fn(),
@@ -80,7 +80,7 @@ function fixture(float32Filterable = true, canvas: object = { width: 4, height: 
   const MockHost = BrowserHost as unknown as new (...args: unknown[]) => BrowserHost;
   const createHost = (surface = canvas, ownsDevice = true, alpha = true, depth = false, stencil = false) =>
     new MockHost(surface, device, context, 'bgra8unorm',
-      { info: {}, features: new Set() }, alpha, depth, stencil, true, null, ownsDevice);
+      { info: {}, features: new Set() }, alpha, depth, stencil, true, null, ownsDevice, undefined, runPolicy);
   const host = createHost();
   return { host, createHost, loss, device, pass, encoder, createBindGroup, hasFeature };
 }
@@ -631,7 +631,7 @@ it('reuses exact driver words across values, program switches, passes and submis
 });
 
 const certified = (fragmentUniformBufferSize = 16) => ({
-  ...program(), fragmentUniformBufferSize,
+  ...program(), fragmentUniformBufferSize, fragmentUsesImplicitGradients: false,
   buildVertexRunVariant: () => ({ wgsl: 'variant', entryPoint: 'vs', stride: 16 }),
 });
 
@@ -1295,6 +1295,51 @@ function pairedOperation(): DrawOperation {
     }),
   }, fragmentUniforms: new Uint8Array(16) };
 }
+
+it.each(['auto', 'ordinary', 'two-stage', 'auto-two-stage'] as const)(
+  '%s selects the allowed layouts for constant and changing fragment rows', async policy => {
+    const reports: string[] = [];
+    const { host, device } = fixture(true, undefined, { cutoff: 2, windowDraws: 2,
+      pipeline: (status, mode) => reports.push(`${mode}:${status}`) }, policy);
+    const op = pairedOperation();
+    // Rewriting the same value reports a new snapshot, not a byte change.
+    const drawConstant = () => host.draw({ ...op, fragmentUniforms: op.fragmentUniforms.slice() });
+    const drawChanging = (i: number) => host.draw({ ...op, fragmentUniforms: new Uint8Array(16).fill(i) });
+    const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+    for (let frame = 0; frame < 3; frame++) {
+      for (let i = 0; i < 4; i++) drawConstant();
+      host.flush();
+      await settle();
+    }
+    expect(reports).toEqual(policy === 'ordinary' ? [] : [policy === 'two-stage' ? 'both:ready' : 'vertex:ready']);
+    expect(device.createRenderPipelineAsync).toHaveBeenCalledTimes(reports.length);
+    const before = host.stats.twoStageRows;
+    expect(before > 0).toBe(policy === 'two-stage');
+    if (policy === 'auto-two-stage') expect(host.stats.fusedDraws).toBeGreaterThan(0);
+    for (let frame = 0; frame < 2; frame++) {
+      for (let i = 1; i <= 4; i++) drawChanging(i);
+      host.flush();
+      await settle();
+    }
+    expect(reports).toEqual(policy === 'ordinary' ? [] : policy === 'auto' ? ['vertex:ready'] :
+      policy === 'two-stage' ? ['both:ready'] : ['vertex:ready', 'both:ready']);
+    expect(host.stats.twoStageRows > before).toBe(policy === 'two-stage' || policy === 'auto-two-stage');
+    await host.dispose();
+  });
+
+it.each(['auto', 'two-stage', 'auto-two-stage'] as const)(
+  '%s keeps ordinary and transport rows separate for an implicit-gradient fragment', async policy => {
+    const { host, device } = fixture(true, undefined, { mode: 'ready', cutoff: 2 }, policy);
+    const op = pairedOperation();
+    op.program = { ...op.program, fragmentUsesImplicitGradients: true };
+    host.draw(op);
+    host.draw({ ...op, fragmentUniforms: new Uint8Array(16).fill(1) });
+    host.drawRun(op, new Uint8Array(8 * 16), 16, 8);
+    host.flush();
+    expect(device.createRenderPipelineAsync).not.toHaveBeenCalled();
+    expect(host.stats).toMatchObject({ draws: 11, physicalDraws: 11, fusedDraws: 0, twoStageRows: 0 });
+    await host.dispose();
+  });
 
 it('promotes on a varying fragment streak, snapshots both rows and falls back once after a fused prefix', async () => {
   const verdict = deferred<string>();

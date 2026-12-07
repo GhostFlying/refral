@@ -29,6 +29,7 @@ struct Executable {
   std::string both_vertex, both_vertex_entry, run_fragment, run_fragment_entry;
   uint32_t v_bytes = 0, f_bytes = 0, driver_bytes = 0, run_stride = 0;
   uint32_t both_stride = 0, run_f_stride = 0, run_locations = 0, run_variables = 0;
+  bool separate_fragment_draws = true;
   std::vector<SampledElement> sampled;
 };
 

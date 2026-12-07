@@ -11,6 +11,7 @@ const [scene, route, mode, stem, w, n] = process.argv.slice(2);
 const warmup = Number(w), samples = Number(n);
 const audit = mode === 'audit';
 const combinedUniforms = process.env.REFRAL_BROWSER_COMBINED_UNIFORMS === '1';
+const runPolicy = process.env.REFRAL_BROWSER_RUN_POLICY ?? 'auto';
 const input = source(scene);
 const core = route === 'chrome-webgl' ? 'native' : route === 'chrome-refral-js' ? 'js' : 'rust';
 assert(['chrome-webgl', 'chrome-refral-js', 'chrome-refral-rust-wasm'].includes(route));
@@ -55,7 +56,7 @@ try {
   });
   if (input.three) {
     const { runChromeThree } = await import('./three-chrome.mjs');
-    await runChromeThree(page, origin, version, scene, core, mode, stem, warmup, samples, input, combinedUniforms);
+    await runChromeThree(page, origin, version, scene, core, mode, stem, warmup, samples, input, combinedUniforms, runPolicy);
   } else await runExternal(page, version);
 } finally {
   await browser?.close();
@@ -90,11 +91,13 @@ async function runExternal(page, version) {
     }
   });
   await page.goto(url.href);
-  await page.evaluate(async ({ core, input, seed, epoch, tickDuration, audit, combinedUniforms }) => {
+  await page.evaluate(async ({ core, input, seed, epoch, tickDuration, audit, combinedUniforms, runPolicy }) => {
     const api = await import('/packages/webgl/src/index.ts');
     const cubeProbe = input.cubemap ? await import('/packages/node/cubemap-audit.mjs') : null;
-    const factory = core === 'native' ? null : await api.prepareContextFactory({ core });
-    const testing = combinedUniforms ? (await import('/packages/browser-host/src/draw-runs.ts')).drawRunTesting : null;
+    const factory = core === 'native' ? null : await api.prepareContextFactory({ core, runPolicy });
+    // Also support ordinary diagnostics on historical builds without runPolicy.
+    const testing = combinedUniforms || runPolicy === 'ordinary'
+      ? (await import('/packages/browser-host/src/draw-runs.ts')).drawRunTesting : null;
     const original = HTMLCanvasElement.prototype.getContext;
     const contexts = new Map();
     let cube;
@@ -103,7 +106,7 @@ async function runExternal(page, version) {
       if (kind !== 'webgl' && kind !== 'experimental-webgl') return original.call(this, kind, attributes);
       if (!contexts.has(this)) {
         const requested = { ...attributes, antialias: false };
-        testing?.set(this, { combinedUniforms: true });
+        testing?.set(this, { combinedUniforms, mode: runPolicy === 'ordinary' ? 'ordinary' : undefined });
         const gl = factory ? factory(this, requested) : original.call(this, kind, requested);
         contexts.set(this, gl);
         if (gl && audit && cubeProbe) cube = cubeProbe.installCubeAudit(gl);
@@ -214,12 +217,12 @@ async function runExternal(page, version) {
       },
     };
   }, { core, input: { canvasId: input.canvasId, aquarium: input.aquarium, cubemap: input.cubemap,
-    indexed: input.indexed }, seed, epoch, tickDuration, audit, combinedUniforms });
+    indexed: input.indexed }, seed, epoch, tickDuration, audit, combinedUniforms, runPolicy });
   await page.evaluate(html => { document.open(); document.write(html); document.close(); }, input.html);
   await page.waitForFunction(() => window.nativeScene.ready(), undefined, { polling: 50, timeout: 45000 });
   await page.waitForLoadState('networkidle');
   const result = await page.evaluate(([w, n, a]) => window.nativeScene.run(w, n, a), [warmup, samples, audit]);
-  Object.assign(result, { scene, route, mode, version, revision: input.revision, warmup, samples,
+  Object.assign(result, { scene, route, mode, runPolicy, version, revision: input.revision, warmup, samples,
     html: hash(input.html), assets, messages, pageErrors: errors });
   const { rawWidth, rawHeight } = input;
   if (audit) {

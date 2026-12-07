@@ -191,6 +191,10 @@ export function isDrawMode(mode: number): mode is DrawMode {
   return Number.isInteger(mode) && mode >= GL.POINTS && mode <= GL.TRIANGLE_FAN;
 }
 
+/** Physical draw admission only. The selected core still validates every draw. */
+export const DRAW_RUN_POLICIES = ['auto', 'ordinary', 'two-stage', 'auto-two-stage'] as const;
+export type DrawRunPolicy = typeof DRAW_RUN_POLICIES[number];
+
 export interface DrawOperation {
   program: LinkedProgram;
   mode: DrawMode;

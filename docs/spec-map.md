@@ -106,6 +106,14 @@ without a vertex fetch. A mapped float uniform's query reconstructs its
 GL scalar order from the linked array and matrix strides, excluding padding.
 [Pinned range checking](https://github.com/KhronosGroup/WebGL/blob/39443210f7f81db4773eb104facadfb85d05dfa4/specs/latest/1.0/index.html#ATTRIBS_AND_RANGE_CHECKING)
 
+Task 187 gives JS the same mapped-float storage as Rust. GLES 2.0.25
+§2.10.4 resets values on successful link and allows querying a different
+linked program. WebGL validates type, array length and matrix transpose before
+writing, consumes inputs within the call and returns one scalar, vector or
+matrix element from the location. Queries exclude physical column padding.
+Unmapped numeric state, integers, booleans and sampler queries keep their
+existing representation. Original uniform CTS identities below are unchanged.
+
 ## Original CTS and derived regressions
 
 Task 185 extends the native FIFO without adding GL semantics. WebGL/IDL

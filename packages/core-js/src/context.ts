@@ -43,7 +43,8 @@ class ShaderObject extends LogicalObject {
 interface UniformState {
   kind: "numeric";
   uniform: ProgramUniform;
-  values: Float32Array | Int32Array;
+  /** Absent for mapped floats. Their linked stage bytes are authoritative. */
+  values: Float32Array | Int32Array | undefined;
   components: number;
   dimension: number;
   integer: boolean;
@@ -614,7 +615,7 @@ export class SemanticContext {
         ? new Float32Array(view.buffer, view.byteOffset, Math.floor(view.byteLength / 4)) : undefined;
       program.uniforms.set(baseName(uniform.name), { kind: "numeric", uniform, components, dimension, boolean,
         integer, stages, scalarStage, array: isUniformArray(uniform),
-        values: integer ? new Int32Array(size) : new Float32Array(size) });
+        values: integer ? new Int32Array(size) : stages.length ? undefined : new Float32Array(size) });
     }
     for (const uniform of executable.samplers) {
       const state: SamplerState = { kind: "sampler", uniform, units: new Int32Array(uniform.size),
@@ -731,24 +732,33 @@ export class SemanticContext {
   }
 
   private writeUniformComponent(state: UniformState, index: number, position: number, value: number): void {
-    state.values[index] = state.boolean ? Number(value !== 0) : value;
-    const stored = state.values[index]!;
-    for (const view of state.stages) {
-      if (state.integer) view.setInt32(position, stored, true);
-      else view.setFloat32(position, stored, true);
+    const values = state.values;
+    if (values) {
+      values[index] = state.boolean ? Number(value !== 0) : value;
+      if (state.integer) {
+        const stored = values[index]!;
+        for (const view of state.stages) view.setInt32(position, stored, true);
+      }
+    } else {
+      for (const view of state.stages) view.setFloat32(position, value, true);
     }
   }
 
-  private writeVec3(state: UniformState, index: number, offset: number, x: number, y: number, z: number): void {
+  private writeFloatVector(state: UniformState, index: number, offset: number, x: number, y: number, z: number,
+    w?: number): void {
     const values = state.values;
-    values[index] = x;
-    values[index + 1] = y;
-    values[index + 2] = z;
-    // Read back the stored f32 values as on the component path.
-    for (const view of state.stages) {
-      view.setFloat32(offset, values[index]!, true);
-      view.setFloat32(offset + 4, values[index + 1]!, true);
-      view.setFloat32(offset + 8, values[index + 2]!, true);
+    if (values) {
+      values[index] = x;
+      values[index + 1] = y;
+      values[index + 2] = z;
+      if (w !== undefined) values[index + 3] = w;
+    } else {
+      for (const view of state.stages) {
+        view.setFloat32(offset, x, true);
+        view.setFloat32(offset + 4, y, true);
+        view.setFloat32(offset + 8, z, true);
+        if (w !== undefined) view.setFloat32(offset + 12, w, true);
+      }
     }
   }
 
@@ -784,7 +794,7 @@ export class SemanticContext {
     const index = location.index * components;
     const offset = location.index * (state.uniform.arrayStride || components * 4);
     if (components === 3 && !state.array && !state.boolean && !state.integer) {
-      this.writeVec3(state, index, offset, Number(x), Number(y), Number(z));
+      this.writeFloatVector(state, index, offset, Number(x), Number(y), Number(z));
     } else {
       this.writeUniformComponent(state, index, offset, Number(x));
       if (components > 1) this.writeUniformComponent(state, index + 1, offset + 4, Number(y));
@@ -821,24 +831,22 @@ export class SemanticContext {
     // For a single non-array float uniform, avoid per-component staging dispatch.
     if (!state.array && !state.boolean && !state.integer && values instanceof Float32Array) {
       const stride = uniform.matrixStride || 16;
-      if (components === 3 && dimension === 0) {
-        this.writeVec3(state, 0, 0, values[0]!, values[1]!, values[2]!);
+      if ((components === 3 || components === 4) && dimension === 0) {
+        this.writeFloatVector(state, 0, 0, values[0]!, values[1]!, values[2]!,
+          components === 4 ? values[3]! : undefined);
         this.advanceUniformVersions(location, state);
         return;
       }
-      if (stride === 16 && (dimension === 3 || dimension === 4)) {
-        const query = state.values;
-        for (let i = 0; i < components; i++) query[i] = values[i]!;
-        for (const view of state.stages) {
-          if (dimension === 4) {
-            for (let i = 0; i < 16; i++) view.setFloat32(i * 4, query[i]!, true);
-          } else {
-            for (let column = 0; column < 3; column++) {
-              const word = column * 3, byte = column * stride;
-              view.setFloat32(byte, query[word]!, true);
-              view.setFloat32(byte + 4, query[word + 1]!, true);
-              view.setFloat32(byte + 8, query[word + 2]!, true);
-            }
+      if (stride === 16 && state.stages.length === 1 && (dimension === 3 || dimension === 4)) {
+        const view = state.stages[0]!;
+        if (dimension === 4) {
+          for (let i = 0; i < 16; i++) view.setFloat32(i * 4, values[i]!, true);
+        } else {
+          for (let column = 0; column < 3; column++) {
+            const word = column * 3, byte = column * stride;
+            view.setFloat32(byte, values[word]!, true);
+            view.setFloat32(byte + 4, values[word + 1]!, true);
+            view.setFloat32(byte + 8, values[word + 2]!, true);
           }
         }
         this.advanceUniformVersions(location, state);
@@ -868,12 +876,7 @@ export class SemanticContext {
     const offset = index * (state.uniform.arrayStride || 4);
     const stage = state.scalarStage;
     if (stage) {
-      const value = Number(x);
-      state.values[index] = value;
-      stage[offset / 4] = value;
-    } else if (!state.integer && state.stages.length === 1) {
-      state.values[index] = Number(x);
-      state.stages[0]!.setFloat32(offset, state.values[index]!, true);
+      stage[offset / 4] = Number(x);
     } else {
       this.writeUniformComponent(state, index, offset, Number(x));
     }
@@ -913,7 +916,19 @@ export class SemanticContext {
     }
     const target = location.target;
     if (target.kind === "sampler") return target.units[location.index];
-    const { values, components, boolean } = target;
+    const { values, components, boolean, dimension, uniform } = target;
+    if (!values) {
+      const stage = target.stages[0]!;
+      const offset = location.index * (uniform.arrayStride || components * 4);
+      if (components === 1) return stage.getFloat32(offset, true);
+      const result = new Float32Array(components);
+      for (let component = 0; component < components; component++) {
+        const position = dimension ? offset + Math.floor(component / dimension) * (uniform.matrixStride || 16)
+          + component % dimension * 4 : offset + component * 4;
+        result[component] = stage.getFloat32(position, true);
+      }
+      return result;
+    }
     if (components === 1) return boolean ? !!values[location.index] : values[location.index];
     const result = values.slice(location.index * components, (location.index + 1) * components);
     return boolean ? [...result].map(value => !!value) : result;

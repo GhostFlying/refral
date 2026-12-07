@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { dirname, resolve } from 'node:path';
+import { dirname } from 'node:path';
 import { runInThisContext } from 'node:vm';
 import { setTimeout as delay } from 'node:timers/promises';
 import { PNG } from 'pngjs';
@@ -12,6 +11,7 @@ import { assertOpaqueRgba, assetPath, epoch, hash, height, lobbyImages, presentC
   sourceAsset, tickDuration, width } from './fixture.mjs';
 
 const [scene, route, policy, mode, stem, w, n] = process.argv.slice(2);
+const backend = api.angleBackendForRoute(route);
 const warmup = Number(w), samples = Number(n);
 const audit = mode === 'audit';
 const input = source(scene);
@@ -19,15 +19,13 @@ const { rawWidth, rawHeight } = input;
 mkdirSync(dirname(stem), { recursive: true });
 if (input.three) {
   const { runNodeThree } = await import('./three-cell.mjs');
-  await runNodeThree(scene, input, route, policy, audit, stem, warmup, samples);
+  await runNodeThree(scene, input, route, backend, policy, mode, stem, warmup, samples);
 } else await runExternal();
 
 async function runExternal() {
-const rust = route === 'rust-dawn';
-assert(rust || route === 'angle-dawn');
+const rust = backend === null;
 const addonPath = process.env.REFRAL_NODE_TEST_ADDON;
 const factory = rust ? await api.prepareNodeContextFactory({ runPolicy: policy, audit, autoFlush: false, addonPath }) : null;
-const binding = rust ? null : createRequire(import.meta.url)(resolve('artifacts/node-dawn/angle.node'));
 const started = performance.now();
 const url = new URL(`http://refral.local/upstream/${input.file}${input.query}`);
 const assets = {};
@@ -59,7 +57,7 @@ const document = new FixtureDocument({ url, width, height, Image, window: global
       }
       attributes = { alpha: requested.alpha ?? true, depth: requested.depth ?? true, antialias: false,
         stencil: false, preserveDrawingBuffer: requested.preserveDrawingBuffer ?? false };
-      angle = binding.create(canvas.width, canvas.height, audit, attributes.alpha, attributes.depth);
+      angle = api.createAngleContext(canvas.width, canvas.height, { backend, audit, ...attributes });
       Object.assign(angle, api.GL);
       if (input.indexed) api.adaptAngleTextureUploads(angle);
       for (const key of ['width', 'height']) {
@@ -198,12 +196,16 @@ try {
   let timerNext;
   do { timerNext = performance.now(); } while (timerNext === timerStart);
   const result = {
-    timerStep: timerNext - timerStart, scene, route: rust ? 'node-rust-dawn' : 'node-angle-dawn', policy, mode,
+    timerStep: timerNext - timerStart, scene, route: `node-${route}`, policy, mode,
     revision: input.revision, assets, html: hash(input.html), setup, startup, readyMs,
     node: process.version, v8: process.versions.v8, nodeAbi: process.versions.modules,
     adapter: hooks?.environment.adapter ?? angle.renderer(), warmup, samples, cpu, completed,
     dimensions: [rawWidth, rawHeight], attributes: gl.getContextAttributes?.() ?? attributes,
   };
+  if (mode === 'profile') {
+    const { profileNodeFrames } = await import('./profile-loop.mjs');
+    result.profile = profileNodeFrames(stem, frame, () => gl.finish());
+  }
   let variedPixels = false;
   if (audit) {
     const before = statistics();
@@ -254,6 +256,10 @@ try {
   result.glError ??= gl.getError();
   result.startupGlError = startupGlError;
   result.errors = rust ? hooks.errors : angle.diagnostics();
+  if (angle) {
+    result.angle = angle.environment();
+    result.extensions = angle.getSupportedExtensions();
+  }
   writeFileSync(stem + '.json', JSON.stringify(result, null, 2) + '\n');
   wroteReceipt = true;
   assert.equal(result.startupGlError, 0);
@@ -266,11 +272,12 @@ try {
   }
   console.log(scene, result.route, policy, mode, result.rgba?.raw ?? `${samples} samples`, result.stats ?? '');
 } catch (error) {
-  if (input.cubemap && !wroteReceipt) {
+  if (!wroteReceipt) {
     let glError;
     try { glError = gl?.getError(); } catch { /* Preserve the original failure. */ }
     writeFileSync(stem + '.json', JSON.stringify({ scene, route, policy, mode, revision: input.revision,
       assets, startupGlError, glError, errors: hooks?.errors ?? angle?.diagnostics() ?? [],
+      angle: angle?.environment(), extensions: angle?.getSupportedExtensions(),
       cubeWork: cube?.work(), executionFailure: String(error) }, null, 2) + '\n');
   }
   throw error;

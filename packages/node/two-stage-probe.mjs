@@ -8,6 +8,8 @@ import { NodeCanvas, getNodeTestingHooks, prepareNodeContextFactory } from './in
 
 const compiler = await createCompiler(new URL('../../artifacts/compiler/', import.meta.url).href);
 const addonPath = process.env.REFRAL_NODE_TEST_ADDON ?? resolve('artifacts/node-dawn/refral.node');
+const guarded = process.argv.includes('--guarded-auto');
+const policy = guarded ? 'auto-two-stage' : 'two-stage';
 const ordinary = await prepareNodeContextFactory({ addonPath, compiler, runPolicy: 'ordinary', audit: true, autoFlush: false });
 const build = async fault => prepareNodeContextFactory({
   compiler: {
@@ -27,7 +29,7 @@ const build = async fault => prepareNodeContextFactory({
       } };
     },
   },
-  addonPath, runPolicy: 'two-stage', audit: true, autoFlush: false,
+  addonPath, runPolicy: policy, audit: true, autoFlush: false,
 });
 
 const width = 64, height = 8;
@@ -63,11 +65,11 @@ function init(factory) {
   gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
   gl.enableVertexAttribArray(loc);
   const hooks = getNodeTestingHooks(gl);
-  function draw(count, seed = 0) {
+  function draw(count, seed = 0, varying = true) {
     for (let n = 0; n < count; ++n) {
       const pixel = n % (width * height);
       gl.uniform4f(offset, (pixel % width) * 2 / width - 1, Math.floor(pixel / width) * 2 / height - 1, 0, 0);
-      gl.uniform4f(color, (n + seed) % 5 / 4, (n + seed) % 7 / 6, 0, 1);
+      if (varying || n === 0) gl.uniform4f(color, (n + seed) % 5 / 4, (n + seed) % 7 / 6, 0, 1);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
   }
@@ -83,7 +85,7 @@ function init(factory) {
   return { canvas, gl, hooks, draw, read };
 }
 
-const report = {};
+const report = { policy };
 const memory = init(ordinary);
 const live = () => ['live_dawn_buffers', 'live_dawn_buffer_bytes', 'live_dawn_textures', 'live_dawn_texture_bytes']
   .map(key => memory.hooks.stats[key]);
@@ -99,6 +101,33 @@ async function warm(candidate, fault = '') {
 }
 let afterStress;
 const injectOom = process.argv.includes('--injected-oom');
+if (!injectOom) {
+  const fallback = await prepareNodeContextFactory({
+    addonPath, audit: true, autoFlush: false, runPolicy: 'ordinary',
+    compiler: {
+      ...compiler,
+      link(...args) {
+        const linked = compiler.link(...args);
+        const declaration = '@group(0) @binding(1) var<uniform>';
+        assert(linked.fragmentWGSL.includes(declaration));
+        return { ...linked, fragmentWGSL: linked.fragmentWGSL.replace(declaration, declaration.replace(' var', '  var')) };
+      },
+    },
+  });
+  const split = init(ordinary), combined = init(fallback);
+  try {
+    split.draw(51);
+    combined.draw(51);
+    assert.deepEqual(split.read(), combined.read());
+    assert.equal(split.hooks.stats.slot3_binds, 51);
+    assert.equal(combined.hooks.stats.slot3_binds, 0);
+    report.bindingFallback = { split: split.hooks.stats.slot3_binds, combined: combined.hooks.stats.slot3_binds };
+  } finally {
+    await split.hooks.dispose();
+    await combined.hooks.dispose();
+    await fallback.dispose();
+  }
+}
 for (const fault of injectOom ? ['oom'] : ['', '', 'limit', 'pipeline']) {
   const control = init(ordinary);
   const candidate = init(await build(fault));
@@ -119,10 +148,10 @@ for (const fault of injectOom ? ['oom'] : ['', '', 'limit', 'pipeline']) {
     assert.deepEqual([...pixels.subarray(0, 4)], [128, 85, 0, 255]);
     const after = candidate.hooks.stats;
     const rows = after.two_stage_rows - before.two_stage_rows;
-    assert.equal(rows, !fault ? 88 : fault === 'oom' ? 37 : 0);
+    assert.equal(rows, !fault ? guarded ? 86 : 88 : fault === 'oom' ? 37 : 0);
     if (fault === 'oom') assert.equal(after.two_stage_fallback_rows - before.two_stage_fallback_rows, 51);
     if (!fault) {
-      assert.equal(after.physical_draws - before.physical_draws, 2);
+      assert.equal(after.physical_draws - before.physical_draws, guarded ? 4 : 2);
       const old = candidate.hooks.stats;
       // More than the entire 16-page storage pool. The tail must replay
       // ordinary with both saved rows after earlier chunks were committed.
@@ -150,11 +179,37 @@ for (const fault of injectOom ? ['oom'] : ['', '', 'limit', 'pipeline']) {
 }
 report.deviceMemory = { cold: initial, afterEachStressDisposal: afterStress };
 
+if (guarded && !injectOom) {
+  const controlFactory = await prepareNodeContextFactory({ addonPath, compiler, audit: true, autoFlush: false });
+  const guardFactory = await build();
+  const control = init(controlFactory), constant = init(guardFactory);
+  try {
+    for (let i = 0; i < 12; ++i) {
+      for (const fixture of [control, constant]) {
+        fixture.draw(1600, 3, false);
+        fixture.gl.finish();
+      }
+      if (constant.hooks.stats.fused_rows && control.hooks.stats.fused_rows) break;
+      await delay(2);
+    }
+    assert.deepEqual(constant.read(), control.read());
+    assert(constant.hooks.stats.fused_rows > 0);
+    assert.equal(constant.hooks.stats.pipelines, control.hooks.stats.pipelines);
+    assert.equal(constant.hooks.stats.two_stage_rows, 0);
+    report.constantFragment = { vOnlyRows: constant.hooks.stats.fused_rows, bothRows: 0 };
+  } finally {
+    await constant.hooks.dispose();
+    await control.hooks.dispose();
+    await guardFactory.dispose();
+    await controlFactory.dispose();
+  }
+}
+
 const losing = init(await build());
 await warm(losing);
 const emitted = losing.hooks.stats.physical_draws;
 losing.draw(50);
-assert.equal(losing.hooks.stats.physical_draws, emitted);
+assert.equal(losing.hooks.stats.physical_draws, emitted + Number(guarded));
 const addon = createRequire(import.meta.url)(addonPath);
 const deadline = new AbortController();
 const timeout = setTimeout(() => deadline.abort(), 10_000);

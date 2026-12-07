@@ -2299,6 +2299,166 @@ fn native_batch_keeps_validation_errors_and_drops_execution_after_loss() {
 }
 
 #[test]
+fn native_batch_hot_state_is_fifo_with_draws_clears_and_queries() {
+    fn exercise(batched: bool) -> Vec<Event> {
+        let mut h = Harness::new(5);
+        h.scalar_program(1);
+        h.vertices(&[0; 24]);
+        let n = |value: u32| RfValue::number(value);
+        let fbo = h.op("createFramebuffer", &[]);
+        let floats = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let args = |values: &[f32]| {
+            values
+                .iter()
+                .map(|v| RfValue::number(*v))
+                .collect::<Vec<_>>()
+        };
+        let mut wire = Vec::new();
+        let mut call = |op: u32, name: &str, words: Vec<u32>, values: &[RfValue]| {
+            if batched {
+                fifo_record(&mut wire, op, words);
+            } else {
+                h.op(name, values);
+            }
+        };
+        call(
+            26,
+            "vertexAttribPointer",
+            [0, 2, FLOAT, 1, 8]
+                .into_iter()
+                .chain(fifo_double(0.))
+                .collect(),
+            &[
+                n(0),
+                n(2),
+                n(FLOAT),
+                RfValue {
+                    tag: BOOL,
+                    number: 1.,
+                    ..Default::default()
+                },
+                n(8),
+                n(0),
+            ],
+        );
+        call(27, "enableVertexAttribArray", vec![0], &[n(0)]);
+        call(
+            29,
+            "bindFramebuffer",
+            fifo_handle(fbo.handle)
+                .into_iter()
+                .chain([FRAMEBUFFER])
+                .collect(),
+            &[n(FRAMEBUFFER), fbo],
+        );
+        call(
+            29,
+            "bindFramebuffer",
+            vec![0, 0, 0, FRAMEBUFFER],
+            &[n(FRAMEBUFFER), RfValue::default()],
+        );
+        call(30, "blendEquation", vec![0x800a], &[n(0x800a)]);
+        call(
+            31,
+            "blendFuncSeparate",
+            vec![0x302, 0x303, 1, 0],
+            &numbers([0x302, 0x303, 1, 0]),
+        );
+        call(
+            32,
+            "blendEquationSeparate",
+            vec![0x800b, 0x8006],
+            &numbers([0x800b, 0x8006]),
+        );
+        call(
+            33,
+            "clearColor",
+            floats(&[0.25, -1., 0.75, 1.]),
+            &args(&[0.25, -1., 0.75, 1.]),
+        );
+        call(34, "clearDepth", floats(&[0.75]), &args(&[0.75]));
+        call(
+            35,
+            "clearStencil",
+            vec![(-257i32) as u32],
+            &[RfValue::number(-257.)],
+        );
+        call(36, "stencilMask", vec![0x8765_4321], &[n(0x8765_4321)]);
+        call(37, "polygonOffset", floats(&[-2.5, 3.]), &args(&[-2.5, 3.]));
+        call(
+            38,
+            "depthRange",
+            floats(&[0.25, 0.75]),
+            &args(&[0.25, 0.75]),
+        );
+        call(
+            39,
+            "blendColor",
+            floats(&[0.25, 0.5, 0.75, 1.]),
+            &args(&[0.25, 0.5, 0.75, 1.]),
+        );
+        call(15, "enable", vec![0x0be2], &[n(0x0be2)]);
+        call(25, "clear", vec![0x4000], &[n(0x4000)]);
+        call(
+            8,
+            "drawArrays",
+            vec![TRIANGLES, 0, 3],
+            &numbers([TRIANGLES, 0, 3]),
+        );
+        call(28, "disableVertexAttribArray", vec![0], &[n(0)]);
+        call(
+            8,
+            "drawArrays",
+            vec![TRIANGLES, 0, 3],
+            &numbers([TRIANGLES, 0, 3]),
+        );
+        call(
+            26,
+            "vertexAttribPointer",
+            [0, 2, FLOAT, 0, 8]
+                .into_iter()
+                .chain(fifo_double(-8.))
+                .collect(),
+            &[
+                n(0),
+                n(2),
+                n(FLOAT),
+                RfValue {
+                    tag: BOOL,
+                    ..Default::default()
+                },
+                n(8),
+                RfValue::number(-8.),
+            ],
+        );
+        call(30, "blendEquation", vec![u32::MAX], &[n(u32::MAX)]);
+        if batched {
+            assert_eq!(h.drain(&mut wire), OK);
+        }
+        assert_eq!(h.op("getVertexAttrib", &numbers([0, 0x8624])).number, 8.0);
+        assert_eq!(h.op("getParameter", &[n(0x8ca6)]).tag, NULL);
+        assert_eq!(h.error(), INVALID_VALUE);
+        assert_eq!(h.error(), INVALID_ENUM);
+        assert_eq!(h.error(), 0);
+        assert!(h
+            .rec
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Clear([0.25, 0., 0.75, 1.], ..))));
+        assert_eq!(
+            h.rec
+                .events
+                .iter()
+                .filter(|event| matches!(event, Event::Draw { .. }))
+                .count(),
+            2
+        );
+        mem::take(&mut h.rec.events)
+    }
+    assert_eq!(exercise(true), exercise(false));
+}
+
+#[test]
 fn native_batch_rejects_malformed_records_and_keeps_only_the_valid_prefix() {
     let h = Harness::new(1);
     assert_eq!(
@@ -2306,7 +2466,7 @@ fn native_batch_rejects_malformed_records_and_keeps_only_the_valid_prefix() {
         INVALID_ABI
     );
     assert_eq!(h.drain(&mut []), OK);
-    for op in [0, 26, u32::MAX] {
+    for op in [0, 40, u32::MAX] {
         assert_eq!(h.drain(&mut op.to_le_bytes()), INVALID_ABI);
     }
     for len in 1..88 {

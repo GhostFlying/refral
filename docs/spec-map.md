@@ -108,6 +108,19 @@ GL scalar order from the linked array and matrix strides, excluding padding.
 
 ## Original CTS and derived regressions
 
+Task 185 extends the native FIFO without adding GL semantics. WebGL/IDL
+converts attribute indices, enum and mask operands to unsigned words, sizes,
+strides and clearStencil to signed words, and the pointer offset to a signed
+64-bit WebIDL number. GLES 2.0.25 §§2.5, 3.5, 4.1, 4.2.3 and 4.4 still
+govern the selected attribute array and buffer, raster state, clear state and
+framebuffer binding. The existing validators keep their error order and
+rejected-state behavior. Draw and clear consume earlier setters, and a
+query, upload, readback or resource lifetime operation consumes older
+commands before its own validation. The native Rust tests compare the
+batched and direct executor events, queries and error sequence, and the
+Node full inventory retains the original framebuffer, attribute, and state
+assertions described below.
+
 The executable original CTS set is listed in fixtures.lock.json. The first eleven files established shader/program/uniform acceptance. Task037 expands the complete set to21 files. The harness prepares the compiler/device asynchronously, injects the selected context factory inside an iframe, and executes original scripts and assertions unchanged. Results retain each upstream path, assertion, backend, and fixed revision in `artifacts/cts/results.json`.
 
 - `glsl/misc/shader-with-invalid-identifier.frag.html`

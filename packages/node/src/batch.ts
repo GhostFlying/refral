@@ -7,9 +7,13 @@ export const enum BatchOp {
   DrawArrays, DrawElements, BindBuffer, BindTexture, BindVertexArray, UseProgram,
   ActiveTexture, Enable, Disable, DepthMask, ColorMask, DepthFunc, BlendFunc,
   CullFace, FrontFace, Viewport, Scissor, Clear,
+  VertexAttribPointer, EnableVertexAttribArray, DisableVertexAttribArray, BindFramebuffer,
+  BlendEquation, BlendFuncSeparate, BlendEquationSeparate, ClearColor, ClearDepth, ClearStencil,
+  StencilMask, PolygonOffset, DepthRange, BlendColor,
 }
 const recordBytes = [0, 24, 24, 40, 32, 32, 56, 88, 16, 24, 24, 24, 24, 16,
-  8, 8, 8, 8, 8, 8, 16, 8, 8, 24, 24, 8] as const;
+  8, 8, 8, 8, 8, 8, 16, 8, 8, 24, 24, 8,
+  32, 8, 8, 24, 8, 24, 16, 24, 8, 8, 8, 16, 16, 24] as const;
 const capacity = 128 * 1024;
 const littleEndian = new Uint8Array(Uint32Array.of(1).buffer)[0] === 1;
 const typedArrayLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Float32Array.prototype), 'length')!.get!;
@@ -80,6 +84,61 @@ export function createNativeBatch(native: BatchBinding, release: () => void, aud
   return {
     drain,
     stats: () => ({ ...stats }),
+    // Only called with facade-normalized arguments. GL scalars passed here
+    // as f32 have already undergone WebIDL float conversion.
+    state(operation: string, args: readonly unknown[]): boolean {
+      const n = args as readonly number[];
+      let op: BatchOp, i: number;
+      switch (operation) {
+        case 'vertexAttribPointer':
+          i = begin(BatchOp.VertexAttribPointer, 8);
+          u32[i + 1] = n[0]!;
+          i32[i + 2] = n[1]!;
+          u32[i + 3] = n[2]!;
+          u32[i + 4] = +(args[3] as boolean);
+          i32[i + 5] = n[4]!;
+          f64[(i + 6) >>> 1] = n[5]!;
+          return true;
+        case 'bindFramebuffer':
+          i = begin(BatchOp.BindFramebuffer, 6);
+          handle(i, args[1] as LogicalHandle | null);
+          u32[i + 4] = n[0]!;
+          return true;
+        case 'enableVertexAttribArray': op = BatchOp.EnableVertexAttribArray; break;
+        case 'disableVertexAttribArray': op = BatchOp.DisableVertexAttribArray; break;
+        case 'blendEquation': op = BatchOp.BlendEquation; break;
+        case 'stencilMask': op = BatchOp.StencilMask; break;
+        case 'clearStencil':
+          i32[begin(BatchOp.ClearStencil, 2) + 1] = n[0]!;
+          return true;
+        case 'clearDepth':
+          f32[begin(BatchOp.ClearDepth, 2) + 1] = n[0]!;
+          return true;
+        case 'blendEquationSeparate':
+          i = begin(BatchOp.BlendEquationSeparate, 4);
+          u32[i + 1] = n[0]!;
+          u32[i + 2] = n[1]!;
+          return true;
+        case 'blendFuncSeparate':
+          i = begin(BatchOp.BlendFuncSeparate, 6);
+          for (let j = 0; j < 4; ++j) u32[i + 1 + j] = n[j]!;
+          return true;
+        case 'polygonOffset':
+        case 'depthRange':
+          i = begin(operation === 'polygonOffset' ? BatchOp.PolygonOffset : BatchOp.DepthRange, 4);
+          f32[i + 1] = n[0]!;
+          f32[i + 2] = n[1]!;
+          return true;
+        case 'clearColor':
+        case 'blendColor':
+          i = begin(operation === 'clearColor' ? BatchOp.ClearColor : BatchOp.BlendColor, 6);
+          for (let j = 0; j < 4; ++j) f32[i + 1 + j] = n[j]!;
+          return true;
+        default: return false;
+      }
+      u32[begin(op, 2) + 1] = n[0]!;
+      return true;
+    },
     fallback() {
       if (audit) stats.batch_fallbacks++;
       drain();

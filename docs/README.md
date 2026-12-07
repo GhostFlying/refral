@@ -41,6 +41,7 @@ Current direction is parallel JS/TypeScript and Rust/Wasm semantic cores sharing
 | [Native hot facade and addon dispatch](tasks/182-native-hot-facade-addon.md) | Typed dispatch across all three backends, receiver and view handling, and paired Apple M6 measurements |
 | [Repeat draw ranges and native host caches](tasks/183-repeat-range-host-caches.md) | Rust validation and stage-owned uniforms, Dawn range execution, and paired Apple M6 measurements |
 | [Native shared-memory command batching](tasks/184-native-command-batch.md) | Node command slab, FIFO barriers, original CTS parity, and paired Apple M6 measurements |
+| [Native hot state batching and stage-local uniforms](tasks/185-batch-split-vf-auto.md) | Node FIFO coverage, independent Dawn uniform slots, guarded two-stage crossover and Apple M6 measurements |
 
 ADR 003 records the current [parallel-core direction](adr/003-parallel-cores.md). ADR 001 records the earlier [small-core experiment and initial JS implementation choice](adr/001-runtime-core.md). ADR 002 documents the [ANGLE Wasm compiler](adr/002-compiler.md).
 

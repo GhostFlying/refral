@@ -2,8 +2,9 @@
 //! Only the VAO acknowledgement word is written back to the caller.
 use super::*;
 
-const SIZES: [usize; 26] = [
+const SIZES: [usize; 40] = [
     0, 24, 24, 40, 32, 32, 56, 88, 16, 24, 24, 24, 24, 16, 8, 8, 8, 8, 8, 8, 16, 8, 8, 24, 24, 8,
+    32, 8, 8, 24, 8, 24, 16, 24, 8, 8, 8, 16, 16, 24,
 ];
 
 struct Record<'a>(&'a [u8]);
@@ -31,6 +32,12 @@ impl Record<'_> {
     }
     fn number(&self, p: usize) -> Argument {
         Argument::Number(self.u32(p).into())
+    }
+    fn signed(&self, p: usize) -> Argument {
+        Argument::Number(self.i32(p).into())
+    }
+    fn float(&self, p: usize) -> Argument {
+        Argument::Number(f32::from_bits(self.u32(p)).into())
     }
 }
 
@@ -171,6 +178,49 @@ fn execute(ctx: &mut RfContext, op: u8, bytes: &mut [u8]) -> u32 {
             state(ctx, if op == 23 { "viewport" } else { "scissor" }, &args)
         }
         25 => state(ctx, "clear", &[r.number(4)]),
+        26 => state(
+            ctx,
+            "vertexAttribPointer",
+            &[
+                r.number(4),
+                r.signed(8),
+                r.number(12),
+                Argument::Boolean(r.u32(16) != 0),
+                r.signed(20),
+                Argument::Number(r.f64(24)),
+            ],
+        ),
+        27 => state(ctx, "enableVertexAttribArray", &[r.number(4)]),
+        28 => state(ctx, "disableVertexAttribArray", &[r.number(4)]),
+        29 => state(
+            ctx,
+            "bindFramebuffer",
+            &[r.number(16), object_arg(&r, ObjectKind::Framebuffer)],
+        ),
+        30 => state(ctx, "blendEquation", &[r.number(4)]),
+        31 => state(
+            ctx,
+            "blendFuncSeparate",
+            &[4, 8, 12, 16].map(|p| r.number(p)),
+        ),
+        32 => state(ctx, "blendEquationSeparate", &[r.number(4), r.number(8)]),
+        33 | 39 => state(
+            ctx,
+            if op == 33 { "clearColor" } else { "blendColor" },
+            &[4, 8, 12, 16].map(|p| r.float(p)),
+        ),
+        34 => state(ctx, "clearDepth", &[r.float(4)]),
+        35 => state(ctx, "clearStencil", &[r.signed(4)]),
+        36 => state(ctx, "stencilMask", &[r.number(4)]),
+        37 | 38 => state(
+            ctx,
+            if op == 37 {
+                "polygonOffset"
+            } else {
+                "depthRange"
+            },
+            &[r.float(4), r.float(8)],
+        ),
         _ => unreachable!(),
     }
 }

@@ -1,5 +1,15 @@
 import { expect, it, vi } from 'vitest';
-import { DrawRunStorage, scopedOptional, supportsRunInterface } from './draw-runs.js';
+import { DrawRunStorage, scopedOptional, selectRunMode, supportsRunInterface } from './draw-runs.js';
+
+it('admits guarded V+F only on fragment change and keeps constant F on V-only', () => {
+  expect(selectRunMode('auto-two-stage', false, true, true)).toBeUndefined();
+  expect(selectRunMode('auto-two-stage', true, true, true)).toBe('vertex');
+  expect(selectRunMode('auto-two-stage', false, true, false)).toBe('both');
+  expect(selectRunMode('auto-two-stage', true, false, false)).toBeUndefined();
+  expect(selectRunMode('two-stage', true, true, true)).toBe('both');
+  expect(selectRunMode('auto', true, true, false)).toBeUndefined();
+  expect(selectRunMode('ordinary', true, true, true)).toBeUndefined();
+});
 
 const settled = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 function fixture() {

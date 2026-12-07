@@ -1,6 +1,23 @@
 import { expect, it } from 'vitest';
 import type { LinkedProgram, ProgramUniform } from '@refral/core-api';
-import { buildVertexRunVariant, buildTwoStageRunVariant } from './vertex-run.js';
+import { buildVertexRunVariant, buildTwoStageRunVariant, fragmentUsesImplicitGradients } from './vertex-run.js';
+
+it.each(['textureSample', 'textureSampleBias', 'textureSampleCompare', 'dpdx', 'dpdxCoarse',
+  'dpdyFine', 'fwidth', 'fwidthCoarse'])('guards %s even in a helper with spaced arguments', builtin => {
+  expect(fragmentUsesImplicitGradients(`fn helper() { _ = ${builtin} /* gap */ (x); }`)).toBe(true);
+});
+
+it('does not confuse comments, identifier substrings or explicit sampling with implicit gradients', () => {
+  expect(fragmentUsesImplicitGradients(`
+    // fwidth(x) /* inside line comment
+    /* nested /* textureSample(s) */ // inside block comment */
+    fn helper() {
+      _user_dpdx(0);
+      textureSampleGrad(t, s, p, dx, dy);
+      textureSampleLevel(t, s, p, 0.0);
+      textureSampleCompareLevel(t, s, p, 0.0);
+    }`)).toBe(false);
+});
 
 const field = (name: string, type: number, vertexOffset: number, size = 1, arrayStride = 0, matrixStride = 0): ProgramUniform =>
   ({ name, type, size, vertexOffset, arrayStride, matrixStride, fragmentOffset: null });

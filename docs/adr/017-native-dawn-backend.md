@@ -28,7 +28,10 @@ upload staging, submission and completion. It must consume each borrowed plan
 before returning. Deferred resources and uniform rows are executor-owned. Short
 compatible ordered runs may use a separately compiler-certified vertex-storage
 variant. Readiness or admission failure leaves ordinary execution authoritative.
-The fragment executable and row stay shared. Completion and caller-input
+The fragment executable and row stay shared on that V-only path.
+[ADR 016](016-two-stage-draw-runs.md) describes optional V+F execution
+and the policies and fragment admission guard shared with BrowserHost.
+Completion and caller-input
 consumption are separate from submission. Synchronous pixel reads wait for a
 covering copy and expose bottom-left rows to the facade.
 

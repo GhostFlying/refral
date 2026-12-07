@@ -942,6 +942,8 @@ void Commit(const Call& args) {
       exec.v_bytes = Uint(Get(i, p, "vertexUniformBufferSize"));
       exec.f_bytes = Uint(Get(i, p, "fragmentUniformBufferSize"));
       exec.driver_bytes = Uint(Get(i, p, "driverUniformBufferSize"));
+      exec.separate_fragment_draws =
+          !Get(i, p, "fragmentUsesImplicitGradients")->IsFalse();
       layout = {attributes.rows.data(), uniforms.rows.data(),
                 attributes.rows.size(), uniforms.rows.size(),
                 exec.v_bytes,           exec.f_bytes,

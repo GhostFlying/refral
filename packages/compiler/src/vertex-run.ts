@@ -12,6 +12,26 @@ const rowField = 'refralRowIndex';
 const reserved = new Set([uniform, row, rows, instance, inner, io, resultName, rowField]);
 const identifier = /^[A-Za-z_][A-Za-z_0-9]*$/;
 const number = /^(?:0[xX][0-9a-fA-F]+[iu]?|(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?[fiu]?)$/;
+
+/** Inspect the entire linked fragment module, including generated helpers.
+ * Unused helpers may conservatively veto fusion. Ignore comments and match
+ * complete builtin calls so explicit LOD/gradient operations are not vetoed. */
+export function fragmentUsesImplicitGradients(wgsl: string): boolean {
+  const tokens = /\/\/|\/\*|\*\/|[A-Za-z_][A-Za-z_0-9]*|[\r\n]|[^\s]/g;
+  const sensitive = /^(?:textureSample(?:Bias|Compare)?|(?:dpdx|dpdy|fwidth)(?:Fine|Coarse)?)$/;
+  let depth = 0, lineComment = false, builtin = false;
+  for (const [word] of wgsl.matchAll(tokens)) {
+    if (word === '\n' || word === '\r') { lineComment = false; continue; }
+    if (lineComment) continue;
+    if (word === '//' && !depth) { lineComment = true; continue; }
+    if (word === '/*') { depth++; continue; }
+    if (word === '*/' && depth) { depth--; continue; }
+    if (depth) continue;
+    if (word === '(' && builtin) return true;
+    builtin = sensitive.test(word);
+  }
+  return depth !== 0;
+}
 // Deliberately not the complete WGSL builtin set. In particular, no atomics,
 // barriers, pointer arguments, subgroup/quad, or side effects on resources.
 const pure = new Set(('abs acos acosh all any asin asinh atan atanh atan2 ceil clamp cos cosh cross degrees determinant ' +

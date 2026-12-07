@@ -9,3 +9,13 @@ Both default uniform blocks must have the same WGSL physical value bytes, leaf o
 BrowserHost decides after receiving validated, ordered draws. It prefers V-only for unchanged F, and can promote a structural streak with varying F. Pending or rejected work remains ordinary. State, target, geometry, resource versions and ordering barriers are shared with ordinary execution. The first row used to resolve state is already encoded. Two packed, aligned static bindings use one shared 256 KiB slab and the existing bounded GPU pool. The host owns pending V and F bytes and cannot retain core reply views as queued rows. Finalization encodes a committed chunk with first instance zero or replays only its unresolved rows with their own V and F bytes. CPU input consumption, WebGPU queue writes/submission, and completion remain separate. Storage ranges can be reused after queue submission orders reads before later writes. Removed pages are destroyed only through existing retirement or loss handling.
 
 [ADR 015](015-validated-rust-draw-runs.md) is unchanged. A kind-6 reply contains V-only rows against identical F. It can qualify for V-only admission independently of the preceding submission's draw count. Two-stage execution on Rust consumes ordinary snapshots and does not require a wire change. Lowering the JS window, bypassing the window for validated bulk, and enabling automatic V+F have independent economic gates.
+
+[Task 187](../tasks/187-three-backend-policy-parity.md) exposes the same
+`auto`, `ordinary`, `two-stage` and `auto-two-stage` choices in
+BrowserHost and DawnHost. Only `auto-two-stage` requires changing
+fragment bytes before requesting a V+F pipeline. The default remains
+V-only when admitted. The compiler classifies derivative and implicit
+sampling calls in finalized fragment WGSL. Both hosts use the linked
+flag to retain ordinary draw boundaries for those shaders under every
+policy. The distinction is physical draw admission, not a GLSL or
+WebGL validation rule.

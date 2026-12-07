@@ -7,13 +7,13 @@ import { GeometryCache, VertexPrefixPlanner, vertexStreamKey } from './geometry-
 import type { VertexPrefix } from './geometry-cache.js';
 import { UniformArena } from './uniform-arena.js';
 import { ClearParameters } from './clear-parameters.js';
-import { DrawRunStorage, drawRunCutoff, drawRunTesting, drawRunWindowDraws, scopedOptional, supportsRunInterface } from './draw-runs.js';
+import { DrawRunStorage, drawRunCutoff, drawRunTesting, drawRunWindowDraws, scopedOptional, selectRunMode, supportsRunInterface } from './draw-runs.js';
 import { splitFragmentUniforms } from './ordinary-uniforms.js';
 import type { DrawRunMode, DrawRunTestOptions } from './draw-runs.js';
 import { samplerKey } from './sampler-key.js';
 import type {
   AttributeSnapshot, RasterState, StencilFaceState, TargetSnapshot, TextureCopy, TextureParameters, TextureStorage,
-  LinkedProgram, DrawOperation, DrawingSurface, SemanticHost, DomTextureCapturePlan, TextureVersion,
+  LinkedProgram, DrawOperation, DrawRunPolicy, DrawingSurface, SemanticHost, DomTextureCapturePlan, TextureVersion,
 } from "@refral/core-api";
 
 export type { TextureBinding, DrawOperation } from "@refral/core-api";
@@ -113,6 +113,7 @@ interface DrawRunStats {
   ordinaryDraws: number;
   fusedDraws: number;
   fusedRuns: number;
+  twoStageRows: number;
   runStorageBytes: number;
   runFallbacks: number;
   slot0Binds: number;
@@ -147,6 +148,7 @@ interface HostContextAttributes {
   premultipliedAlpha?: boolean | undefined;
   preserveDrawingBuffer?: boolean | undefined;
   errors?: string[];
+  runPolicy?: DrawRunPolicy | undefined;
 }
 interface RetainedSurface {
   producer: OffscreenCanvas;
@@ -276,7 +278,7 @@ interface RunSeed {
   bindings: DrawBindings;
   resources: ProgramResources;
   streak: number;
-  varyingFragment?: boolean;
+  twoStage?: boolean;
 }
 interface PendingRun {
   seed: RunSeed;
@@ -509,7 +511,7 @@ const abandonedHosts = new FinalizationRegistry<{
 
 export class BrowserHost implements SemanticHost {
   readonly stats: HostStats & CanvasResizeStats & DrawRunStats = {
-    draws: 0, physicalDraws: 0, ordinaryDraws: 0, fusedDraws: 0, fusedRuns: 0, runStorageBytes: 0,
+    draws: 0, physicalDraws: 0, ordinaryDraws: 0, fusedDraws: 0, fusedRuns: 0, twoStageRows: 0, runStorageBytes: 0,
     runFallbacks: 0, passes: 0, submits: 0, copies: 0, uploadedBytes: 0,
     slot0Binds: 0, slot3Binds: 0, rangeRepeats: 0, cleanRangeRepeats: 0, rangePrefixMisses: 0,
     pipelines: 0, bindGroups: 0, allocatedBufferBytes: 0, allocatedTextureBytes: 0,
@@ -545,7 +547,7 @@ export class BrowserHost implements SemanticHost {
   private readonly runOptions: DrawRunTestOptions | undefined;
   private readonly runSlots: number;
   private readonly runFragmentSlots: number;
-  private readonly runBoth: boolean;
+  private readonly runPolicy: DrawRunPolicy;
   private readonly runBulkMinRows: number;
   private readonly runWindowDraws: number;
   private readonly runCutoff: number;
@@ -649,6 +651,7 @@ export class BrowserHost implements SemanticHost {
     private readonly retained: RetainedSurface | null,
     private readonly ownsDevice = true,
     readonly errors: string[] = [],
+    runPolicy: DrawRunPolicy = 'auto',
   ) {
     this.isDomCanvas = 'ownerDocument' in canvas;
     this.hasFloat32Filterable = device.features.has('float32-filterable');
@@ -662,6 +665,8 @@ export class BrowserHost implements SemanticHost {
       ? OffscreenDiscard.create(device, format, alpha ? 'premultiplied' : 'opaque', this.stats, this.completion) : null;
     this.limits = device.limits;
     this.runOptions = drawRunTesting.get(canvas);
+    this.runPolicy = this.runOptions?.mode === 'ordinary' ? 'ordinary'
+      : this.runOptions?.twoStage ? 'auto-two-stage' : runPolicy;
     this.runWindow = this.runOptions?.mode === 'ready';
     this.runCutoff = Math.max(2, this.runOptions?.cutoff ?? drawRunCutoff);
     // Older core-profile devices expose only the general per-stage limit.
@@ -670,7 +675,6 @@ export class BrowserHost implements SemanticHost {
       this.limits.maxStorageBuffersPerShaderStage, this.runOptions?.storageSlots ?? Infinity);
     this.runFragmentSlots = Math.min(this.limits.maxStorageBuffersInFragmentStage ??
       this.limits.maxStorageBuffersPerShaderStage, this.runOptions?.fragmentStorageSlots ?? Infinity);
-    this.runBoth = this.runOptions?.twoStage ?? false;
     this.runBulkMinRows = this.runOptions?.bulkMinRows ?? Infinity;
     this.runWindowDraws = this.runOptions?.windowDraws ?? drawRunWindowDraws;
     this.runStorage = new DrawRunStorage(device, this.runOptions,
@@ -683,6 +687,7 @@ export class BrowserHost implements SemanticHost {
       get height() { return Math.max(1, Math.min(canvas.height, dimensionLimit)); },
     };
     this.environment = {
+      runPolicy: this.runPolicy,
       userAgent: navigator.userAgent,
       adapter: { vendor: adapter.info.vendor, architecture: adapter.info.architecture,
         device: adapter.info.device, description: adapter.info.description,
@@ -753,7 +758,8 @@ export class BrowserHost implements SemanticHost {
       }
       const presentationFormat = attributes.alpha && attributes.premultipliedAlpha === false ? "rgba16float" : format;
       return new BrowserHost(canvas, device, surface.context, presentationFormat, adapter, attributes.alpha, attributes.depth,
-        attributes.stencil ?? false, attributes.premultipliedAlpha ?? true, surface.retained, ownsDevice, attributes.errors);
+        attributes.stencil ?? false, attributes.premultipliedAlpha ?? true, surface.retained, ownsDevice, attributes.errors,
+        attributes.runPolicy);
     };
     factory.dispose = () => device.destroy();
     return factory;
@@ -1816,6 +1822,7 @@ export class BrowserHost implements SemanticHost {
     this.stats.physicalDraws++;
     this.stats.fusedRuns++;
     this.stats.fusedDraws += count;
+    if (fragmentBytes) this.stats.twoStageRows += count;
     return true;
   }
 
@@ -1887,6 +1894,17 @@ export class BrowserHost implements SemanticHost {
   }
 
   drawRun(operation: DrawOperation, extraRows: Uint8Array, stride: number, extraCount: number): void {
+    if ((this.runPolicy === 'two-stage' || this.runPolicy === 'auto-two-stage') &&
+        this.canTryTwoStage(operation)) {
+      // A V-only transport slab also contains valid sequential draws. Keep
+      // any existing V+F streak in order across the transport boundary.
+      this.draw(operation);
+      for (let row = 0; row < extraCount; row++) {
+        const vertexUniforms = extraRows.subarray(row * stride, (row + 1) * stride);
+        this.draw({ ...operation, vertexUniforms, fragmentUniformUnchanged: true });
+      }
+      return;
+    }
     // This is a transport boundary, not a speculative continuation of the
     // ordinary draw admission window. Do not keep a view of the reply slab.
     this.flushDrawRun('bulk');
@@ -1900,8 +1918,10 @@ export class BrowserHost implements SemanticHost {
     const target = this.resolveTarget(snapshot);
     const total = extraCount + 1;
     let emitted = 0;
-    if ((this.runWindow || total >= this.runBulkMinRows) && !this.runsDiscarded && this.runOptions?.mode !== 'ordinary' && this.runSlots >= 1 &&
-        operation.mode === GL.TRIANGLES && target === this.defaultTarget && operation.count > 0 &&
+    if ((this.runWindow || total >= this.runBulkMinRows) && !this.runsDiscarded &&
+        this.runPolicy !== 'ordinary' && this.runPolicy !== 'two-stage' && this.runSlots >= 1 &&
+        program.fragmentUsesImplicitGradients === false && operation.mode === GL.TRIANGLES &&
+        target === this.defaultTarget && operation.count > 0 &&
         (!indices || operation.attributes.length > 0) && program.buildVertexRunVariant &&
         stride === program.vertexUniformBufferSize && operation.vertexUniforms.byteLength === stride &&
         operation.fragmentUniforms.byteLength === program.fragmentUniformBufferSize && total >= this.runCutoff) {
@@ -1983,6 +2003,11 @@ export class BrowserHost implements SemanticHost {
     return true;
   }
 
+  private canTryTwoStage({ program, state }: DrawOperation): boolean {
+    return program.fragmentUsesImplicitGradients === false && !!program.buildTwoStageRunVariant &&
+      program.fragmentUniformBufferSize > 0 && !state.blend && !state.stencilTest;
+  }
+
   private drawChecked(operation: DrawOperation): void {
     // The core may advance the attachment reference even for a clipped draw.
     if (!operation.target.isDefault) {
@@ -1996,30 +2021,40 @@ export class BrowserHost implements SemanticHost {
       return;
     }
     const target = this.resolveTarget(operation.target);
-    if (!this.runWindow || this.runBackoff) {
-      if (this.runBackoff) this.runBackoff--;
+    const vertex = this.runWindow && !this.runBackoff && this.runPolicy !== 'two-stage';
+    if (this.runBackoff) this.runBackoff--;
+    const both = (this.runPolicy === 'two-stage' || this.runPolicy === 'auto-two-stage') &&
+      this.canTryTwoStage(operation);
+    if (!vertex && !both && !this.runSeed) {
       this.encodeSingleDraw(operation, target);
       return;
     }
     const { program, indices } = operation;
-    const eligible = !this.runsDiscarded && this.runOptions?.mode !== 'ordinary' && this.runSlots >= 1 &&
+    const vEligible = vertex && !!program.buildVertexRunVariant;
+    const eligible = !this.runsDiscarded && this.runPolicy !== 'ordinary' && this.runSlots >= 1 &&
+      program.fragmentUsesImplicitGradients === false && (vEligible || both) &&
       operation.mode === GL.TRIANGLES && target === this.defaultTarget && operation.count > 0 &&
-      (!indices || operation.attributes.length > 0) && !!program.buildVertexRunVariant &&
+      (!indices || operation.attributes.length > 0) &&
       program.vertexUniformBufferSize !== 0 && operation.vertexUniforms.byteLength === program.vertexUniformBufferSize &&
       operation.fragmentUniforms.byteLength === program.fragmentUniformBufferSize;
     const seed = this.runSeed;
     const structural = eligible && seed && seed.target === target && seed.pass === this.pass && seed.epoch === this.textureWriteEpoch &&
       seed.operation.program === program && sameRunGeometry(seed.operation, operation) &&
       sameSnapshot(seed.operation.state, operation.state) && sameTextureBindings(seed.operation.textures, operation.textures);
-    const equalFragment = structural && !seed.varyingFragment && sameFragment(seed.operation, operation);
-    const canPromote = this.runBoth && !!program.buildTwoStageRunVariant && program.fragmentUniformBufferSize > 0 &&
-      !operation.state.blend && !operation.state.stencilTest;
-    if (structural && (equalFragment || canPromote)) {
-      if (!equalFragment && !seed.varyingFragment) {
+    const mode = structural ? selectRunMode(this.runPolicy, vEligible, both,
+      !seed.twoStage && sameFragment(seed.operation, operation)) : undefined;
+    if (structural && !mode && both) {
+      // Guarded V+F can observe a later change even before the V-only window
+      // opens. Equal F does not request an optional pipeline.
+      this.encodeSingleDraw(operation, target);
+      return;
+    }
+    if (structural && mode) {
+      if (mode === 'both' && !seed.twoStage) {
         // Commit the constant-F prefix before switching layouts. The seed was
         // already encoded and remains the structural anchor, not a staged row.
         this.flushDrawRun('capacity');
-        seed.varyingFragment = true;
+        seed.twoStage = true;
       }
       this.runMisses = 0;
       this.nextRunBackoff = initialRunBackoff;
@@ -2032,7 +2067,6 @@ export class BrowserHost implements SemanticHost {
       if (seed.operation.textures !== operation.textures) seed.operation.textures = operation.textures;
       let pending = this.pendingRun;
       if (!pending) {
-        const mode: DrawRunMode = seed.varyingFragment ? 'both' : 'vertex';
         const variant = this.runPipelines[mode].get(seed.bindings.pipeline);
         if (variant && typeof variant !== 'string') {
           const capacity = this.runStorage.available(variant.stride, this.runCutoff, variant.fragmentStride);
@@ -2042,7 +2076,7 @@ export class BrowserHost implements SemanticHost {
                 fragmentStart: variant.fragmentStride ? this.runStorage.aligned(capacity * variant.stride) : 0 };
             } catch { this.runFallback('staging'); }
           }
-        } else if (!variant && ++seed.streak >= (this.runOptions?.mode === 'ready' ? 2 : this.runCutoff)) {
+        } else if (!variant && (mode === 'both' || ++seed.streak >= (this.runOptions?.mode === 'ready' ? 2 : this.runCutoff))) {
           this.requestDrawRun(seed, mode);
         }
       }
@@ -2054,11 +2088,11 @@ export class BrowserHost implements SemanticHost {
     } else {
       if (seed) {
         this.flushDrawRun('mismatch');
-        if (eligible && ++this.runMisses === runMissLimit) {
+        if (vEligible && eligible && ++this.runMisses === runMissLimit) {
           this.runMisses = 0;
           this.runBackoff = this.nextRunBackoff;
           this.nextRunBackoff = Math.min(maxRunBackoff, this.nextRunBackoff * 2);
-          this.encodeSingleDraw(operation, target);
+          this.encodeSingleDraw(operation, target, both);
           return;
         }
       }
@@ -2098,8 +2132,9 @@ export class BrowserHost implements SemanticHost {
       // The existing shortcut also covers changing array starts/counts.
       // Do not allocate a run template on those nonmatching fast draws.
       if (seedRun) {
-        if (previous.first === operation.first && previous.count === operation.count &&
-            previous.vertexCount === operation.vertexCount)
+        if (this.runPolicy === 'auto-two-stage' || this.runPolicy === 'two-stage' ||
+            (previous.first === operation.first && previous.count === operation.count &&
+            previous.vertexCount === operation.vertexCount))
           this.seedDrawRun(operation, target, pass, previous.resources, previous.bindings);
         previous.first = operation.first;
         previous.count = operation.count;
@@ -2576,7 +2611,7 @@ export class BrowserHost implements SemanticHost {
       // Keep sub-threshold windows out of prediction entirely. After proving
       // a busy window, require a same-key streak before requesting a variant.
       const draws = this.stats.draws;
-      this.runWindow = !this.runsDiscarded && this.runOptions?.mode !== 'ordinary' &&
+      this.runWindow = !this.runsDiscarded && this.runPolicy !== 'ordinary' &&
         (this.runOptions?.mode === 'ready' || draws - this.submittedDraws >= this.runWindowDraws);
       this.runMisses = this.runBackoff = 0;
       this.nextRunBackoff = initialRunBackoff;

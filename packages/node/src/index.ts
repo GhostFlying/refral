@@ -3,9 +3,9 @@ import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { COMPILER_LIMITS, createCompiler, createCompilerRegistry } from '@refral/compiler';
-import { GL, allocateContextId } from '@refral/core-api';
+import { DRAW_RUN_POLICIES, GL, allocateContextId } from '@refral/core-api';
 import type {
-  BufferHandle, BufferSnapshot, Compiler, DrawingCore, LinkedProgram, LogicalHandle, PixelUpload,
+  BufferHandle, BufferSnapshot, Compiler, DrawingCore, DrawRunPolicy, LinkedProgram, LogicalHandle, PixelUpload,
   TargetSnapshot, TextureHandle, TwoStageRunVariant, VertexArrayHandle, VertexRunVariant,
 } from '@refral/core-api';
 import { createRuntimeContextFactory } from '@refral/webgl';
@@ -19,7 +19,8 @@ import { BatchOp, createNativeBatch } from './batch.ts';
 export const NODE_DAWN_ROUTE = 'node-rust-dawn';
 export { angleBackendForRoute, createAngleContext, parseVerificationRoutes, verificationRoutes } from './angle.ts';
 export type { AngleBackend, AngleContext, AngleContextOptions, AngleEnvironment, VerificationRoute } from './angle.ts';
-export type RunPolicy = 'auto' | 'ordinary' | 'pending' | 'rejected' | 'ready' | 'two-stage' | 'auto-two-stage';
+// The last three values are native readiness probes, not shipping policies.
+export type RunPolicy = DrawRunPolicy | 'pending' | 'rejected' | 'ready';
 
 const normalizedOperations = [
   'texParameteri', 'generateMipmap', 'pixelStorei',
@@ -174,7 +175,7 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
     [GL.MAX_RENDERBUFFER_SIZE, maxTextureDimension2D],
   ]);
   const policy = options.runPolicy ?? 'auto';
-  if (!['auto', 'ordinary', 'pending', 'rejected', 'ready', 'two-stage', 'auto-two-stage'].includes(policy))
+  if (![...DRAW_RUN_POLICIES, 'pending', 'rejected', 'ready'].includes(policy))
     throw new RangeError('Invalid native draw-run policy.');
   let poll: ReturnType<typeof setInterval> | undefined;
   let replaceDevice = false;
@@ -273,12 +274,11 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
           } else {
             const { artifactId, result } = registry.link(vertex, fragment, new Map(bindings));
             const supported = result.success;
-            const both = supported && (policy === 'two-stage' ||
-              (policy === 'auto-two-stage' && result.vertexUniformBufferSize > 0 &&
-                result.fragmentUniformBufferSize > 0 &&
-                !/textureSample(?:Bias|Compare)?\(|dpdx|dpdy|fwidth/.test(result.fragmentWGSL)))
+            const runSafe = supported && result.fragmentUsesImplicitGradients === false;
+            const both = runSafe && (policy === 'two-stage' || policy === 'auto-two-stage')
               ? result.buildTwoStageRunVariant?.(result) : null;
-            const run = supported && policy !== 'two-stage' ? result.buildVertexRunVariant?.(result) : null;
+            const run = runSafe && policy !== 'ordinary' && policy !== 'two-stage'
+              ? result.buildVertexRunVariant?.(result) : null;
             batch.drain();
             if (!native.commit(true, program, request, artifactId, supported, result.log, result, run, both) || !supported)
               registry.release([artifactId]);

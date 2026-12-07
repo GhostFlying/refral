@@ -300,9 +300,10 @@ test('a no-attribute entry can fuse, while insufficient granted storage and bind
   }
 });
 
-test('sampled texture writes, FBO transitions, copies and microtask publication drain earlier runs', async ({ page }) => {
+for (const lod of ['explicit', 'implicit'] as const) test(
+  `${lod} LOD texture writes, FBO transitions, copies and microtask publication preserve order`, async ({ page }) => {
   await page.goto('/packages/compiler/test/browser.html');
-  const results = await page.evaluate(async () => {
+  const results = await page.evaluate(async lod => {
     const hostURL = '/packages/browser-host/src/draw-runs.ts', runtimeURL = '/packages/webgl/src/index.ts';
     const { drawRunTesting } = await import(hostURL) as typeof import('../../packages/browser-host/src/draw-runs.js');
     const { createWebGLOnWebGPU, getTestingHooks } = await import(runtimeURL) as typeof import('../../packages/webgl/src/index.js');
@@ -320,9 +321,13 @@ test('sampled texture writes, FBO transitions, copies and microtask publication 
       const gl = context as WebGLRenderingContext;
       const hooks = native ? null : getTestingHooks(context as Awaited<ReturnType<typeof createWebGLOnWebGPU>>);
       const program = gl.createProgram()!;
+      if (lod === 'explicit' && !gl.getExtension('EXT_shader_texture_lod')) throw new Error('Missing explicit LOD extension');
+      const fragment = (lod === 'explicit' ? '#extension GL_EXT_shader_texture_lod : require\n' : '') +
+        'precision mediump float; varying vec4 c; uniform sampler2D image; void main(){gl_FragColor=c*' +
+        (lod === 'explicit' ? 'texture2DLodEXT(image,vec2(.5),0.)' : 'texture2D(image,vec2(.5))') + ';}';
       for (const [stage, source] of [
         [gl.VERTEX_SHADER, 'attribute vec2 p; uniform vec4 tint; varying vec4 c; void main(){c=tint;gl_Position=vec4(p,0.,1.);}'],
-        [gl.FRAGMENT_SHADER, 'precision mediump float; varying vec4 c; uniform sampler2D image; void main(){gl_FragColor=c*texture2D(image,vec2(.5));}'],
+        [gl.FRAGMENT_SHADER, fragment],
       ] as const) {
         const shader = gl.createShader(stage)!;
         gl.shaderSource(shader, source); gl.compileShader(shader); gl.attachShader(program, shader);
@@ -363,7 +368,8 @@ test('sampled texture writes, FBO transitions, copies and microtask publication 
         return [...out];
       };
       draw(); gl.flush();
-      if (ready) for (let i = 0; i < 100 && !verdicts.length; i++) await new Promise(resolve => setTimeout(resolve, 10));
+      if (ready && lod === 'explicit')
+        for (let i = 0; i < 100 && !verdicts.length; i++) await new Promise(resolve => setTimeout(resolve, 10));
       const before = hooks?.stats.fusedDraws ?? 0;
       const pixels = [];
       draw();
@@ -396,15 +402,16 @@ test('sampled texture writes, FBO transitions, copies and microtask publication 
       results.push({ route, verdicts, pixels, feedback, errors, fused: stage - before });
     }
     return results;
-  });
+  }, lod);
   for (const result of results) {
     expect(result.pixels, result.route).toEqual([
       [255, 0, 0, 255], [0, 255, 0, 255], [0, 255, 0, 255], [0, 255, 0, 255], [0, 255, 0, 255],
     ]);
     expect(result.feedback, result.route).toBe(0x0502);
     expect(result.errors, result.route).toEqual([]);
-    if (result.route.startsWith('ready')) expect(result.fused, result.route).toBeGreaterThanOrEqual(8);
+    if (result.route.startsWith('ready') && lod === 'explicit') expect(result.fused, result.route).toBeGreaterThanOrEqual(8);
     else expect(result.fused, result.route).toBe(0);
+    if (lod === 'implicit') expect(result.verdicts, result.route).toEqual([]);
   }
 });
 

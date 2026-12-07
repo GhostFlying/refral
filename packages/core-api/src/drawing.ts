@@ -40,6 +40,8 @@ export interface DrawingCore extends BufferCore {
   uniform3fv?(location: LogicalHandle | null, values: Float32Array): void;
   /** Owned normalized list, including lengths that GL must reject. */
   uniform3fvList?(location: LogicalHandle | null, values: Float32Array): void;
+  /** Exactly four floats under the same borrowing contract as uniform3fv. */
+  uniform4fvFixed?(location: LogicalHandle | null, values: Float32Array): void;
   uniform4fv?(location: LogicalHandle | null, values: Float32Array): void;
   /** Matrices may borrow fixed storage. Consume or snapshot before any reentrant work. */
   uniformMatrix3fv?(location: LogicalHandle | null, transpose: boolean, values: Float32Array): void;

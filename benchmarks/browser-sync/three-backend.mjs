@@ -7,8 +7,10 @@ import { resolve } from 'node:path';
 import { PNG } from 'pngjs';
 import { aquariumRenderAssets, cubemapRenderAssets } from '../../packages/node/fixture.mjs';
 
-const [baseArg, outputArg] = process.argv.slice(2);
-assert(baseArg && outputArg, 'Usage: three-backend.mjs BASE_WORKTREE OUTPUT');
+const [baseArg, outputArg, strategy] = process.argv.slice(2);
+const strict = strategy === '--strict-base-parity';
+assert(strategy === undefined || strict, 'Expected --strict-base-parity');
+assert(baseArg && outputArg, 'Usage: three-backend.mjs BASE_WORKTREE OUTPUT [--strict-base-parity]');
 const task = process.cwd(), base = resolve(baseArg), out = resolve(outputArg);
 const read = path => JSON.parse(readFileSync(path, 'utf8'));
 const frozen = read('benchmarks/browser-baseline-v1.json');
@@ -21,7 +23,7 @@ const save = (name, obj) => writeFileSync(resolve(out, name + '.json'), JSON.str
 const files = ['artifacts/compiler/compiler.wasm', 'artifacts/core-wasm/refral_core.wasm',
   'artifacts/node-dawn/refral.node', 'artifacts/node-dawn/refral-node.mjs',
   'artifacts/node-dawn/angle.node', 'artifacts/node-dawn/libprobe_angle.dylib'];
-const runtimeChanges = ['examples/three-context.ts', 'native', 'packages/*/src/*.ts', ':!*.test.ts'];
+const runtimeChanges = ['examples/three-context.ts', 'native', 'crates', 'packages/*/src/*.ts', ':!*.test.ts'];
 const revision = cwd => ({
   head: run('git', ['rev-parse', 'HEAD'], cwd),
   runtimeDiff: hash(run('git', ['diff', 'HEAD', '--', ...runtimeChanges], cwd)),
@@ -29,13 +31,13 @@ const revision = cwd => ({
 });
 const chromium = process.env.CHROMIUM_SRC ?? resolve(process.env.HOME, 'WORKSPACE/chromium/src');
 const environment = {
-  base: revision(base), task: revision(task), frozen, node: process.version, v8: process.versions.v8,
+  base: revision(base), task: revision(task), frozen, strict, node: process.version, v8: process.versions.v8,
   os: run('sw_vers', []), cpu: run('sysctl', ['-n', 'machdep.cpu.brand_string']), rust: run('rustc', ['-Vv']),
   chromium: Object.fromEntries(['.', 'third_party/dawn', 'third_party/angle'].map(path =>
     [path, run('git', ['rev-parse', 'HEAD'], resolve(chromium, path))])),
   chromeBinary: hash(readFileSync('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')),
 };
-assert.match(environment.base.head, /^5f8f038/);
+if (!strict) assert.match(environment.base.head, /^5f8f038/);
 assert.equal(environment.base.runtimeDiff, hash(''));
 mkdirSync(out, { recursive: true });
 const environmentPath = resolve(out, 'environment.json');
@@ -106,15 +108,18 @@ const drawCounts = row => {
     .map(([key, value]) => [key, value - (row.before[key] ?? 0)]));
   const logical = stats.draws ?? stats.logical_draws ?? row.auditWork?.[1] ?? row.ranges.length;
   return { logical, physical: stats.physicalDraws ?? stats.physical_draws ?? logical,
-    fused: stats.fusedDraws ?? stats.fused_rows ?? 0, twoStage: stats.twoStageRows ?? stats.two_stage_rows ?? 0 };
+    fused: stats.fusedDraws ?? stats.fused_rows ?? 0, twoStage: stats.twoStageRows ?? stats.two_stage_rows ?? 0,
+    ...(strict && stats.batch_commands !== undefined ? { batchCommands: stats.batch_commands,
+      batchBytes: stats.batch_bytes, batchDrains: stats.batch_drains,
+      batchFallbacks: stats.batch_fallbacks, twoStageReplay: stats.two_stage_fallback_rows } : {}) };
 };
 const audits = {}, pixels = [];
 for (const scene of scenes) {
   const lanes = [...baseLanes, ...taskLanes];
   const cube = scene === 'interactive-cubes';
   const aquarium = scene === 'aquarium-20k';
-  if (cube) lanes.push('task-js-guard', 'task-rust-guard');
-  if (cube || aquarium) for (const core of ['js', 'rust', 'dawn']) {
+  if (!strict && cube) lanes.push('task-js-guard', 'task-rust-guard');
+  if (!strict && (cube || aquarium)) for (const core of ['js', 'rust', 'dawn']) {
     lanes.push('task-' + core + '-ordinary', 'task-' + core + '-forced');
     if (aquarium && core !== 'dawn') lanes.push('base-' + core + '-ordinary', 'task-' + core + '-guard');
   }
@@ -132,10 +137,10 @@ for (const scene of scenes) {
     }
   };
   for (const core of ['js', 'rust', 'dawn']) {
-    const differsAtBase = aquarium && core !== 'dawn';
+    const differsAtBase = !strict && aquarium && core !== 'dawn';
     pair('base-' + core, 'task-' + core, differsAtBase ? 'intentional-guard-change' : 'exact');
     if (differsAtBase) pair('base-' + core + '-ordinary', 'task-' + core, 'exact');
-    if (cube || aquarium) {
+    if (!strict && (cube || aquarium)) {
       for (const policy of ['ordinary', 'forced', 'guard']) pair('task-' + core, 'task-' + core + '-' + policy, 'exact');
     }
     pair('native', 'task-' + core, cube ? 'exact' : 'differential');
@@ -159,7 +164,8 @@ const rows = {};
 for (let round = 0; round < frozen.rounds; round++) {
   for (const [index, scene] of scenes.entries()) {
     const lanes = [...baseLanes, ...taskLanes];
-    if (scene === 'interactive-cubes') lanes.push('task-js-guard', 'task-rust-guard');
+    if (strict) lanes.push('task-dawn-aa');
+    else if (scene === 'interactive-cubes') lanes.push('task-js-guard', 'task-rust-guard');
     for (let i = 0; i < lanes.length; i++) {
       const lane = lanes[(i + round + index) % lanes.length];
       const row = cell(scene, lane, 'measure', `frames/${round + 1}-${scene}-${lane}`);
@@ -169,7 +175,7 @@ for (let round = 0; round < frozen.rounds; round++) {
     }
   }
 }
-const timing = {}, ratios = {};
+const timing = {}, ratios = {}, guardNoise = {};
 for (const [scene, group] of Object.entries(rows)) {
   const summary = timing[scene] = Object.fromEntries(Object.entries(group).map(([lane, runs]) => [lane, {
     ...Object.fromEntries(clocks.map(clock => [clock, quantiles(runs.flatMap(row => row[clock]))])),
@@ -182,8 +188,21 @@ for (const [scene, group] of Object.entries(rows)) {
       .map(ref => [ref, Object.fromEntries(clocks.map(clock => [clock, values[clock].map((value, i) => ({
         deltaMs: value - summary[ref][clock][i], ratio: value / summary[ref][clock][i],
       }))]))]))]));
+  if (strict) {
+    const auto = summary['task-dawn'], aa = summary['task-dawn-aa'], guard = summary['task-dawn-guard'];
+    guardNoise[scene] = Object.fromEntries(clocks.map(clock => [clock, [0, 1].map(i => {
+      const delta = (left, right) => left[clock][i] - right[clock][i];
+      const pooled = delta(guard, auto);
+      const perRound = guard.rounds.map((row, r) => delta(row, auto.rounds[r]));
+      const control = aa.rounds.map((row, r) => delta(row, auto.rounds[r]));
+      const envelope = Math.max(...[delta(aa, auto), ...control].map(Math.abs));
+      return { pooled, perRound, control, envelope,
+        slowdown: pooled > envelope && perRound.filter(d => d > 0).length >= 2 };
+    })]));
+  }
 }
 save('timing', timing);
 save('ratios', ratios);
+if (strict) save('guard-noise', guardNoise);
 assert(pixels.filter(row => row.expectation === 'exact').every(row => row.maxDelta === 0),
   'Unexpected pixel difference in pixel-comparison.json');

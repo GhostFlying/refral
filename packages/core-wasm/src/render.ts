@@ -1174,6 +1174,10 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
       if (batch?.writeUniform3fvList(location, values)) schedule();
       else immediateUniformList('uniform3fv', 2, location, values);
     },
+    uniform4fvFixed(location: LogicalHandle | null, values: Float32Array): void {
+      if (batch?.writeUniform4fvFixed(location, values)) schedule();
+      else immediateUniformList('uniform4fv', 3, location, new Float32Array(values));
+    },
     uniform4fv(location: LogicalHandle | null, values: Float32Array): void {
       if (batch?.writeUniform4fv(location, values)) schedule();
       else immediateUniformList('uniform4fv', 3, location, values);

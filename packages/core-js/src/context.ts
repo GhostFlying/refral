@@ -793,8 +793,9 @@ export class SemanticContext {
     }
     const index = location.index * components;
     const offset = location.index * (state.uniform.arrayStride || components * 4);
-    if (components === 3 && !state.array && !state.boolean && !state.integer) {
-      this.writeFloatVector(state, index, offset, Number(x), Number(y), Number(z));
+    if ((components === 3 || components === 4) && !state.array && !state.boolean && !state.integer) {
+      this.writeFloatVector(state, index, offset, Number(x), Number(y), Number(z),
+        components === 4 ? Number(w) : undefined);
     } else {
       this.writeUniformComponent(state, index, offset, Number(x));
       if (components > 1) this.writeUniformComponent(state, index + 1, offset + 4, Number(y));

@@ -1,8 +1,9 @@
 import { VERTEX_ARRAY_BINDING_OES } from '@refral/core-api';
 import type { DrawingCore, VertexArrayHandle } from '@refral/core-api';
+import { createWrapperSlot } from './interfaces.js';
 import { requireArguments } from './buffers.js';
 
-const handles = new WeakMap<object, VertexArrayHandle>();
+const handles = createWrapperSlot<VertexArrayHandle>();
 const prototypes = new WeakMap<object, object>();
 
 export function createVertexArrayExtension(core: DrawingCore, bufferPrototype: object, ErrorType: TypeErrorConstructor) {
@@ -39,6 +40,15 @@ export function createVertexArrayExtension(core: DrawingCore, bufferPrototype: o
     }
     return wrapper;
   }
+  const submitBind = core.bindVertexArrayOES?.bind(core)
+    ?? ((handle: VertexArrayHandle | null) => core.invoke('bindVertexArrayOES', [handle]));
+  const enqueueBind = core.enqueueVertexArrayBind?.bind(core);
+  function bindImmediate(handle: VertexArrayHandle | null, value: WebGLVertexArrayObjectOES | null) {
+    if (submitBind(handle)) bound = value ?? null;
+  }
+  const bind = enqueueBind ? (handle: VertexArrayHandle | null, value: WebGLVertexArrayObjectOES | null) => {
+    if (!enqueueBind(handle, accepted => { if (accepted) bound = value ?? null; })) bindImmediate(handle, value);
+  } : bindImmediate;
   const extension = {
     VERTEX_ARRAY_BINDING_OES,
     createVertexArrayOES() {
@@ -53,13 +63,7 @@ export function createVertexArrayExtension(core: DrawingCore, bufferPrototype: o
     bindVertexArrayOES(value: WebGLVertexArrayObjectOES | null) {
       if (this !== extension) throw new ErrorType('Expected an OES_vertex_array_object receiver.');
       requireArguments('bindVertexArrayOES', arguments, 1, ErrorType);
-      const handle = unwrap(value);
-      if (core.enqueueVertexArrayBind?.(handle, accepted => {
-        if (accepted) bound = value ?? null;
-      })) return;
-      const accepted = core.bindVertexArrayOES
-        ? core.bindVertexArrayOES(handle) : core.invoke('bindVertexArrayOES', [handle]);
-      if (accepted) bound = value ?? null;
+      bind(unwrap(value), value);
     },
     deleteVertexArrayOES(value: WebGLVertexArrayObjectOES | null) {
       if (this !== extension) throw new ErrorType('Expected an OES_vertex_array_object receiver.');

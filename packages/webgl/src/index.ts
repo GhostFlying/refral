@@ -1,4 +1,4 @@
-import { createContextInterface, webglInterfaces } from './interfaces.js';
+import { createContextInterface, updateContextDispatch, webglInterfaces } from './interfaces.js';
 import type { ContextDispatch, ContextMethods, ContextSubmission } from './interfaces.js';
 import { createVertexArrayExtension } from './vertex-arrays.js';
 import { GL, SRGB, BLEND_MINMAX, SHADER_EXTENSIONS, DERIVATIVE_HINT_OES, VERTEX_ARRAY_BINDING_OES, allocateContextId, DRAW_RUN_POLICIES, ExecutionResources } from "@refral/core-api";
@@ -201,8 +201,8 @@ function createGeneration(realm: typeof globalThis, host: FacadeRuntimeHost, cor
     });
   const submission: ContextSubmission = {
     ...programFacade.submission, ...resourceFacade.submission, bindBuffer: bufferFacade.bindBuffer,
-    flush() { return core.flush ? core.flush() : core.invoke('flush', []); },
-    finish() { return core.finish ? core.finish() : core.invoke('finish', []); },
+    flush: core.flush?.bind(core) ?? (() => core.invoke('flush', [])),
+    finish: core.finish?.bind(core) ?? (() => core.invoke('finish', [])),
   };
   return { core, host, interfaces, bufferFacade, programFacade, resourceFacade, methods, submission, releaseGPU,
     supportsArrays, supportsFloat, supportsSrgb,
@@ -299,8 +299,7 @@ function wrapContext(canvas: RuntimeCanvas, attributes: WebGLContextAttributes,
         if (!lost.canRestore()) return false;
         current = create();
         observeDeviceLoss(current.host.lost, new WeakRef(lost));
-        dispatch.methods = current.methods;
-        dispatch.submission = current.submission;
+        updateContextDispatch(context, { ...dispatch, methods: current.methods, submission: current.submission });
         current.resourceFacade.domUploads.colorSpace = previous.resourceFacade.domUploads.colorSpace;
         await previous.dispose();
         return true;

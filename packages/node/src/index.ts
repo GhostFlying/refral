@@ -159,7 +159,7 @@ type Inspect = [BufferHandle, number, number, number, number, Uint8Array];
 /** Internal dependency-injection entry used by portable tests and the package factory. */
 export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, options: NodeContextOptions = {}) {
   const limits = binding.prepare();
-  if (limits.abi !== 7) throw new Error('The Node Dawn addon requires native ABI 7. Rebuild with pnpm native:build.');
+  if (limits.abi !== 8) throw new Error('The Node Dawn addon requires native ABI 8. Rebuild with pnpm native:build.');
   const maxBufferSize = Math.min(limits.maxBufferSize, Number.MAX_SAFE_INTEGER);
   const { maxTextureDimension2D } = limits;
   const capabilities = new Map<number, unknown>([
@@ -221,7 +221,7 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
         attributeLimit: COMPILER_LIMITS.vertexAttributes, maxBufferSize, policy, audit: options.audit ?? false,
         allowImplicitGradientDrawRuns });
       const registry = createCompilerRegistry(compiler);
-      const batch = createNativeBatch(native, release, options.audit);
+      const batch = createNativeBatch(native, contextId, release, options.audit);
       let disposed = false, scheduled = false;
       function syncSurface() {
         if (revision) {
@@ -328,8 +328,9 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
         uniform1f: batch.uniform1f,
         uniform1i: batch.uniform1i,
         uniform3f: batch.uniform3f,
-        uniform3fv(location, value) { batch.vector(BatchOp.Uniform3fv, location, value); },
+        uniform3fv(location, value) { batch.fixedVector(BatchOp.Uniform3fv, location, value); },
         uniform3fvList(location, value) { vector(BatchOp.Uniform3fv, location, value); },
+        uniform4fvFixed(location, value) { batch.fixedVector(BatchOp.Uniform4fv, location, value); },
         uniform4fv(location, value) { vector(BatchOp.Uniform4fv, location, value); },
         uniformMatrix3fv(location, transpose, value) { vector(BatchOp.Matrix3fv, location, value, transpose); },
         uniformMatrix4fv(location, transpose, value) { vector(BatchOp.Matrix4fv, location, value, transpose); },

@@ -6,7 +6,7 @@ const capacity = 128 * 1024;
 const typedArray = Object.getPrototypeOf(Uint8Array.prototype);
 const typedArrayBuffer = Object.getOwnPropertyDescriptor(typedArray, 'buffer')!.get!;
 const typedArrayOffset = Object.getOwnPropertyDescriptor(typedArray, 'byteOffset')!.get!;
-const vec3Words = new WeakMap<Float32Array, Uint32Array>();
+const fixedVectorWords = new WeakMap<Float32Array, Uint32Array>();
 const baseNumericCommands = new Map([
   ['clear', [23, 1]],
   ['viewport', [24, 4]], ['scissor', [25, 4]], ['enable', [26, 1]], ['disable', [27, 1]],
@@ -376,27 +376,30 @@ export function createCommandBatch(exports: WebAssembly.Exports,
     return narrowScalar && args.length === 2 && typeof args[1] === 'number' && writeUniform1f(args[0], args[1]);
   }
 
-  function writeUniform3fv(location: unknown, values: Float32Array): boolean {
-    let words = vec3Words.get(values);
+  function writeFixedFloatVector(location: unknown, values: Float32Array, width: 3 | 4): boolean {
+    let words = fixedVectorWords.get(values);
     if (!words) {
       words = new Uint32Array(typedArrayBuffer.call(values) as ArrayBufferLike,
-        typedArrayOffset.call(values) as number, 3);
-      vec3Words.set(values, words);
+        typedArrayOffset.call(values) as number, width);
+      fixedVectorWords.set(values, words);
     }
     // Reserve only after consumption. begin() can drain, reenter JS and grow Wasm memory.
     // Read the original words, including noncanonical NaNs, without converting to JS floats.
-    const x = words[0]!, y = words[1]!, z = words[2]!;
+    const x = words[0]!, y = words[1]!, z = words[2]!, w = width === 4 ? words[3]! : 0;
     const object = handle(location, 'uniform-location');
     if (!object) return false;
-    const start = begin(36, 10);
+    const start = begin(24 + width * 4, width === 3 ? 10 : 11);
     writeHandle(start, object);
     view.setUint32(start + 12, 0, true);
-    view.setUint32(start + 16, 3, true);
+    view.setUint32(start + 16, width, true);
     view.setUint32(start + 20, x, true);
     view.setUint32(start + 24, y, true);
     view.setUint32(start + 28, z, true);
+    if (width === 4) view.setUint32(start + 32, w, true);
     return true;
   }
+
+  const writeUniform3fv = (location: unknown, values: Float32Array) => writeFixedFloatVector(location, values, 3);
 
   function uniform3fv(args: unknown[]): boolean {
     const values = args[1];
@@ -470,6 +473,7 @@ export function createCommandBatch(exports: WebAssembly.Exports,
     uniform3fv,
     writeUniform1f,
     writeUniform3fv,
+    writeUniform4fvFixed: (location: unknown, values: Float32Array) => writeFixedFloatVector(location, values, 4),
     writeUniform1i: (location: unknown, x: number) => writeScalar(4, location, x),
     writeUniform3f: (location: unknown, x: number, y: number, z: number) => writeScalar(2, location, x, y, z),
     writeUniform3fvList: (location: unknown, values: Float32Array) => writeList(2, location, false, values),

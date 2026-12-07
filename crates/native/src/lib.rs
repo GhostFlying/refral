@@ -189,7 +189,7 @@ impl From<RasterState> for RfRaster {
     }
 }
 
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 #[no_mangle]
 pub extern "C" fn rf_native_abi_version() -> u32 {
     VERSION

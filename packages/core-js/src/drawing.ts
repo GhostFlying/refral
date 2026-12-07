@@ -287,6 +287,11 @@ export class JsDrawingCore extends JsBufferCore implements DrawingCore {
     this.context.uniform3fv(this.resolveLocation(location), values);
   }
 
+  uniform4fvFixed(handle: LogicalHandle | null, values: Float32Array): void {
+    const x = values[0]!, y = values[1]!, z = values[2]!, w = values[3]!;
+    this.context.uniform4f(this.resolveLocation(handle), x, y, z, w);
+  }
+
   uniform4fv(location: LogicalHandle | null, values: Float32Array): void {
     this.context.uniform4fv(this.resolveLocation(location), values);
   }

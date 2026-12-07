@@ -1375,6 +1375,37 @@ it.each([
   await host.dispose();
 });
 
+it('gates guarded V+F on the previous draw window and backs off after short replays', async () => {
+  const verdict = deferred<string>();
+  const { host, device } = fixture(true, undefined, { windowDraws: 16, cutoff: 4,
+    pipeline: (status, mode) => { if (mode === 'both') verdict.resolve(status); } }, 'auto-two-stage');
+  const op = pairedOperation();
+  const row = (n: number) => host.draw({ ...op, fragmentUniforms: new Uint8Array(16).fill(n) });
+  const burst = (count: number) => {
+    for (let i = 0; i < count; i++) row(i);
+    host.orderedDrawBarrier();
+  };
+  burst(12);
+  host.flush();
+  burst(16);
+  expect(device.createRenderPipelineAsync).not.toHaveBeenCalled();
+  expect(host.stats).toMatchObject({ twoStageRows: 0, ordinaryDraws: 28 });
+  host.flush();
+  row(1); row(2);
+  expect(await verdict.promise).toBe('ready');
+  host.orderedDrawBarrier();
+  const before = host.drawRunFallbacks.short ?? 0;
+  for (let i = 0; i < 12; i++) burst(3);
+  expect((host.drawRunFallbacks.short ?? 0) - before).toBe(8);
+  // The entire suffix fits in the cooldown. A long eligible streak stays ordinary.
+  burst(8);
+  expect(host.stats.twoStageRows).toBe(0);
+  host.flush();
+  burst(8);
+  expect(host.stats.twoStageRows).toBe(7);
+  await host.dispose();
+});
+
 it('promotes on a varying fragment streak, snapshots both rows and falls back once after a fused prefix', async () => {
   const verdict = deferred<string>();
   const { host, device, pass } = fixture(true, undefined, { mode: 'ready', twoStage: true, cutoff: 2, bindingBytes: 32,

@@ -1,5 +1,5 @@
 import type { ContextMethods, ContextSubmission } from './interfaces.js';
-import { webglInterfaces } from './interfaces.js';
+import { createWrapperSlot, webglInterfaces } from './interfaces.js';
 import { GL } from '@refral/core-api';
 import type {
   DrawingCore, FramebufferHandle, LogicalHandle, PixelUpload, RenderbufferHandle, TextureHandle,
@@ -10,7 +10,7 @@ import type { CanvasCapture, PlatformImageSource } from './dom-upload.js';
 
 type ResourceHandle = TextureHandle | RenderbufferHandle | FramebufferHandle;
 type ResourceKind = ResourceHandle['kind'];
-const handles = new WeakMap<object, ResourceHandle>();
+const handles = createWrapperSlot<ResourceHandle>();
 const typedArrayTag = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag)!.get!;
 
 function integer(value: unknown): number { return +(value as number) | 0; }
@@ -18,7 +18,7 @@ function float(value: unknown): number { return Math.fround(+(value as number));
 
 function unwrap(value: unknown, kind: ResourceKind): ResourceHandle | null {
   if (value === null || value === undefined) return null;
-  const handle = (typeof value === 'object' || typeof value === 'function') ? handles.get(value) : undefined;
+  const handle = handles.get(value);
   if (!handle || handle.kind !== kind) throw new TypeError(`Expected a Refral WebGL ${kind}.`);
   return handle;
 }
@@ -170,72 +170,83 @@ export function createResourceFacade(core: DrawingCore, captureCanvas: CanvasCap
   method('blendColor', 4, args => args.slice(0, 4).map(float));
   method('blendEquationSeparate', 2, args => args.slice(0, 2).map(toEnum));
   method('blendFuncSeparate', 4, args => args.slice(0, 4).map(toEnum));
+  const submitBindTexture = core.bindTexture?.bind(core)
+    ?? ((targetValue: number, textureValue: TextureHandle | null) => core.invoke('bindTexture', [targetValue, textureValue]));
+  const submitActiveTexture = core.activeTexture?.bind(core)
+    ?? ((textureValue: number) => core.invoke('activeTexture', [textureValue]));
+  const submitEnable = core.enable?.bind(core)
+    ?? ((capabilityValue: number) => core.invoke('enable', [capabilityValue]));
+  const submitDisable = core.disable?.bind(core)
+    ?? ((capabilityValue: number) => core.invoke('disable', [capabilityValue]));
+  const submitDepthMask = core.depthMask?.bind(core)
+    ?? ((enabledValue: boolean) => core.invoke('depthMask', [enabledValue]));
+  const submitColorMask = core.colorMask?.bind(core)
+    ?? ((rValue: boolean, gValue: boolean, bValue: boolean, aValue: boolean) => core.invoke('colorMask', [rValue, gValue, bValue, aValue]));
+  const submitScissor = core.scissor?.bind(core)
+    ?? ((xValue: number, yValue: number, widthValue: number, heightValue: number) => core.invoke('scissor', [xValue, yValue, widthValue, heightValue]));
+  const submitBlendFunc = core.blendFunc?.bind(core)
+    ?? ((sourceValue: number, destinationValue: number) => core.invoke('blendFunc', [sourceValue, destinationValue]));
+  const submitDepthFunc = core.depthFunc?.bind(core)
+    ?? ((funcValue: number) => core.invoke('depthFunc', [funcValue]));
+  const submitCullFace = core.cullFace?.bind(core)
+    ?? ((modeValue: number) => core.invoke('cullFace', [modeValue]));
+  const submitFrontFace = core.frontFace?.bind(core)
+    ?? ((modeValue: number) => core.invoke('frontFace', [modeValue]));
   const submission = {
     bindTexture(length, target, texture) {
       requireArity('bindTexture', length, 2, ErrorType);
       const targetValue = toEnum(target), textureValue = unwrap(texture, 'texture') as TextureHandle | null;
-      if (core.bindTexture) core.bindTexture(targetValue, textureValue);
-      else return core.invoke('bindTexture', [targetValue, textureValue]);
+      return submitBindTexture(targetValue, textureValue);
     },
     activeTexture(length, texture) {
       requireArity('activeTexture', length, 1, ErrorType);
       const textureValue = toEnum(texture);
-      if (core.activeTexture) core.activeTexture(textureValue);
-      else return core.invoke('activeTexture', [textureValue]);
+      return submitActiveTexture(textureValue);
     },
     enable(length, capability) {
       requireArity('enable', length, 1, ErrorType);
       const capabilityValue = toEnum(capability);
-      if (core.enable) core.enable(capabilityValue);
-      else return core.invoke('enable', [capabilityValue]);
+      return submitEnable(capabilityValue);
     },
     disable(length, capability) {
       requireArity('disable', length, 1, ErrorType);
       const capabilityValue = toEnum(capability);
-      if (core.disable) core.disable(capabilityValue);
-      else return core.invoke('disable', [capabilityValue]);
+      return submitDisable(capabilityValue);
     },
     depthMask(length, enabled) {
       requireArity('depthMask', length, 1, ErrorType);
       const enabledValue = Boolean(enabled);
-      if (core.depthMask) core.depthMask(enabledValue);
-      else return core.invoke('depthMask', [enabledValue]);
+      return submitDepthMask(enabledValue);
     },
     colorMask(length, r, g, b, a) {
       requireArity('colorMask', length, 4, ErrorType);
       const rValue = Boolean(r), gValue = Boolean(g), bValue = Boolean(b), aValue = Boolean(a);
-      if (core.colorMask) core.colorMask(rValue, gValue, bValue, aValue);
-      else return core.invoke('colorMask', [rValue, gValue, bValue, aValue]);
+      return submitColorMask(rValue, gValue, bValue, aValue);
     },
     scissor(length, x, y, width, height) {
       requireArity('scissor', length, 4, ErrorType);
       const xValue = integer(x), yValue = integer(y), widthValue = integer(width), heightValue = integer(height);
-      if (core.scissor) core.scissor(xValue, yValue, widthValue, heightValue);
-      else return core.invoke('scissor', [xValue, yValue, widthValue, heightValue]);
+      return submitScissor(xValue, yValue, widthValue, heightValue);
     },
     blendFunc(length, source, destination) {
       requireArity('blendFunc', length, 2, ErrorType);
       const sourceValue = toEnum(source), destinationValue = toEnum(destination);
-      if (core.blendFunc) core.blendFunc(sourceValue, destinationValue);
-      else return core.invoke('blendFunc', [sourceValue, destinationValue]);
+      return submitBlendFunc(sourceValue, destinationValue);
     },
     depthFunc(length, func) {
       requireArity('depthFunc', length, 1, ErrorType);
       const funcValue = toEnum(func);
-      if (core.depthFunc) core.depthFunc(funcValue);
-      else return core.invoke('depthFunc', [funcValue]);
+      return submitDepthFunc(funcValue);
     },
     cullFace(length, mode) {
       requireArity('cullFace', length, 1, ErrorType);
       const modeValue = toEnum(mode);
-      if (core.cullFace) core.cullFace(modeValue);
-      else return core.invoke('cullFace', [modeValue]);
+      return submitCullFace(modeValue);
     },
     frontFace(length, mode) {
       requireArity('frontFace', length, 1, ErrorType);
       const modeValue = toEnum(mode);
-      if (core.frontFace) core.frontFace(modeValue);
-      else return core.invoke('frontFace', [modeValue]);
+      return submitFrontFace(modeValue);
     },
   } satisfies Partial<ContextSubmission>;
   methods.bindTexture = args => submission.bindTexture(args.length, args[0], args[1]);

@@ -211,3 +211,14 @@ Default `auto` remains V-only. `auto-two-stage` opts into requesting
 the certified two-stage pipeline after observing a compatible changing
 fragment row. [Task 185](../tasks/185-batch-split-vf-auto.md) records the
 timing guard, correctness checks and decision.
+
+## Task 189 compact local scalar record
+
+Native ABI 8 adds opcode 40, a 16-byte little-endian `uniform1f`
+record containing the opcode, location slot, location generation and
+the normalized f32 value. Two zero location words represent null.
+The decoder supplies the receiver's context ID. A foreign location
+keeps the full owner in opcode 1 and takes the same ordered validation
+path as before. The Node bundle checks the ABI version before using the
+new opcode. No C layout, link dependency or Wasm ABI changes. See
+[Task 189](../tasks/189-facade-flatten-and-vf-gate.md).

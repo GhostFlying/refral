@@ -1133,7 +1133,9 @@ void Create(const Call& args) {
         .policy = policy,
         .audit = Bool(Get(i, o, "audit")),
         .allow_implicit_gradient_draw_runs =
-            Get(i, o, "allowImplicitGradientDrawRuns")->IsTrue()};
+            Get(i, o, "allowImplicitGradientDrawRuns")->IsTrue(),
+        .separate_implicit_gradient_draw_runs =
+            Get(i, o, "separateImplicitGradientDrawRuns")->IsTrue()};
     auto c = std::make_unique<Context>(env, config, host_config);
     Local<Object> object;
     if (!env.type.Get(i)

@@ -38,6 +38,7 @@ struct Executable {
 #define RF_COUNTERS(X)                        \
   X(logical_draws)                            \
   X(physical_draws)                           \
+  X(first_instance_draws)                     \
   X(fused_rows)                               \
   X(run_pending)                              \
   X(run_rejected)                             \
@@ -131,6 +132,7 @@ class Host {
     RunPolicy policy = RunPolicy::kAuto;
     bool audit = false;
     bool allow_implicit_gradient_draw_runs = false;
+    bool separate_implicit_gradient_draw_runs = false;
   };
   Host(Device& device, Config config);
   ~Host();

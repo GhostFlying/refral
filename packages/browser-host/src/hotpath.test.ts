@@ -38,7 +38,8 @@ function deferred<T>() {
 }
 
 function fixture(float32Filterable = true, canvas: object = { width: 4, height: 4 },
-  options?: DrawRunTestOptions, runPolicy?: DrawRunPolicy, allowImplicitGradientDrawRuns?: boolean) {
+  options?: DrawRunTestOptions, runPolicy?: DrawRunPolicy, allowImplicitGradientDrawRuns?: boolean,
+  separateImplicitGradientDrawRuns?: boolean) {
   if (options) drawRunTesting.set(canvas as OffscreenCanvas, options);
   const pass = {
     end: vi.fn(), setPipeline: vi.fn(), setViewport: vi.fn(), setScissorRect: vi.fn(), setBlendConstant: vi.fn(),
@@ -83,9 +84,9 @@ function fixture(float32Filterable = true, canvas: object = { width: 4, height: 
   const createHost = (surface = canvas, ownsDevice = true, alpha = true, depth = false, stencil = false) =>
     new MockHost(surface, device, context, 'bgra8unorm',
       { info: {}, features: new Set() }, alpha, depth, stencil, true, null, ownsDevice, undefined, runPolicy,
-      allowImplicitGradientDrawRuns);
+      allowImplicitGradientDrawRuns, separateImplicitGradientDrawRuns);
   const host = createHost();
-  return { host, createHost, loss, device, pass, encoder, createBindGroup, hasFeature };
+  return { host, createHost, loss, device, pass, encoder, context, createBindGroup, hasFeature };
 }
 
 function attribute(bufferVersion = 'v1', vertices = 64): AttributeSnapshot {
@@ -874,6 +875,146 @@ it('continues a live run by identity without resolving the target, but observes 
   await host.dispose();
 });
 
+it('polls a presented DOM texture only once per turn and discards all attachments after a swap', async () => {
+  vi.stubGlobal('MutationObserver', class {
+    takeRecords() { return []; }
+    observe() {}
+    disconnect() {}
+  });
+  let current = { createView: vi.fn(() => ({})) };
+  const canvas = { width: 4, height: 4, isConnected: true, checkVisibility: vi.fn(() => true),
+    ownerDocument: { timeline: { currentTime: 0 } } };
+  const { createHost, context, encoder } = fixture(true, canvas);
+  const host = createHost(canvas, true, true, true, true);
+  context.getCurrentTexture.mockImplementation(() => current as ReturnType<typeof context.getCurrentTexture>);
+  const reset = vi.spyOn(host, 'resetDefaultDrawingBuffer');
+  const op = { ...operation(), attributes: [attribute()] };
+  host.draw(op);
+  host.draw(op);
+  host.flush();
+  expect(host['domDiscardCheckedThisTurn']).toBe(false);
+  context.getCurrentTexture.mockClear();
+  expect(host.drawRepeatUniforms(op, op.vertexUniforms, op.fragmentUniforms, true, true)).toBe(false);
+  host.draw(op);
+  for (let i = 0; i < 7; i++) {
+    expect(host.drawRepeatUniforms(op, op.vertexUniforms, op.fragmentUniforms, true, true)).toBe(true);
+    host.draw(op);
+  }
+  expect(canvas.checkVisibility).toHaveBeenCalledExactlyOnceWith({ visibilityProperty: true });
+  expect(context.getCurrentTexture).toHaveBeenCalledOnce();
+  expect(reset).not.toHaveBeenCalled();
+  expect(host.stats.draws).toBe(17);
+
+  // A swap cannot interleave synchronous JS. The next turn must check again
+  // before appending to the old pass and clear all default attachments.
+  await Promise.resolve();
+  current = { createView: vi.fn(() => ({})) };
+  expect(host.drawRepeatUniforms(op, op.vertexUniforms, op.fragmentUniforms, true, true)).toBe(false);
+  host.draw(op);
+  expect(canvas.checkVisibility).toHaveBeenCalledTimes(2);
+  expect(context.getCurrentTexture).toHaveBeenCalledTimes(2);
+  expect(reset).toHaveBeenCalledOnce();
+  expect(encoder.beginRenderPass.mock.lastCall![0]).toMatchObject({
+    colorAttachments: [{ loadOp: 'clear' }], depthStencilAttachment: {
+      depthLoadOp: 'clear', depthClearValue: 1, stencilLoadOp: 'clear', stencilClearValue: 0,
+    },
+  });
+  expect(host.drawRepeatUniforms(op, op.vertexUniforms, op.fragmentUniforms, true, true)).toBe(true);
+  host.flush();
+  expect(host['domDiscardCheckedThisTurn']).toBe(false);
+  await host.dispose();
+});
+
+it('stages ordinary indexed repeats across arena pages and declines stale or malformed inputs', async () => {
+  const { host, device, pass, loss } = fixture(true, undefined, undefined, 'ordinary');
+  const op = { ...pairedOperation(), attributes: [attribute()],
+    indices: { bufferVersion: 'indices', data: new Uint8Array(new Uint16Array([9, 0, 1, 2]).buffer),
+      type: GL.UNSIGNED_SHORT, offset: 2 } };
+  const vertex = new Uint8Array(16), fragment = new Uint8Array(16);
+  const repeat = (unchanged: boolean) => host.drawRepeatUniforms(op, vertex, fragment, unchanged);
+  host.draw(op);
+  host.draw(op);
+  expect(host.drawRepeatUniforms(op, new Uint8Array(15), fragment, false)).toBe(false);
+  expect(host.drawRepeatUniforms(op, vertex, new Uint8Array(17), false)).toBe(false);
+  expect(host.drawRepeatUniforms({ ...op }, vertex, fragment, false)).toBe(false);
+  const resolveTarget = vi.spyOn(host as unknown as { resolveTarget: typeof host['resolveTarget'] }, 'resolveTarget');
+  for (let i = 1; i <= 1025; i++) {
+    vertex.fill(i % 253);
+    fragment.fill(7);
+    expect(repeat(i !== 1)).toBe(true);
+  }
+  expect(resolveTarget).not.toHaveBeenCalled();
+  expect(pass.drawIndexed).toHaveBeenCalledTimes(1027);
+  expect(pass.drawIndexed).toHaveBeenLastCalledWith(3, 1, 1);
+  expect(host.stats).toMatchObject({ draws: 1027, physicalDraws: 1027, ordinaryDraws: 1027 });
+  host['textureWriteEpoch']++;
+  expect(repeat(true)).toBe(false);
+  const uploaded: Uint8Array[] = [];
+  device.queue.writeBuffer.mockImplementation((_buffer, _offset, bytes, start, size) => {
+    uploaded.push((bytes as Uint8Array).slice(start, start + size));
+  });
+  vertex.fill(99);
+  fragment.fill(99);
+  host.flush();
+  expect(uploaded.some(bytes => bytes.length === 272 && bytes[0] === 12 && bytes[256] === 13)).toBe(true);
+  expect(uploaded.some(bytes => bytes.length === 528 && bytes[0] === 0 && bytes[256] === 0 && bytes[512] === 7)).toBe(true);
+  expect(repeat(true)).toBe(false);
+  host.draw(op);
+  loss.resolve();
+  await Promise.resolve();
+  expect(repeat(true)).toBe(false);
+  await host.dispose();
+});
+
+it('copies live V+F rows and rejects dirty fragment bytes in a V-only run', async () => {
+  for (const policy of ['two-stage', 'auto-two-stage', 'auto'] as const) {
+    const verdict = deferred<string>();
+    const { host } = fixture(true, undefined, { mode: 'ready', cutoff: 2, pipeline: verdict.resolve }, policy);
+    const op = pairedOperation();
+    const first = policy === 'auto' ? op : { ...op, fragmentUniforms: new Uint8Array(16).fill(2) };
+    host.draw(op);
+    host.draw(first);
+    expect(await verdict.promise).toBe('ready');
+    host.draw(first);
+    const pending = host['pendingRun']!;
+    const vertex = new Uint8Array(16).fill(7), fragment = new Uint8Array(16).fill(8);
+    expect(host.drawRepeatUniforms(first, vertex, fragment, false)).toBe(policy !== 'auto');
+    if (policy === 'auto') expect(host.drawRepeatUniforms(first, vertex, first.fragmentUniforms, true)).toBe(true);
+    vertex.fill(9);
+    fragment.fill(9);
+    expect(pending.count).toBe(2);
+    expect(pending.data.slice(16, 32)).toEqual(new Uint8Array(16).fill(7));
+    if (policy !== 'auto') expect(pending.data.slice(pending.fragmentStart + 16, pending.fragmentStart + 32))
+      .toEqual(new Uint8Array(16).fill(8));
+    host.orderedDrawBarrier();
+    expect(host.stats.twoStageRows).toBe(policy === 'auto' ? 0 : 2);
+    await host.dispose();
+  }
+});
+
+it('does not reuse an older combined F snapshot after a zero-copy ordinary repeat changes it', async () => {
+  const { host } = fixture(true, undefined, { combinedUniforms: true }, 'ordinary');
+  const op = { ...pairedOperation(), attributes: [attribute()] };
+  host.draw(op);
+  host.draw(op);
+  expect(host.drawRepeatUniforms(op, op.vertexUniforms, new Uint8Array(16).fill(2), false)).toBe(true);
+  expect(host.drawRangeRepeat(op, 0, 3, new Uint8Array(16).fill(3))).toBe(false);
+  await host.dispose();
+});
+
+it('does not replace a deferred ordinary range when replaying a transport slab', () => {
+  const { host, pass } = fixture(true, undefined, undefined, 'ordinary');
+  const op = { ...operation(), attributes: [attribute()] };
+  host.draw({ ...op, count: 8, vertexCount: 8 });
+  host.draw({ ...op, first: 8, vertexCount: 11 });
+  expect(host['residentGeometry']).toMatchObject({ capacityVertices: 16 });
+  host.orderedDrawBarrier();
+  pass.draw.mockClear();
+  host.drawRun(op, new Uint8Array(3 * 16), 16, 3);
+  host.orderedDrawBarrier();
+  expect(pass.draw.mock.calls).toEqual(Array.from({ length: 4 }, () => [3, 1, 0, 0]));
+});
+
 it('uploads a validated slab in chunks, including row zero exactly once and an ordinary tail', async () => {
   let ready!: (status: string) => void;
   const status = new Promise<string>(resolve => { ready = resolve; });
@@ -1438,6 +1579,58 @@ it.each([
   expect(host.stats.physicalDraws - beforeBulk.physicalDraws).toBe(fuses ? 1 : 4);
   expect(host.stats.fusedDraws - beforeBulk.fusedDraws).toBe(fuses ? 4 : 0);
   expect(host.stats.twoStageRows).toBe(0);
+  await host.dispose();
+});
+
+it.each([false, true])('opts into separate storage draws with exact increasing firstInstance (indexed=%s)', async indexed => {
+  const verdict = deferred<string>();
+  const { host, pass } = fixture(true, undefined, { mode: 'ready', cutoff: 2, pipeline: verdict.resolve }, 'auto', true, true);
+  const op = { ...pairedOperation(), program: { ...certified(), fragmentUsesImplicitGradients: true },
+    attributes: [attribute()], first: indexed ? 0 : 2, vertexCount: indexed ? 3 : 5,
+    indices: indexed ? { bufferVersion: 'index', type: GL.UNSIGNED_SHORT, offset: 2,
+      data: new Uint8Array(new Uint16Array([0, 0, 1, 2]).buffer) } : null };
+  const slab = new Uint8Array(3 * 16);
+  host.drawRun(op, slab, 16, 3);
+  host.flush();
+  expect(await verdict.promise).toBe('ready');
+  pass.draw.mockClear();
+  pass.drawIndexed.mockClear();
+  pass.setBindGroup.mockClear();
+  const before = { ...host.stats };
+  host.drawRun(op, slab, 16, 3);
+  host.orderedDrawBarrier();
+  expect(indexed ? pass.drawIndexed.mock.calls : pass.draw.mock.calls).toEqual(Array.from({ length: 4 },
+    (_, i) => indexed ? [3, 1, 1, 0, i] : [3, 1, 2, i]));
+  expect(pass.setBindGroup.mock.calls.filter(([slot]) => slot === 0)).toHaveLength(1);
+  expect(host.stats.physicalDraws - before.physicalDraws).toBe(4);
+  expect(host.stats.firstInstanceDraws - before.firstInstanceDraws).toBe(4);
+  expect(host.stats.fusedDraws - before.fusedDraws).toBe(0);
+  await host.dispose();
+});
+
+it('keeps all firstInstance prefix rows and falls back at the BrowserHost page cap', async () => {
+  const verdict = deferred<string>();
+  const { host, device, pass } = fixture(true, undefined, { mode: 'ready', cutoff: 2, pageBytes: 32,
+    pipeline: verdict.resolve }, 'auto', true, true);
+  const op = { ...pairedOperation(), program: { ...certified(), fragmentUsesImplicitGradients: true } };
+  host.drawRun(op, new Uint8Array(16), 16, 1);
+  host.flush();
+  expect(await verdict.promise).toBe('ready');
+  for (let i = 0; i < 5; i++) {
+    host['runStorage'].grow();
+    await new Promise(resolve => setTimeout(resolve, 0));
+  }
+  const storagePages = () => device.createBuffer.mock.calls.filter(([d]) => d.usage & GPUBufferUsage.STORAGE).length;
+  expect(storagePages()).toBe(16);
+  const before = { ...host.stats };
+  pass.draw.mockClear();
+  host.drawRun(op, new Uint8Array(34 * 16), 16, 34);
+  host.orderedDrawBarrier();
+  expect(pass.draw.mock.calls.slice(0, 32)).toEqual(Array.from({ length: 32 }, (_, i) => [3, 1, 0, i % 2]));
+  expect(pass.draw.mock.calls.slice(32)).toEqual([[3, 1, 0], [3, 1, 0], [3, 1, 0]]);
+  expect(host.stats.physicalDraws - before.physicalDraws).toBe(35);
+  expect(host.stats.firstInstanceDraws - before.firstInstanceDraws).toBe(32);
+  expect(storagePages()).toBe(16);
   await host.dispose();
 });
 

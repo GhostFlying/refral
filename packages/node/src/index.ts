@@ -102,6 +102,7 @@ export interface NativeBinding {
     width: number; height: number; alpha: boolean; depth: boolean; stencil: boolean; contextId: number;
     attributeLimit: number; maxBufferSize: number; policy: RunPolicy; audit: boolean;
     allowImplicitGradientDrawRuns?: boolean;
+    separateImplicitGradientDrawRuns?: boolean;
   }): NativeContext;
 }
 
@@ -179,6 +180,7 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
   if (![...DRAW_RUN_POLICIES, 'pending', 'rejected', 'ready'].includes(policy))
     throw new RangeError('Invalid native draw-run policy.');
   const allowImplicitGradientDrawRuns = options.allowImplicitGradientDrawRuns === true;
+  const separateImplicitGradientDrawRuns = allowImplicitGradientDrawRuns && options.separateImplicitGradientDrawRuns === true;
   let poll: ReturnType<typeof setInterval> | undefined;
   let replaceDevice = false;
   function observeLoss(generation: number) {
@@ -219,7 +221,7 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
       let width = dimension(rawWidth), height = dimension(rawHeight);
       const native = binding.create({ width, height, alpha, depth, stencil: attributes.stencil ?? false, contextId,
         attributeLimit: COMPILER_LIMITS.vertexAttributes, maxBufferSize, policy, audit: options.audit ?? false,
-        allowImplicitGradientDrawRuns });
+        allowImplicitGradientDrawRuns, ...(separateImplicitGradientDrawRuns ? { separateImplicitGradientDrawRuns } : {}) });
       const registry = createCompilerRegistry(compiler);
       const batch = createNativeBatch(native, contextId, release, options.audit);
       let disposed = false, scheduled = false;
@@ -278,7 +280,7 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
             const { artifactId, result } = registry.link(vertex, fragment, new Map(bindings));
             const supported = result.success;
             const runSafe = supported && allowsFragmentDrawRuns(result.fragmentUsesImplicitGradients, allowImplicitGradientDrawRuns);
-            const both = runSafe && (policy === 'two-stage' || policy === 'auto-two-stage')
+            const both = runSafe && !(separateImplicitGradientDrawRuns && result.fragmentUsesImplicitGradients) && (policy === 'two-stage' || policy === 'auto-two-stage')
               ? result.buildTwoStageRunVariant?.(result) : null;
             const run = runSafe && policy !== 'ordinary' && policy !== 'two-stage'
               ? result.buildVertexRunVariant?.(result) : null;
@@ -466,7 +468,7 @@ export function prepareNodeRuntime(binding: NativeBinding, compiler: Compiler, o
         },
         get errors() { batch.drain(); return native.diagnostics(); },
         environment: { route: NODE_DAWN_ROUTE, adapter: limits.adapter, abi: limits.abi, runPolicy: policy,
-          allowImplicitGradientDrawRuns,
+          allowImplicitGradientDrawRuns, separateImplicitGradientDrawRuns,
           float32Filterable: limits.float32Filterable, depthClipControl: limits.depthClipControl },
         async capture(t) {
           batch.drain();

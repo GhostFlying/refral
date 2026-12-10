@@ -309,20 +309,24 @@ for (const lod of ['explicit', 'implicit'] as const) test(
     const { createWebGLOnWebGPU, getTestingHooks } = await import(runtimeURL) as typeof import('../../packages/webgl/src/index.js');
     const results = [];
     const routes = ['native', 'ordinary-js', 'ordinary-rust', 'ready-js', 'ready-rust'];
-    if (lod === 'implicit') routes.push('opt-in-js', 'opt-in-rust', 'opt-in-ordinary-js', 'opt-in-ordinary-rust');
+    if (lod === 'implicit') routes.push(
+      'opt-in-js', 'opt-in-rust', 'opt-in-ordinary-js', 'opt-in-ordinary-rust',
+      'opt-in-separate-js', 'opt-in-separate-rust', 'ready-separate-js', 'ready-separate-rust');
     for (const route of routes) {
       const canvas = document.createElement('canvas');
       canvas.width = canvas.height = 4;
       const native = route === 'native', optIn = route.startsWith('opt-in'), ordinary = route.includes('ordinary');
-      const ready = route.startsWith('ready') || optIn;
-      const expectFusion = !ordinary && (optIn || (ready && lod === 'explicit'));
+      const ready = route.startsWith('ready') || optIn, separate = route.includes('separate');
+      const expectSeparate = optIn && separate;
+      const expectFusion = !ordinary && !separate && (optIn || (ready && lod === 'explicit'));
       const verdicts: string[] = [];
       if (!native) drawRunTesting.set(canvas, { mode: ready ? 'ready' : 'ordinary', cutoff: 2,
         pipeline: status => verdicts.push(status) });
       const attributes = { antialias: false, depth: false, preserveDrawingBuffer: true };
       const context = native ? canvas.getContext('webgl', attributes)!
         : await createWebGLOnWebGPU(canvas, { version: 1, core: route.endsWith('rust') ? 'rust' : 'js',
-          runPolicy: ordinary ? 'ordinary' : 'auto', allowImplicitGradientDrawRuns: optIn, ...attributes });
+          runPolicy: ordinary ? 'ordinary' : 'auto', allowImplicitGradientDrawRuns: optIn,
+          separateImplicitGradientDrawRuns: separate, ...attributes });
       const gl = context as WebGLRenderingContext;
       const hooks = native ? null : getTestingHooks(context as Awaited<ReturnType<typeof createWebGLOnWebGPU>>);
       const program = gl.createProgram()!;
@@ -373,9 +377,10 @@ for (const lod of ['explicit', 'implicit'] as const) test(
         return [...out];
       };
       draw(); gl.flush();
-      if (expectFusion)
+      if (expectFusion || expectSeparate)
         for (let i = 0; i < 100 && !verdicts.length; i++) await new Promise(resolve => setTimeout(resolve, 10));
       const before = hooks?.stats.fusedDraws ?? 0;
+      const beforeSeparate = hooks?.stats.firstInstanceDraws ?? 0;
       const beforePhysical = hooks?.stats.physicalDraws ?? 0;
       const beforeLogical = hooks?.stats.draws ?? 0;
       const pixels = [];
@@ -408,7 +413,9 @@ for (const lod of ['explicit', 'implicit'] as const) test(
       pixels.push(read());
       const errors = hooks ? [...hooks.errors] : [];
       await hooks?.dispose();
-      results.push({ route, verdicts, pixels, feedback, errors, fused: stage - before, physical, logical, expectFusion });
+      const firstInstance = (hooks?.stats.firstInstanceDraws ?? 0) - beforeSeparate;
+      results.push({ route, verdicts, pixels, feedback, errors, fused: stage - before, firstInstance,
+        physical, logical, expectFusion, expectSeparate });
     }
     return results;
   }, lod);
@@ -423,7 +430,9 @@ for (const lod of ['explicit', 'implicit'] as const) test(
       expect(result.fused, result.route).toBeGreaterThanOrEqual(8);
       expect(result.physical, result.route).toBeLessThan(result.logical);
     } else {
-      expect(result.verdicts, result.route).toEqual([]);
+      expect(result.verdicts, result.route).toEqual(result.expectSeparate ? ['ready'] : []);
+      if (result.expectSeparate) expect(result.firstInstance, result.route).toBeGreaterThanOrEqual(8);
+      else expect(result.firstInstance, result.route).toBe(0);
       expect(result.fused, result.route).toBe(0);
       expect(result.physical, result.route).toBe(result.logical);
     }

@@ -5,12 +5,12 @@ import { PNG } from 'pngjs';
 import { createFrozenThreeWork, createThreeRenderer, gridUrl, threeAttributes, threeFrame } from '../../benchmarks/three-frozen.ts';
 import { assertOpaqueRgba, hash, threePin } from './fixture.mjs';
 import { sampleThree } from './three-sampling.mjs';
-import * as api from './index.mjs';
+import * as localApi from './index.mjs';
 
 const modelPath = 'artifacts/three-scene-assets/suzanne_buffergeometry.json';
 
 export async function runNodeThree(scene, input, route, backend, policy, mode, stem, warmup, samples,
-  allowImplicitGradientDrawRuns = false) {
+  allowImplicitGradientDrawRuns = false, { api = localApi, pace, pacing = 'unpaced' } = {}) {
   assert.equal(REVISION, '162');
   const audit = mode === 'audit';
   const rust = backend === null;
@@ -75,7 +75,7 @@ export async function runNodeThree(scene, input, route, backend, policy, mode, s
       },
     });
     const stats = () => hooks ? { ...hooks.stats } : { logical_draws: angle.drawCount(), ...angle.memory() };
-    const result = await sampleThree(gl, renderer, work, warmup, samples, audit, stats, () => gl.finish());
+    const result = await sampleThree(gl, renderer, work, warmup, samples, audit, stats, () => gl.finish(), { pace, pacing, paceAuditFrame: Boolean(pace) });
     if (mode === 'profile') {
       const { profileNodeFrames } = await import('./profile-loop.mjs');
       result.profile = profileNodeFrames(stem,
@@ -83,6 +83,7 @@ export async function runNodeThree(scene, input, route, backend, policy, mode, s
     }
     const errors = hooks?.errors ?? angle.diagnostics();
     const receipt = { ...result, scene, route: `node-${route}`, policy, allowImplicitGradientDrawRuns,
+      pacingSource: pace ? 'node-timer-60hz' : 'node-loop',
       revision: input.revision, three: REVISION, extensions, assets, errors, glError: gl.getError(),
       angle: angle?.environment(),
       dimensions: [width, height], attributes: gl.getContextAttributes?.() ?? threeAttributes,

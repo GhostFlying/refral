@@ -165,15 +165,17 @@ describe('portable Node facade runtime', () => {
   });
 
   it.each([
-    { gradient: true, allow: undefined, policy: 'auto', passesVariant: false },
-    { gradient: true, allow: false, policy: 'auto', passesVariant: false },
-    { gradient: true, allow: true, policy: 'auto', passesVariant: true },
-    { gradient: true, allow: true, policy: 'ordinary', passesVariant: false },
-    { gradient: false, allow: false, policy: 'auto', passesVariant: true },
-    { gradient: false, allow: true, policy: 'auto', passesVariant: true },
-    { gradient: undefined, allow: true, policy: 'auto', passesVariant: false },
+    { gradient: true, allow: undefined, separate: false, policy: 'auto', passesVariant: false },
+    { gradient: true, allow: false, separate: false, policy: 'auto', passesVariant: false },
+    { gradient: true, allow: true, separate: false, policy: 'auto', passesVariant: true },
+    { gradient: true, allow: false, separate: true, policy: 'auto', passesVariant: false },
+    { gradient: true, allow: true, separate: true, policy: 'auto-two-stage', passesVariant: true },
+    { gradient: true, allow: true, separate: false, policy: 'ordinary', passesVariant: false },
+    { gradient: false, allow: false, separate: false, policy: 'auto', passesVariant: true },
+    { gradient: false, allow: true, separate: false, policy: 'auto', passesVariant: true },
+    { gradient: undefined, allow: true, separate: false, policy: 'auto', passesVariant: false },
   ] as const)('sends only admitted vertex executables (gradient=$gradient allow=$allow policy=$policy)', async ({
-    gradient, allow, policy, passesVariant,
+    gradient, allow, separate, policy, passesVariant,
   }) => {
     const { binding, contexts } = recordingBinding(true);
     const create = vi.spyOn(binding, 'create');
@@ -190,7 +192,7 @@ describe('portable Node facade runtime', () => {
           attributes: [], uniforms: [], varyings: [], outputs: [], uniformBufferSize: 0 };
       },
       link: () => linked,
-    }, { autoFlush: false, runPolicy: policy, allowImplicitGradientDrawRuns: allow });
+    }, { autoFlush: false, runPolicy: policy, allowImplicitGradientDrawRuns: allow, separateImplicitGradientDrawRuns: separate });
     try {
       const gl = new NodeCanvas(factory, 8, 8).getContext('webgl')!;
       const program = gl.createProgram()!;
@@ -203,6 +205,7 @@ describe('portable Node facade runtime', () => {
       expect(create).toHaveBeenCalledWith(expect.objectContaining({
         policy, allowImplicitGradientDrawRuns: allow ?? false,
       }));
+      expect(create.mock.lastCall![0].separateImplicitGradientDrawRuns === true).toBe(!!allow && separate);
       expect(linked.buildVertexRunVariant).toHaveBeenCalledTimes(passesVariant ? 1 : 0);
       const commit = contexts[0]!.calls.find(row => row[0] === 'commit' && row[1] === true);
       expect(commit?.slice(7)).toEqual([linked, passesVariant ? variant : null, null]);

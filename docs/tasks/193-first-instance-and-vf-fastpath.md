@@ -83,9 +83,9 @@ bypasses ordinary policy, missing metadata or variant certification.
   into the pending slab. Constant-F runs reject dirty F, and ordinary
   repeats do not suppress run discovery. A later dirty-V range cannot
   restage stale combined F from the original anchor.
-- Wasm's decoded slabs reuse one row buffer and one draw template on
-  ordinary replay or V+F admission. A regression proved that a
-  covering vertex prefix could leave a deferred ordinary range that
+- The initial Wasm replay reused one row buffer and one draw template.
+  The review follow-up removes that intermediate row buffer. A
+  regression proved that a covering vertex prefix could leave a deferred ordinary range that
   the next slab row overwrote. Flush that range before staging the
   next row. This fix is included in the measured build. The earlier
   partial run is retained as `campaign-preflight/` and is not used
@@ -222,3 +222,70 @@ The early gate receipts include the command runner in `pixel-gate.mjs`
 and the three policies/builds in each cell name. It was run with the
 pre-gate candidate where the separate path was enabled under auto.
 The final timed driver keeps both gradient opt-ins off.
+
+## Review follow-up · Wasm ordinary slab replay
+
+PR #175 identified a scalar copy of each decoded uniform row followed
+by a second copy into the arena. BrowserHost owns the fix and the
+targeted staging regression. Reuse the slab's synchronous row views
+and the bound ordinary pass once the first ordinary draw establishes
+its identity. Flush an earlier deferred range before the next row's
+uniforms, and keep borrowed bytes out of pending host state. This
+does not change WebGL validation, storage admission or the ABI.
+
+The focused acceptance uses the same pinned Mini, Base `1790264`,
+and three rotating 30-warmup/120-sample runs for Aquarium 500 and
+20K on JS/Wasm, rAF/unpaced. Compare raw RGBA before timing and run
+`pnpm check`, `pnpm ci:check` and the full one-worker Chrome suite.
+
+The fixed replay passes each row view directly into `UniformArena` or
+the V+F staging slab. It reuses one draw template and drops its borrowed
+vertex view at callback exit. Ordinary replay uses the same bound-pass
+emitter as the JS repeat hook once the first row establishes a pass
+anchor. The indexed mock verifies one setup for four draws. The range
+and V+F mocks verify flush order and consumption before return.
+
+The focused run covered 48 timed cells and 5,760 frames, with the
+same clocks and hardware as above. All 16 raw RGBA comparisons
+passed **0 changed pixels / 0 pixels with RGB delta above 2 /
+0 maximum channel delta**. The table gives pooled CPU p50/p95 ·
+completed p50/p95 in ms per frame. The full eight-scene table above
+describes the earlier PR head and is not overwritten by these results.
+
+| Scene | Core | Pace | Base `1790264` | Fixed task |
+| --- | --- | --- | ---: | ---: |
+| Aquarium 500 | JS | rAF | 2.855/3.810 · 5.530/6.880 | 3.130/3.890 · 5.895/7.030 |
+| Aquarium 500 | JS | Unpaced | 0.455/0.540 · 1.160/1.425 | 0.425/0.505 · 1.130/1.350 |
+| Aquarium 500 | Wasm | rAF | 3.365/4.195 · 5.945/6.965 | 3.415/4.530 · 5.970/7.510 |
+| Aquarium 500 | Wasm | Unpaced | 0.580/0.705 · 1.315/1.845 | 0.575/0.720 · 1.315/1.740 |
+| Aquarium 20K | JS | rAF | 8.175/8.365 · 15.805/17.000 | 6.995/7.155 · 14.610/16.115 |
+| Aquarium 20K | JS | Unpaced | 8.135/8.290 · 15.690/17.170 | 7.040/7.215 · 14.495/16.055 |
+| Aquarium 20K | Wasm | rAF | 8.525/8.695 · 16.240/17.550 | 8.190/8.410 · 15.860/17.680 |
+| Aquarium 20K | Wasm | Unpaced | 8.590/8.910 · 16.365/17.695 | 8.210/8.395 · 15.880/17.510 |
+
+The earlier 18% Wasm CPU p50 regression on Aquarium 20K reversed
+to a 3.9% rAF and 4.4% unpaced improvement against freshly paired
+Base. Aquarium 500 Wasm unpaced returned from 0.840 to 0.575 ms
+CPU p50, with Base at 0.580 ms. Aquarium 500 Wasm rAF medians are
+close to Base (+1.5% CPU, +0.4% completed), but p95 is still around
+8% higher in both clocks. JS Aquarium 500 rAF also has a higher
+CPU median (+9.6%) in this run, while its unpaced CPU median improved
+6.6%. No A/A lane was collected. These results resolve the large
+Wasm median regressions, not every small-scene pacing or tail delta.
+The default implicit-gradient pixel gate is unchanged.
+
+`pnpm check` (608 TypeScript and 124 Rust tests), `pnpm ci:check`
+and all 273 Chrome Playwright tests passed. The pinned compiler,
+Wasm module and native artifacts were unchanged in this follow-up.
+
+```sh
+out=artifacts/browser-sync/task-193/slab-replay
+python3 tools/native-gpu-lock.py benchmarks/browser-sync/first-instance-comparison.mjs \
+  "$BASE_WORKTREE" "$out/paired" --aquarium-browser-only
+python3 tools/native-gpu-lock.py node_modules/@playwright/test/cli.js test \
+  --workers=1 --output "$out/playwright"
+```
+
+Receipts are under `artifacts/browser-sync/task-193/slab-replay/`.
+`paired/` contains per-frame timings, raw PNGs, exact comparisons and
+the measured runtime diff. `checks/` holds the portable and Chrome logs.

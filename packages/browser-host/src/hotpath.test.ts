@@ -1015,6 +1015,57 @@ it('does not replace a deferred ordinary range when replaying a transport slab',
   expect(pass.draw.mock.calls).toEqual(Array.from({ length: 4 }, () => [3, 1, 0, 0]));
 });
 
+it('stages indexed slab rows directly on the bound pass without keeping the reply view', () => {
+  const { host, pass } = fixture(true, undefined, undefined, 'ordinary');
+  const op = { ...pairedOperation(), attributes: [attribute()], indices: {
+    data: new Uint8Array(new Uint16Array([0, 0, 1, 2]).buffer), bufferVersion: 'slab-index',
+    type: GL.UNSIGNED_SHORT, offset: 2,
+  } };
+  host.draw(op);
+  host.draw(op);
+  const encode = vi.spyOn(host as unknown as { encodeSingleDraw: typeof host['encodeSingleDraw'] }, 'encodeSingleDraw');
+  const arena = host['uniforms'];
+  const stage = vi.spyOn(arena, 'stage');
+  const slab = new Uint8Array(64).subarray(8, 56);
+  for (let row = 0; row < 3; row++) slab.fill(row + 1, row * 16, (row + 1) * 16);
+  pass.drawIndexed.mockClear();
+  host.drawRun(op, slab, 16, 3);
+  expect(encode).toHaveBeenCalledOnce();
+  expect(pass.drawIndexed.mock.calls).toEqual(Array.from({ length: 4 }, () => [3, 1, 1]));
+  expect(stage.mock.calls.map(([, v, f, unchanged]) => [v[0], f, unchanged])).toEqual([
+    [0, op.fragmentUniforms, false], [1, op.fragmentUniforms, true],
+    [2, op.fragmentUniforms, true], [3, op.fragmentUniforms, true],
+  ]);
+  for (const [row, [, v]] of stage.mock.calls.slice(1).entries()) {
+    expect(v.buffer).toBe(slab.buffer);
+    expect(v.byteOffset).toBe(slab.byteOffset + row * 16);
+  }
+  expect(host['lastPassDraw']?.anchor?.vertexUniforms.byteLength).toBe(0);
+});
+
+it('consumes transport views before returning from two-stage admission', async () => {
+  const verdict = deferred<string>();
+  const { host } = fixture(true, undefined, { mode: 'ready', cutoff: 2, pipeline: verdict.resolve }, 'two-stage');
+  const op = pairedOperation();
+  op.fragmentUniforms.fill(9);
+  host.draw(op);
+  host.draw(op);
+  expect(await verdict.promise).toBe('ready');
+  const slab = new Uint8Array(48);
+  for (let row = 0; row < 3; row++) slab.fill(row + 1, row * 16, (row + 1) * 16);
+  host.drawRun(op, slab, 16, 3);
+  const pending = host['pendingRun']!;
+  expect(pending.count).toBe(4);
+  expect(pending.anchor?.vertexUniforms.byteLength).toBe(0);
+  slab.fill(255);
+  op.fragmentUniforms.fill(255);
+  expect([0, 16, 32, 48].map(offset => pending.data[offset])).toEqual([0, 1, 2, 3]);
+  expect(pending.data.slice(pending.fragmentStart, pending.fragmentStart + 64)).toEqual(new Uint8Array(64).fill(9));
+  host.orderedDrawBarrier();
+  expect(host.stats.twoStageRows).toBe(4);
+  await host.dispose();
+});
+
 it('uploads a validated slab in chunks, including row zero exactly once and an ordinary tail', async () => {
   let ready!: (status: string) => void;
   const status = new Promise<string>(resolve => { ready = resolve; });

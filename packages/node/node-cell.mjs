@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { runInThisContext } from 'node:vm';
 import { setTimeout as delay } from 'node:timers/promises';
 import { PNG } from 'pngjs';
-import * as api from './index.mjs';
+import { createNodeTimerPacer } from './node-pacing.mjs';
 import { cubeReadiness, describeFace, faceSize, installCubeAudit } from './cubemap-audit.mjs';
 import { FixtureDocument, fixtureComputedStyle, fixtureXMLHttpRequest } from './fixture-dom.mjs';
 import { assertOpaqueRgba, assetPath, epoch, hash, height, lobbyImages, presentCanvas, seed as initialSeed, source,
@@ -13,7 +14,13 @@ import { assertOpaqueRgba, assetPath, epoch, hash, height, lobbyImages, presentC
 import { frameTiming } from './src/pacing.ts';
 
 const [scene, route, policy, mode, stem, w, n, ...flags] = process.argv.slice(2);
+// Paired campaigns use the same sampling code with the runtime in each
+// selected worktree. Fixture and bundle loading both follow that checkout.
+const api = await import(pathToFileURL(resolve('packages/node/index.mjs')).href);
 const backend = api.angleBackendForRoute(route);
+const paced = flags.includes('--node-timer');
+const pacing = paced ? 'raf' : 'unpaced';
+const pace = paced ? createNodeTimerPacer() : undefined;
 const allowImplicitGradientDrawRuns = backend === null &&
   (flags.includes('--allow-implicit-gradient-runs') || process.env.REFRAL_ALLOW_IMPLICIT_GRADIENT_RUNS === '1');
 const warmup = Number(w), samples = Number(n);
@@ -23,7 +30,7 @@ const { rawWidth, rawHeight } = input;
 mkdirSync(dirname(stem), { recursive: true });
 if (input.three) {
   const { runNodeThree } = await import('./three-cell.mjs');
-  await runNodeThree(scene, input, route, backend, policy, mode, stem, warmup, samples, allowImplicitGradientDrawRuns);
+  await runNodeThree(scene, input, route, backend, policy, mode, stem, warmup, samples, allowImplicitGradientDrawRuns, { api, pace, pacing });
 } else await runExternal();
 
 async function runExternal() {
@@ -191,6 +198,7 @@ try {
   const cpu = [], completed = [];
   let timedStart, timedEnd;
   for (let f = 0; f < warmup + samples; f++) {
+    if (pace) await pace();
     const start = performance.now();
     frame();
     const flushed = performance.now();
@@ -211,8 +219,9 @@ try {
     revision: input.revision, assets, html: hash(input.html), setup, startup, readyMs,
     node: process.version, v8: process.versions.v8, nodeAbi: process.versions.modules,
     adapter: hooks?.environment.adapter ?? angle.renderer(), warmup, samples, cpu, completed,
+    pacingSource: paced ? 'node-timer-60hz' : 'node-loop',
     dimensions: [rawWidth, rawHeight], attributes: gl.getContextAttributes?.() ?? attributes,
-    ...frameTiming('unpaced', timedStart === undefined ? null : timedEnd - timedStart, completed),
+    ...frameTiming(pacing, timedStart === undefined ? null : timedEnd - timedStart, completed),
   };
   if (mode === 'profile') {
     const { profileNodeFrames } = await import('./profile-loop.mjs');
@@ -220,6 +229,7 @@ try {
   }
   let variedPixels = false;
   if (audit) {
+    if (pace) await pace();
     const before = statistics();
     let setters = 0;
     const ranges = [];

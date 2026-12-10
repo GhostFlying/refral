@@ -23,3 +23,13 @@ for possible driver-level derivative or implicit-LOD rounding differences.
 It leaves `ordinary`, missing metadata, and all certificate and readiness
 checks intact. It does not extend the compiler's V+F proof. The distinction
 is physical draw admission, not a GLSL or WebGL validation rule.
+
+[Task 193](../tasks/193-first-instance-and-vf-fastpath.md) additionally
+provides a V-only opt-in execution mode with one physical draw per
+storage row. Both `allowImplicitGradientDrawRuns` and
+`separateImplicitGradientDrawRuns` must be true. The row-index builtin
+uses increasing first-instance values within each chunk, and the
+fragment shader and draw boundaries otherwise stay unchanged. The
+separate mode neither promotes to V+F nor affects gradient-free runs.
+The Metal pixel gate found a one-channel difference in Aquarium 20K
+even without fusion, so this mode does not relax default admission.

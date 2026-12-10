@@ -65,6 +65,8 @@ export class OffscreenDiscard {
 
   forget(): void { this.pair = null; }
 
+  get verifiedThisTurn(): boolean { return !this.pair || this.skipThisTurn; }
+
   private submit(encoder: GPUCommandEncoder): void {
     this.device.queue.submit([encoder.finish()]);
     this.completion.markIssued();

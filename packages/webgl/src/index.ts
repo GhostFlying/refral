@@ -400,6 +400,7 @@ async function prepareRuntime(options: RuntimeOptions) {
   const runPolicy = options.runPolicy ?? 'auto';
   if (!DRAW_RUN_POLICIES.includes(runPolicy)) throw new RangeError('Invalid draw-run policy.');
   const allowImplicitGradientDrawRuns = options.allowImplicitGradientDrawRuns === true;
+  const separateImplicitGradientDrawRuns = allowImplicitGradientDrawRuns && options.separateImplicitGradientDrawRuns === true;
   const prepared = await Promise.allSettled([
     options.compiler ?? createCompiler(options.compilerBaseURL), BrowserHost.prepare(),
     kind === 'rust' ? prepareRustModule(options.coreWasmURL) : null,
@@ -421,7 +422,7 @@ async function prepareRuntime(options: RuntimeOptions) {
     const errors: string[] = [];
     let browserHost: BrowserHost;
     return wrapContext(canvas, attributes, () => {
-      const host = browserHost = makeHost(canvas, { alpha: attributes.alpha!, depth: attributes.depth!, stencil: attributes.stencil, premultipliedAlpha: attributes.premultipliedAlpha, preserveDrawingBuffer: attributes.preserveDrawingBuffer, errors, runPolicy, allowImplicitGradientDrawRuns });
+      const host = browserHost = makeHost(canvas, { alpha: attributes.alpha!, depth: attributes.depth!, stencil: attributes.stencil, premultipliedAlpha: attributes.premultipliedAlpha, preserveDrawingBuffer: attributes.preserveDrawingBuffer, errors, runPolicy, allowImplicitGradientDrawRuns, separateImplicitGradientDrawRuns });
       const registry = createCompilerRegistry(compiler);
       const contextId = allocateContextId();
       const resources = new ExecutionResources(contextId, host);

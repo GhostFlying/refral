@@ -321,7 +321,8 @@ struct SampledLayout {
 struct Program {
   Executable meta;
   Shader vertex, fragment, run, both_vertex, run_fragment;
-  bool separate_fragment_draws = true;
+  bool fragment_runs_allowed = false;
+  bool separate_fragment_draws = false;
   bool both_candidate = false;
   GroupLayout ordinary_group, run_group, fragment_group, both_group;
   std::map<uint32_t, SampledLayout> layouts;
@@ -514,6 +515,7 @@ struct Host::State {
   const RunPolicy policy;
   const bool audit;
   const bool allow_implicit_gradient_draw_runs;
+  const bool separate_implicit_gradient_draw_runs;
   bool broken = false;
   Stats stats;
   std::string error;
@@ -607,7 +609,9 @@ struct Host::State {
         policy(config.policy),
         audit(config.audit),
         allow_implicit_gradient_draw_runs(
-            config.allow_implicit_gradient_draw_runs) {
+            config.allow_implicit_gradient_draw_runs),
+        separate_implicit_gradient_draw_runs(
+            config.separate_implicit_gradient_draw_runs) {
     empty_layout = Layout({});
     empty_group = MakeGroup(empty_layout.get(), {});
     auto binding =
@@ -1639,9 +1643,11 @@ struct Host::State {
     Program p;
     p.meta = std::move(executable);
     const auto uses_gradients = p.meta.fragment_uses_implicit_gradients;
-    p.separate_fragment_draws =
-        !uses_gradients ||
-        (*uses_gradients && !allow_implicit_gradient_draw_runs);
+    p.fragment_runs_allowed =
+        uses_gradients &&
+        (!*uses_gradients || allow_implicit_gradient_draw_runs);
+    p.separate_fragment_draws = p.fragment_runs_allowed && *uses_gradients &&
+                                separate_implicit_gradient_draw_runs;
     const std::string_view fragment = p.meta.fragment;
     if (p.meta.sampled.size() > 32)
       throw std::runtime_error("too many native sampled texture elements");
@@ -1677,7 +1683,8 @@ struct Host::State {
     p.both_candidate =
         (policy == RunPolicy::kTwoStage ||
          policy == RunPolicy::kAutoTwoStage) &&
-        !p.separate_fragment_draws && !p.meta.both_vertex.empty() &&
+        p.fragment_runs_allowed && !p.separate_fragment_draws &&
+        !p.meta.both_vertex.empty() &&
         !p.meta.run_fragment.empty() && p.meta.both_stride == p.meta.v_bytes &&
         p.meta.run_f_stride == p.meta.f_bytes && p.meta.both_stride >= 16 &&
         p.meta.run_f_stride >= 16 && BothCapacity(p) >= kRunCutoff &&
@@ -1685,7 +1692,7 @@ struct Host::State {
         limits.maxDynamicStorageBuffersPerPipelineLayout >= 2 &&
         p.meta.run_locations <= limits.maxInterStageShaderVariables &&
         p.meta.run_variables <= limits.maxInterStageShaderVariables;
-    if (!p.separate_fragment_draws && !p.meta.run.empty() &&
+    if (p.fragment_runs_allowed && !p.meta.run.empty() &&
         p.meta.run_stride == p.meta.v_bytes && p.meta.run_stride >= 16 &&
         p.meta.run_stride <= kPageBytes / kRunCutoff &&
         policy != RunPolicy::kOrdinary && policy != RunPolicy::kRejected &&
@@ -2390,15 +2397,16 @@ struct Host::State {
       RF_COUNT(index_binds, 1);
     }
   }
-  void Emit(const PreparedDraw& d, uint32_t instances) {
+  void Emit(const PreparedDraw& d, uint32_t instances,
+            uint32_t first_instance = 0) {
     if (d.geometry.points)
       gpu.procs().renderPassEncoderDraw(pass.get(), 4, d.count, 0, d.first);
     else if (d.geometry.index)
       gpu.procs().renderPassEncoderDrawIndexed(pass.get(), d.geometry.elements,
-                                               instances, 0, 0, 0);
+                                               instances, 0, 0, first_instance);
     else
       gpu.procs().renderPassEncoderDraw(pass.get(), d.count, instances, d.first,
-                                        0);
+                                        first_instance);
     RF_COUNT(physical_draws, 1);
     if (audit && current.color != &default_color) {
       ++stats.offscreen_draws;
@@ -2595,13 +2603,20 @@ struct Host::State {
     if (!pending || !pending->rows) return;
     auto& p = *pending;
     uint32_t emitted = 0;
-    if (p.rows >= kRunCutoff && p.draw.variant && storage.index < kMaxRunPages) {
-      if (p.draw.fragment.len &&
-          UniformPageExhausted(fragments, p.draw.fragment.len))
+    if (p.rows >= kRunCutoff && p.draw.variant) {
+      if (storage.index == kMaxRunPages ||
+          (p.draw.fragment.len &&
+           UniformPageExhausted(fragments, p.draw.fragment.len)))
         FlushEncoded();
-      const auto f = FragmentRow(p.draw);
+      auto f = FragmentRow(p.draw);
       const auto alignment = gpu.limits().minStorageBufferOffsetAlignment;
-      while (p.rows - emitted >= kRunCutoff && storage.index < kMaxRunPages) {
+      while (p.rows - emitted >= kRunCutoff) {
+        if (storage.index == kMaxRunPages) {
+          // The CPU slab still owns the suffix. Submit only the encoded
+          // prefix and restage F in the new encoder's uniform stream.
+          FlushEncoded();
+          f = FragmentRow(p.draw);
+        }
         const size_t next = storage.index < storage.pages.size()
                                 ? storage.pages[storage.index].next
                                 : 0;
@@ -2626,12 +2641,17 @@ struct Host::State {
             Stage(storage, WGPUBufferUsage_Storage,
                   slab.get() + size_t(emitted) * p.stride, bytes, alignment);
         BindUniformRows(p.draw, p.draw.variant, v, f, bytes);
-        Emit(p.draw, rows);
-        RF_COUNT(fused_rows, rows);
+        if (p.draw.program->separate_fragment_draws) {
+          for (uint32_t i = 0; i < rows; ++i) Emit(p.draw, 1, i);
+          RF_COUNT(first_instance_draws, rows);
+        } else {
+          Emit(p.draw, rows);
+          RF_COUNT(fused_rows, rows);
+        }
         emitted += rows;
       }
     }
-    // Only emit the suffix that has not entered a certified instanced draw.
+    // Only replay rows that have not already used storage.
     for (uint32_t i = emitted; i < p.rows; ++i)
       Encode(p.draw, {slab.get() + i * p.stride, p.stride});
     p.rows = 0;
@@ -2787,9 +2807,8 @@ struct Host::State {
     }
     const bool suppressed = backoff != 0;
     if (suppressed) --backoff;
-    // Guarded programs do not build a storage executable or have a run
-    // stride. Audit denied draw shapes against the ordinary linked V block.
-    if (p.separate_fragment_draws && IsAuto() &&
+    // Audit denied shapes against the ordinary linked V block.
+    if (!p.fragment_runs_allowed && IsAuto() &&
         prior_draws >= kRunWindow && d.target.is_default && d.mode == 4 &&
         d.vertex.len >= 16 && d.vertex.len == p.meta.v_bytes &&
         MaxRows(d.vertex.len) >= kRunCutoff)

@@ -49,6 +49,7 @@ Current direction is parallel JS/TypeScript and Rust/Wasm semantic cores sharing
 | [Browser host IPC and triangle-range coalescing](tasks/190-browser-host-ipc-overhaul.md) | Shared BrowserHost caches, ordered cube refresh, symmetric Dawn range execution, and paired three-backend hardware results |
 | [Browser JS and Wasm core hot loops](tasks/191-core-js-wasm-hotloops.md) | Typed stage and command writes, direct repeat staging, cross-drain fusion, and the five-route Apple M6 scorecard |
 | [Browser unpaced throughput control](tasks/192-browser-unpaced-throughput.md) | Eight-scene Apple M6 comparison of rAF pacing, unpaced Chrome, and native Node controls |
+| [Storage-backed first instance and fast repeat staging](tasks/193-first-instance-and-vf-fastpath.md) | Three-backend Metal pixel gate, per-turn DOM discard check and paired pacing and policy measurements |
 
 ADR 003 records the current [parallel-core direction](adr/003-parallel-cores.md). ADR 001 records the earlier [small-core experiment and initial JS implementation choice](adr/001-runtime-core.md). ADR 002 documents the [ANGLE Wasm compiler](adr/002-compiler.md).
 

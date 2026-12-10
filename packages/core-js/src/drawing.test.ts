@@ -1208,6 +1208,44 @@ describe("JS hot uniform setters", () => {
     core.dispose();
   });
 
+  it("offers live uniform stages to successful repeats and snapshots the latest bytes on fallback", () => {
+    const { core, host } = createContext([], { uniforms: [
+      { name: "v", type: GL.FLOAT, size: 1, vertexOffset: 0, fragmentOffset: null, arrayStride: 0, matrixStride: 0 },
+      { name: "f", type: GL.FLOAT, size: 1, vertexOffset: null, fragmentOffset: 0, arrayStride: 0, matrixStride: 0 },
+    ], vertexUniformBufferSize: 16, fragmentUniformBufferSize: 16 });
+    const read = (bytes: Uint8Array) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getFloat32(0, true);
+    const rows: [number, number, boolean][] = [];
+    const repeat = vi.fn<NonNullable<SemanticHost["drawRepeatUniforms"]>>((_anchor, v, f, clean) => {
+      rows.push([read(v), read(f), clean]);
+      return rows.length < 3;
+    });
+    Object.assign(host, { drawRepeatUniforms: repeat });
+    const { program } = createLinkedProgram(core);
+    core.invoke("useProgram", [program]);
+    const vertex = core.invoke("getUniformLocation", [program, "v"]);
+    const fragment = core.invoke("getUniformLocation", [program, "f"]);
+    const draw = () => core.drawArrays!(GL.TRIANGLES, 0, 3);
+    draw();
+    const [anchor] = host.draw.mock.lastCall!;
+    core.invoke("uniform1f", [vertex, 1]);
+    core.invoke("uniform1f", [fragment, 2]);
+    draw();
+    core.invoke("uniform1f", [vertex, 3]);
+    draw();
+    expect(host.draw).toHaveBeenCalledTimes(1);
+    draw();
+    expect(rows).toEqual([[1, 2, false], [3, 2, true], [3, 2, true]]);
+    expect(repeat.mock.calls.every(row => row[0] === anchor)).toBe(true);
+    expect(host.draw).toHaveBeenCalledTimes(2);
+    const [fallback] = host.draw.mock.lastCall!;
+    expect(read(anchor.vertexUniforms)).toBe(0);
+    expect(read(anchor.fragmentUniforms)).toBe(0);
+    expect(read(fallback.vertexUniforms)).toBe(3);
+    expect(read(fallback.fragmentUniforms)).toBe(2);
+    expect(fallback.fragmentUniformUnchanged).toBe(false);
+    core.dispose();
+  });
+
   it("preserves signed zero, NaN, arrays, bools, types and both packed stages", () => {
     const { core, host } = createContext([], {
       uniforms: [

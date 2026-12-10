@@ -202,6 +202,9 @@ export interface DrawRunOptions {
   /** Default false. Opt in to possible driver-dependent derivative and implicit LOD rounding changes.
    * Does not override the ordinary policy or executable certification. */
   allowImplicitGradientDrawRuns?: boolean;
+  /** When also opted into implicit-gradient runs, use one instance per draw
+   * with a storage row selected by firstInstance. This can still change pixels. */
+  separateImplicitGradientDrawRuns?: boolean;
 }
 
 /** The opt-in relaxes the gradient veto, not the requirement for linked metadata or certification. */

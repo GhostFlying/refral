@@ -245,12 +245,6 @@ function sameTextureBindings(a: DrawOperation['textures'], b: DrawOperation['tex
   return true;
 }
 
-/** The slab owns every row through the synchronous transport callback. Reuse
- * one exact-size destination without allocating a subarray view for each row. */
-function copyRunRow(dest: Uint8Array, slab: Uint8Array, offset: number): void {
-  for (let i = 0; i < dest.length; i++) dest[i] = slab[offset + i]!;
-}
-
 interface PassDraw {
   anchor: DrawOperation | null;
   fragmentMatchesAnchor: boolean;
@@ -1896,11 +1890,10 @@ export class BrowserHost implements SemanticHost {
     this.useDrawLayout(false);
     this.lastPassDraw = null;
     this.bindDrawState(pass, operation.state, target, bindings.pipeline, bindings);
-    const vertex = new Uint8Array(variant.stride);
-    const rowFragment = variant.fragmentStride ? new Uint8Array(variant.fragmentStride) : fragment;
     for (let i = 0; i < count; i++) {
-      copyRunRow(vertex, data, i * variant.stride);
-      if (variant.fragmentStride) copyRunRow(rowFragment!, data, fragmentStart + i * variant.fragmentStride);
+      const v = i * variant.stride, f = fragmentStart + i * variant.fragmentStride;
+      const vertex = data.subarray(v, v + variant.stride);
+      const rowFragment = variant.fragmentStride ? data.subarray(f, f + variant.fragmentStride) : fragment;
       this.bindOrdinaryUniforms(pass, seed.resources, vertex, rowFragment, !variant.fragmentStride && i !== 0);
       if (operation.indices) pass.drawIndexed(operation.count, 1, operation.indices.offset / elementIndexBytes(operation.indices.type));
       else pass.draw(operation.count, 1, operation.first);
@@ -2030,24 +2023,30 @@ export class BrowserHost implements SemanticHost {
     if (pending) {
       this.appendRunUniforms(pending, vertex, fragment);
     } else {
-      const { pass, resources, geometry } = previous!;
       if (this.runBackoff) this.runBackoff--;
       this.flushRange();
-      this.bindOrdinaryUniforms(pass, resources, vertex, fragment.byteLength ? fragment : null, fragmentUnchanged);
       if (!fragmentUnchanged && fragment.byteLength) previous!.fragmentMatchesAnchor = false;
-      if (anchor.indices) pass.drawIndexed(anchor.count, 1, previous!.firstIndex);
-      else if (geometry.kind === 'array' && anchor.mode === GL.TRIANGLES &&
-          anchor.count > 0 && anchor.count % 3 === 0 && geometry.capacityVertices >= anchor.vertexCount + 3) {
-        this.stageRange(anchor.first, anchor.count);
-      } else pass.draw(anchor.count, 1, anchor.first);
-      this.stats.draws++;
-      if (!this.pendingRangeCount) {
-        this.stats.physicalDraws++;
-        this.stats.ordinaryDraws++;
-      }
-      this.defaultDirty = true;
+      this.emitOrdinaryRepeat(previous!, anchor, vertex, fragment.byteLength ? fragment : null, fragmentUnchanged);
     }
     return true;
+  }
+
+  /** Encode an exact repeat on the pass already certified by the caller. */
+  private emitOrdinaryRepeat(previous: PassDraw, anchor: DrawOperation, vertex: Uint8Array,
+    fragment: Uint8Array | null, fragmentUnchanged: boolean): void {
+    const { pass, resources, geometry } = previous;
+    this.bindOrdinaryUniforms(pass, resources, vertex, fragment, fragmentUnchanged);
+    if (anchor.indices) pass.drawIndexed(anchor.count, 1, previous.firstIndex);
+    else if (geometry.kind === 'array' && anchor.target.isDefault && anchor.mode === GL.TRIANGLES &&
+        anchor.count > 0 && anchor.count % 3 === 0 && geometry.capacityVertices >= anchor.vertexCount + 3) {
+      this.stageRange(anchor.first, anchor.count);
+    } else pass.draw(anchor.count, 1, anchor.first);
+    this.stats.draws++;
+    if (!this.pendingRangeCount) {
+      this.stats.physicalDraws++;
+      this.stats.ordinaryDraws++;
+    }
+    if (anchor.target.isDefault) this.defaultDirty = true;
   }
 
   draw(operation: DrawOperation, surfaceObserved = false): void {
@@ -2129,11 +2128,15 @@ export class BrowserHost implements SemanticHost {
       // any existing V+F streak in order across the transport boundary.
       this.draw(operation);
       if (!extraCount) return;
-      const vertex = new Uint8Array(stride);
-      const staging = { ...operation, vertexUniforms: vertex, fragmentUniformUnchanged: true };
-      for (let row = 0; row < extraCount; row++) {
-        copyRunRow(vertex, extraRows, row * stride);
-        this.draw(staging);
+      const staging = { ...operation, fragmentUniformUnchanged: true };
+      try {
+        for (let row = 0; row < extraCount; row++) {
+          const offset = row * stride;
+          staging.vertexUniforms = extraRows.subarray(offset, offset + stride);
+          this.draw(staging);
+        }
+      } finally {
+        staging.vertexUniforms = emptyRunUniforms;
       }
       return;
     }
@@ -2218,20 +2221,32 @@ export class BrowserHost implements SemanticHost {
     if (emitted === total) return;
     // An unavailable variant or a short tail keeps ordinary draw semantics.
     // The prefix counts above are committed, so no row can be replayed twice.
-    const replayFromStart = emitted === 0;
-    if (replayFromStart) this.encodeSingleDraw({ ...operation, fragmentUniformUnchanged: false }, target);
-    if (replayFromStart) emitted++;
-    if (emitted < total) {
-      const vertex = new Uint8Array(stride);
-      const staging = { ...operation, vertexUniforms: vertex, fragmentUniformUnchanged: replayFromStart };
+    const staging = { ...operation, fragmentUniformUnchanged: false };
+    const fragment = program.fragmentUniformBufferSize ? operation.fragmentUniforms : null;
+    let previous: PassDraw | null = null;
+    try {
       for (let row = emitted; row < total; row++) {
-        // Equal ranges are distinct draws. Do not overwrite a previous
-        // row's deferred range or stage its uniforms under the next row.
+        // Equal ranges are distinct draws. Finish the previous row before
+        // replacing its uniform bindings.
         if (this.pendingRangeCount) this.flushRange();
-        copyRunRow(vertex, extraRows, (row - 1) * stride);
-        this.encodeSingleDraw(staging, target);
-        staging.fragmentUniformUnchanged = true;
+        const offset = (row - 1) * stride;
+        staging.vertexUniforms = row ? extraRows.subarray(offset, offset + stride) : operation.vertexUniforms;
+        if (previous && this.lastPassDraw === previous) {
+          this.emitOrdinaryRepeat(previous, staging, staging.vertexUniforms, fragment, true);
+        } else {
+          this.encodeSingleDraw(staging, target);
+          // Target, geometry, textures and F are fixed within this reply.
+          // The exact template was just bound, so later rows need no new
+          // state lookup or surface observation.
+          const bound = this.lastPassDraw;
+          previous = bound?.anchor === staging ? bound : null;
+          staging.fragmentUniformUnchanged = true;
+        }
       }
+    } finally {
+      // The scratch template may be the last pass anchor. Do not retain a
+      // row view of the Rust reply after this synchronous callback.
+      staging.vertexUniforms = emptyRunUniforms;
     }
   }
 

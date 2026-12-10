@@ -9,7 +9,9 @@ import { aquariumRenderAssets, cubemapRenderAssets, hash } from '../../packages/
 import { frameTiming } from '../../packages/node/src/pacing.ts';
 
 const [baseArg, output, ...rest] = process.argv.slice(2);
-assert(baseArg && output && !rest.length, 'Usage: node benchmarks/browser-sync/first-instance-comparison.mjs BASE OUTPUT');
+const aquariumOnly = rest[0] === '--aquarium-browser-only';
+assert(baseArg && output && rest.length === Number(aquariumOnly),
+  'Usage: node benchmarks/browser-sync/first-instance-comparison.mjs BASE OUTPUT [--aquarium-browser-only]');
 const task = process.cwd(), base = resolve(baseArg);
 const out = resolve(output);
 const read = path => JSON.parse(readFileSync(path, 'utf8'));
@@ -20,9 +22,10 @@ const baseRef = '1790264';
 const chromeVersion = '158.0.8127.108';
 const chromeBinary = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const frozen = read('benchmarks/browser-baseline-v1.json');
-const scenes = [...Object.keys(frozen.externalDraws), ...frozen.three];
+const frozenScenes = [...Object.keys(frozen.externalDraws), ...frozen.three];
+const scenes = aquariumOnly ? ['aquarium', 'aquarium-20k'] : frozenScenes;
 const { rounds, warmup, samples } = frozen;
-assert.deepEqual([scenes.length, rounds, warmup, samples], [8, 3, 30, 120]);
+assert.deepEqual([frozenScenes.length, rounds, warmup, samples], [8, 3, 30, 120]);
 const routes = {
   native: 'chrome-webgl', js: 'chrome-refral-js', rust: 'chrome-refral-rust-wasm',
   'node-dawn': 'rust-dawn', 'node-metal': 'angle-metal',
@@ -33,10 +36,11 @@ const routeLane = (core, pacing, build = 'task', policy = 'auto') => ({
   name: `${build}-${core}-${pacing}${policy === 'auto' ? '' : '-' + policy}`,
   route: routes[core], core, pacing, build, policy, browser: cores.includes(core),
 });
-const testedCores = ['js', 'rust', 'node-dawn'];
+const testedCores = aquariumOnly ? ['js', 'rust'] : ['js', 'rust', 'node-dawn'];
+const controls = aquariumOnly ? [] : ['native', 'node-metal'];
 const primaryLanes = [
   ...['base', 'task'].flatMap(build => testedCores.flatMap(core => paces.map(pacing => routeLane(core, pacing, build)))),
-  ...['native', 'node-metal'].flatMap(core => paces.map(pacing => routeLane(core, pacing, 'control'))),
+  ...controls.flatMap(core => paces.map(pacing => routeLane(core, pacing, 'control'))),
 ];
 const lanesFor = scene => scene === 'interactive-cubes' ? [...primaryLanes,
   ...testedCores.flatMap(core => paces.map(pacing => routeLane(core, pacing, 'task', 'auto-two-stage')))] : primaryLanes;
@@ -70,7 +74,7 @@ for (const [path, revision] of Object.entries(chromium))
   assert.equal(git('-C', resolve(chromiumRoot, path), 'rev-parse', 'HEAD'), revision, `Unpinned native dependency ${path}`);
 assert(!existsSync(resolve(out, 'environment.json')), 'Use a fresh campaign output directory');
 mkdirSync(out, { recursive: true });
-save('environment', { startedAt: new Date().toISOString(), revisions, frozen, lanes: Object.fromEntries(scenes.map(scene => [scene, lanesFor(scene)])), allowImplicitGradientDrawRuns,
+save('environment', { startedAt: new Date().toISOString(), revisions, frozen, aquariumOnly, lanes: Object.fromEntries(scenes.map(scene => [scene, lanesFor(scene)])), allowImplicitGradientDrawRuns,
   cpuModel, os: run('sw_vers', []), node: process.version, v8: process.versions.v8, nodeAbi: process.versions.modules,
   rust: run('rustc', ['-Vv']), chromeVersion, chromeBinarySha256: hash(readFileSync(chromeBinary)), chromium });
 
@@ -242,7 +246,7 @@ const wallMetrics = ['timedWallMs', 'dutyCycle', 'effectiveFps'];
 const pairsFor = scene => [
   ...testedCores.flatMap(core => paces.map(pacing => [`task-${core}-${pacing}`, `base-${core}-${pacing}`])),
   ...testedCores.map(core => [`task-${core}-unpaced`, `task-${core}-raf`]),
-  ...testedCores.flatMap(core => ['native', 'node-metal'].flatMap(control => paces.map(pacing =>
+  ...testedCores.flatMap(core => controls.flatMap(control => paces.map(pacing =>
     [`task-${core}-${pacing}`, `control-${control}-${pacing}`]))),
   ...(scene === 'interactive-cubes' ? testedCores.flatMap(core => paces.map(pacing =>
     [`task-${core}-${pacing}-auto-two-stage`, `task-${core}-${pacing}`])) : []),

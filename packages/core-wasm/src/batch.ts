@@ -2,7 +2,12 @@ import type { DrawOperation, DrawingSurface, LinkedProgram, RasterState, TargetS
 import { handle, lists, littleEndian, scalars } from './direct.js';
 import type { DrawGeometry } from './render.js';
 
-const capacity = 128 * 1024;
+const legacyCapacity = 128 * 1024;
+const localFixedCapacity = 512 * 1024;
+const localFixedUniforms = 1 << 6;
+const fixedFloatLists = {
+  2: [65, 3], 3: [66, 4], 9: [67, 9], 10: [68, 16],
+} as const;
 const baseNumericCommands = new Map([
   ['clear', [23, 1]],
   ['viewport', [24, 4]], ['scissor', [25, 4]], ['enable', [26, 1]], ['disable', [27, 1]],
@@ -58,23 +63,67 @@ export interface BatchDrawReferences {
   fragmentToken?: object;
   executable?: { id: number; epoch: number; program: LinkedProgram };
   defaultTarget?: TargetSnapshot;
+  anchor?: DrawOperation | undefined;
   rangeAnchor?: DrawOperation | undefined;
   rangeVertex?: Uint8Array | undefined;
 }
 
+class ReplyBytes {
+  words?: Uint32Array | undefined;
+  ints?: Int32Array | undefined;
+  floats?: Float32Array | undefined;
+  view?: DataView | undefined;
+  constructor(public data: Uint8Array) { this.bind(); }
+
+  bind(): void {
+    const { buffer, byteOffset, byteLength } = this.data;
+    if (littleEndian && byteOffset % 4 === 0 && byteLength % 4 === 0) {
+      this.words = new Uint32Array(buffer, byteOffset, byteLength / 4);
+      this.ints = new Int32Array(buffer, byteOffset, byteLength / 4);
+      this.floats = new Float32Array(buffer, byteOffset, byteLength / 4);
+    }
+  }
+
+  unaligned(): DataView {
+    const { buffer, byteOffset, byteLength } = this.data;
+    return this.view ??= new DataView(buffer, byteOffset, byteLength);
+  }
+
+  own(previous: BatchDrawReferences): void {
+    const old = this.data;
+    this.data = old.slice();
+    this.view = undefined;
+    this.bind();
+    const rebase = (view: Uint8Array | undefined) => view?.buffer === old.buffer
+      ? this.data.subarray(view.byteOffset - old.byteOffset, view.byteOffset - old.byteOffset + view.byteLength)
+      : view;
+    const rebaseAnchor = (anchor: DrawOperation) => {
+      anchor.vertexUniforms = rebase(anchor.vertexUniforms)!;
+      anchor.fragmentUniforms = rebase(anchor.fragmentUniforms)!;
+    };
+    previous.fragmentUniforms = rebase(previous.fragmentUniforms);
+    previous.rangeVertex = rebase(previous.rangeVertex);
+    if (previous.anchor) rebaseAnchor(previous.anchor);
+    if (previous.rangeAnchor && previous.rangeAnchor !== previous.anchor) rebaseAnchor(previous.rangeAnchor);
+  }
+}
+
 export class Reader {
-  private offset = 0;
+  private readonly end: number;
+  private offset: number;
   private limit: number;
-  private readonly view: DataView;
-  constructor(private readonly data: Uint8Array, framed = false) {
-    this.limit = framed ? 0 : data.byteLength;
-    this.view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  private readonly reply: ReplyBytes;
+  constructor(data: Uint8Array | ReplyBytes, framed = false, offset = 0, end?: number) {
+    this.reply = data instanceof ReplyBytes ? data : new ReplyBytes(data);
+    this.end = end ?? this.reply.data.byteLength;
+    this.offset = offset;
+    this.limit = framed ? offset : this.end;
   }
   // A drain has one Reader. A payload may not read into the next record.
   nextRecord(): number | undefined {
     this.finish();
-    if (this.offset === this.data.byteLength) return undefined;
-    this.limit = this.data.byteLength;
+    if (this.offset === this.end) return undefined;
+    this.limit = this.end;
     const kind = this.u32();
     const size = this.u32();
     if (size > this.remaining) throw new Error('Invalid Rust batch record length.');
@@ -84,20 +133,29 @@ export class Reader {
   get remaining(): number {
     return this.limit - this.offset;
   }
+  get position(): number {
+    return this.offset;
+  }
   u32(): number {
     this.check(4);
-    const value = this.view.getUint32(this.offset, true);
+    const at = this.offset;
     this.offset += 4;
-    return value;
+    const { words } = this.reply;
+    return words && !(at & 3) ? words[at >>> 2]! : this.reply.unaligned().getUint32(at, true);
   }
   i32(): number {
-    return this.u32() | 0;
+    this.check(4);
+    const at = this.offset;
+    this.offset += 4;
+    const { ints } = this.reply;
+    return ints && !(at & 3) ? ints[at >>> 2]! : this.reply.unaligned().getInt32(at, true);
   }
   f32(): number {
     this.check(4);
-    const value = this.view.getFloat32(this.offset, true);
+    const at = this.offset;
     this.offset += 4;
-    return value;
+    const { floats } = this.reply;
+    return floats && !(at & 3) ? floats[at >>> 2]! : this.reply.unaligned().getFloat32(at, true);
   }
   u64(): number {
     const value = this.u32() + this.u32() * 0x1_0000_0000;
@@ -114,11 +172,20 @@ export class Reader {
   bytes(): Uint8Array {
     return this.take(this.u32());
   }
+  window(start: number, length: number): Uint8Array {
+    const { data } = this.reply;
+    return new Uint8Array(data.buffer, data.byteOffset + start, length);
+  }
   take(length: number): Uint8Array {
-    this.check(length);
-    const value = new Uint8Array(this.data.buffer, this.data.byteOffset + this.offset, length);
-    this.offset += length;
-    return value;
+    const at = this.offset;
+    this.skip(length);
+    return this.window(at, length);
+  }
+  section(): Reader {
+    const length = this.u32();
+    const start = this.offset;
+    this.skip(length);
+    return new Reader(this.reply, false, start, this.offset);
   }
   finish(): void {
     if (this.offset !== this.limit) throw new Error('Trailing Rust drawing reply bytes.');
@@ -131,21 +198,30 @@ export class Reader {
 /** Validate the entire outer frame before decoding or issuing the template. */
 export function drawRunFrame(reader: Reader) {
   if (reader.remaining > maxRunPayload) throw new Error('Oversize Rust draw run.');
-  const template = new Reader(reader.bytes());
+  const template = reader.section();
   const extraCount = reader.u32();
   const stride = reader.u32();
   if (!extraCount || extraCount >= maxRunRows || !stride || stride % 4 ||
       extraCount > Math.floor(maxRunPayload / stride) || reader.remaining !== extraCount * stride)
     throw new Error('Invalid Rust draw run row count or stride.');
-  const extraRows = reader.take(reader.remaining);
+  const rowsAt = reader.position;
+  reader.skip(reader.remaining);
   reader.finish();
-  return { template, extraCount, stride, extraRows };
+  return { template, extraCount, stride, rowsAt };
+}
+
+// Contexts can share a Wasm instance. Even a different context can grow its
+// memory. Preserve a paused reply before entering any path that can mutate it.
+const borrowedReplies = new WeakMap<WebAssembly.Memory, () => void>();
+
+export function preserveBatchReply(memory: WebAssembly.Memory): void {
+  borrowedReplies.get(memory)?.();
 }
 
 export function resetDrawReferences(previous: BatchDrawReferences): void {
   previous.raster = previous.geometry = previous.textures = previous.fragmentUniforms =
     previous.fragmentToken = previous.executable = previous.defaultTarget = undefined;
-  previous.rangeAnchor = previous.rangeVertex = undefined;
+  previous.anchor = previous.rangeAnchor = previous.rangeVertex = undefined;
 }
 
 type Acknowledge = (accepted: boolean) => void;
@@ -162,7 +238,7 @@ export interface RustCommandBatchStats {
 export function createCommandBatch(exports: WebAssembly.Exports,
   memory: (pointer: number, length: number) => Uint8Array,
   apply: (kind: number, reader: Reader, previous: BatchDrawReferences) => void,
-  surface: DrawingSurface, contextId: number) {
+  surface: DrawingSurface, contextId: number, finishBorrowedDraws?: () => void) {
   const version = exports.rf_batch_protocol_version;
   const open = exports.rf_batch_input_pointer;
   const run = exports.rf_batch_run;
@@ -177,7 +253,10 @@ export function createCommandBatch(exports: WebAssembly.Exports,
   const hasState = typeof stateVersion === 'function' && stateVersion() === 1 &&
     typeof stateRun === 'function' && typeof stateFinish === 'function';
   const optional = exports.rf_batch_optional_capabilities;
-  const runSupport = hasState && typeof optional === 'function' ? optional() & (validatedDrawRuns | validatedRangeRepeats) : 0;
+  const capabilities = hasState && typeof optional === 'function' ? optional() : 0;
+  const localFixed = !!(capabilities & localFixedUniforms);
+  const capacity = localFixed ? localFixedCapacity : legacyCapacity;
+  const runSupport = capabilities & (validatedDrawRuns | validatedRangeRepeats);
   const supported = hasState || typeof compact === 'function' ? drawReferenceMask | runSupport : 0;
   const runBatch = hasState ? stateRun : typeof compact === 'function' ? compact : run;
   const finish = hasState ? stateFinish : undefined;
@@ -189,6 +268,7 @@ export function createCommandBatch(exports: WebAssembly.Exports,
   const localScalar = typeof localOpcode === 'function' && localOpcode() === uniform1fLocalOpcode;
   const hasFrontFace = typeof numericMax === 'function' && numericMax() >= frontFaceOpcode;
   const numericCommands = hasFrontFace ? extendedNumericCommands : baseNumericCommands;
+  const wasmMemory = exports.memory as WebAssembly.Memory | undefined;
   const pointer = open() as number;
   if (!pointer) return null;
   let bytes = memory(pointer, capacity);
@@ -252,6 +332,7 @@ export function createCommandBatch(exports: WebAssembly.Exports,
 
   function replay(): void {
     if (!cursor) return;
+    if (wasmMemory) preserveBatchReply(wasmMemory);
     try {
       const length = (runBatch as (length: number, width: number, height: number, supported: number) => number)
         (cursor, width, height, supported) >>> 0;
@@ -264,25 +345,40 @@ export function createCommandBatch(exports: WebAssembly.Exports,
       if (length === 0xffff_ffff) throw new Error('Rust rejected a command batch.');
       stats.outputBytes += length;
       if (length) {
-        // Own one copy for the whole drain. Host-side consumers can use Wasm
-        // exports while resolving the Buffer versions in these records.
-        const reply = memory((output as () => number)(), length).slice();
+        const bytes = memory((output as () => number)(), length);
+        const borrowed = finishBorrowedDraws && wasmMemory;
+        const reply = new ReplyBytes(borrowed ? bytes : bytes.slice());
         const reader = new Reader(reply, true);
         const previous: BatchDrawReferences = { supported };
-        const consume = () => {
-          for (let kind; (kind = reader.nextRecord()) !== undefined;) {
-            if (kind === 5) {
-              previous.rangeAnchor = previous.rangeVertex = undefined;
-              const callback = acknowledgments?.[acknowledged++];
-              if (!callback || reader.remaining !== 4) throw new Error('Invalid Rust VAO acknowledgment.');
-              callback(reader.u32() === 1);
-            } else {
-              apply(kind, reader, previous);
+        if (borrowed) borrowedReplies.set(borrowed, () => {
+          borrowedReplies.delete(borrowed);
+          reply.own(previous);
+        });
+        try {
+          const consume = () => {
+            for (let kind; (kind = reader.nextRecord()) !== undefined;) {
+              if (kind !== 1) previous.anchor = undefined;
+              if (kind === 5) {
+                previous.rangeAnchor = previous.rangeVertex = undefined;
+                const callback = acknowledgments?.[acknowledged++];
+                if (!callback || reader.remaining !== 4) throw new Error('Invalid Rust VAO acknowledgment.');
+                callback(reader.u32() === 1);
+              } else {
+                apply(kind, reader, previous);
+              }
+              if (borrowed && reply.data === bytes && !bytes.byteLength && bytes.buffer !== borrowed.buffer)
+                throw new Error('Rust batch reply memory changed outside the replay barrier.');
             }
+          };
+          if (surface.runBatchReplay) surface.runBatchReplay(consume);
+          else consume();
+        } finally {
+          if (borrowed) {
+            borrowedReplies.delete(borrowed);
+            resetDrawReferences(previous);
+            finishBorrowedDraws();
           }
-        };
-        if (surface.runBatchReplay) surface.runBatchReplay(consume);
-        else consume();
+        }
       }
       if (acknowledged !== (acknowledgments?.length ?? 0)) throw new Error('Missing Rust VAO acknowledgment.');
     } finally {
@@ -427,24 +523,7 @@ export function createCommandBatch(exports: WebAssembly.Exports,
       typeof args[1] === 'number' && writeUniform1f(args[0], args[1]);
   }
 
-  function writeFixedFloatVector(location: unknown, values: Float32Array, width: 3 | 4): boolean {
-    const object = handle(location, 'uniform-location');
-    if (!object) return false;
-    const length = 24 + width * 4;
-    // The ordinary path consumes the typed words directly. Take a private
-    // copy only if capacity can replay JS and detach/mutate the source.
-    if (cursor + length > capacity) values = new Float32Array(values);
-    const start = begin(length, width === 3 ? 10 : 11);
-    writeHandle(start, object);
-    u32(start + 12, 0);
-    u32(start + 16, width);
-    // Same-kind set preserves even noncanonical NaN payloads.
-    if (floats) floats.set(values, (start + 20) >>> 2);
-    else bytes.set(new Uint8Array(values.buffer, values.byteOffset, width * 4), start + 20);
-    return true;
-  }
-
-  const writeUniform3fv = (location: unknown, values: Float32Array) => writeFixedFloatVector(location, values, 3);
+  const writeUniform3fv = (location: unknown, values: Float32Array) => writeList(2, location, false, values);
 
   function uniform3fv(args: unknown[]): boolean {
     const values = args[1];
@@ -484,19 +563,32 @@ export function createCommandBatch(exports: WebAssembly.Exports,
 
   function writeList(list: number, location: unknown, transpose: boolean, values: Float32Array | Int32Array): boolean {
     const object = handle(location, 'uniform-location');
-    if (!object || values.byteLength + 24 > capacity) return false;
+    if (!object) return false;
+    const fixed = localFixed && !transpose && fixedFloatLists[list as keyof typeof fixedFloatLists];
+    const compact = fixed && values.length === fixed[1] &&
+      (location === null || (object.contextId === contextId && object.slot && object.generation));
+    const length = (compact ? 12 : 24) + values.byteLength;
+    if (length > capacity) return false;
     const integer = list >= 4 && list < 8;
     // A full arena may run JavaScript before the writable region is ready.
-    if (cursor + 24 + values.byteLength > capacity) {
+    if (cursor + length > capacity) {
       values = integer ? new Int32Array(values) : new Float32Array(values);
     }
-    const start = begin(24 + values.byteLength, 8 + list);
-    writeHandle(start, object);
-    u32(start + 12, Number(transpose));
-    u32(start + 16, values.length);
-    if (integer && ints) ints.set(values, (start + 20) / 4);
-    else if (!integer && floats) floats.set(values, (start + 20) / 4);
-    else bytes.set(new Uint8Array(values.buffer, values.byteOffset, values.byteLength), start + 20);
+    const start = begin(length, compact ? fixed[0] : 8 + list);
+    let data = start + 8;
+    if (compact) {
+      u32(start, object.slot);
+      u32(start + 4, object.generation);
+    } else {
+      writeHandle(start, object);
+      u32(start + 12, Number(transpose));
+      u32(start + 16, values.length);
+      data = start + 20;
+    }
+    // Same-kind set preserves even noncanonical NaN payloads.
+    if (integer && ints) ints.set(values, data >>> 2);
+    else if (!integer && floats) floats.set(values, data >>> 2);
+    else bytes.set(new Uint8Array(values.buffer, values.byteOffset, values.byteLength), data);
     return true;
   }
 
@@ -507,7 +599,7 @@ export function createCommandBatch(exports: WebAssembly.Exports,
     uniform3fv,
     writeUniform1f,
     writeUniform3fv,
-    writeUniform4fvFixed: (location: unknown, values: Float32Array) => writeFixedFloatVector(location, values, 4),
+    writeUniform4fvFixed: (location: unknown, values: Float32Array) => writeList(3, location, false, values),
     writeUniform1i: (location: unknown, x: number) => writeScalar(4, location, x),
     writeUniform3f: (location: unknown, x: number, y: number, z: number) => writeScalar(2, location, x, y, z),
     writeUniform3fvList: (location: unknown, values: Float32Array) => writeList(2, location, false, values),

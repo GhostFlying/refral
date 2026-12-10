@@ -348,3 +348,52 @@ it('snapshots a borrowed matrix before a full arena replays and mutates the call
   expect(wire.getUint32(20, true)).toBe(16);
   expect(Array.from({ length: 16 }, (_, i) => wire.getFloat32(24 + i * 4, true))).toEqual(input);
 });
+
+it('decodes signed values, floats and word-aligned u64s on aligned and unaligned replies', () => {
+  for (const offset of [4, 5]) {
+    const bytes = new Uint8Array(24);
+    const wire = new DataView(bytes.buffer, offset, 16);
+    wire.setInt32(0, -123, true);
+    wire.setFloat32(4, -0, true);
+    wire.setUint32(8, 0xfedcba98, true);
+    wire.setUint32(12, 0x1234, true);
+    const reader = new Reader(new Uint8Array(bytes.buffer, offset, 16));
+    expect(reader.i32()).toBe(-123);
+    expect(reader.f32()).toBe(-0);
+    expect(reader.u64()).toBe(0x1234_fedc_ba98);
+    expect(() => reader.u32()).toThrow(/truncated/i);
+    reader.finish();
+  }
+});
+
+it('writes negotiated fixed lists with the generation and preserves full-handle fallback', () => {
+  const memory = new WebAssembly.Memory({ initial: 9 });
+  const start = 8;
+  const run = vi.fn(() => 0);
+  const batch = createCommandBatch({
+    memory, rf_batch_protocol_version: () => 1, rf_batch_input_pointer: () => start,
+    rf_batch_run: run, rf_batch_run_state: run, rf_batch_state_opcodes: () => 1,
+    rf_batch_finish_state_reply: () => {}, rf_batch_output_pointer: () => 0,
+    rf_batch_optional_capabilities: () => 64,
+  }, (at, length) => new Uint8Array(memory.buffer, at, length), () => {}, { width: 1, height: 1 }, 1)!;
+  const local = { kind: 'uniform-location', contextId: 1, slot: 5, generation: 7 };
+  const foreign = { ...local, contextId: 2 };
+  const floatWords = new Uint32Array(16).fill(0x7fa12345);
+  const f = new Float32Array(floatWords.buffer);
+  batch.writeUniform3fv(local, f.subarray(0, 3));
+  batch.writeUniform4fvFixed(null, f.subarray(0, 4));
+  batch.writeUniformMatrix3fv(local, false, f.subarray(0, 9));
+  batch.writeUniformMatrix4fv(local, false, f);
+  batch.writeUniformMatrix3fv(local, true, f.subarray(0, 9));
+  batch.writeUniformMatrix4fv(foreign, false, f);
+  batch.writeUniform4fv(local, f.subarray(0, 8));
+  floatWords.fill(0);
+  batch.drain();
+  const values = (n: number) => Array(n).fill(0x7fa12345);
+  const expected = [65, 5, 7, ...values(3), 66, 0, 0, ...values(4),
+    67, 5, 7, ...values(9), 68, 5, 7, ...values(16),
+    17, 1, 5, 7, 1, 9, ...values(9), 18, 2, 5, 7, 0, 16, ...values(16),
+    11, 1, 5, 7, 0, 8, ...values(8)];
+  expect([...new Uint32Array(memory.buffer, start, expected.length)]).toEqual(expected);
+  expect(run).toHaveBeenCalledExactlyOnceWith(expected.length * 4, 1, 1, 15);
+});

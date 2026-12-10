@@ -209,8 +209,13 @@ async function runExternal(page, version) {
         };
         gl.flush();
         await complete();
-        const statistics = () => hooks ? { ...hooks.stats, auditSlot0: window.uniformBindAudit.slot0,
-          auditSlot3: window.uniformBindAudit.slot3, ...window.webGpuIpc } : {};
+        const statistics = () => {
+          if (!hooks) return {};
+          const batch = hooks.rustCommandBatchStats?.();
+          return { ...hooks.stats, batchDrains: batch?.batches ?? 0, batchInputBytes: batch?.inputBytes ?? 0,
+            batchOutputBytes: batch?.outputBytes ?? 0, auditSlot0: window.uniformBindAudit.slot0,
+            auditSlot3: window.uniformBindAudit.slot3, ...window.webGpuIpc };
+        };
         const startup = audit ? { ...hooks?.stats } : null;
         const beforeWarmup = audit ? statistics() : undefined;
         const cpu = [], completed = [];

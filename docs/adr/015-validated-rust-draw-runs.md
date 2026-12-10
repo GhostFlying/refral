@@ -25,7 +25,15 @@ After kind 6 no RFD8 group, executable cache entry, or host fragment-adjacency t
 
 ## Byte ownership and execution
 
-The adapter owns one copy of the whole reply before calling arbitrary code. The template and slab are immutable views of that copy, not of reusable Wasm memory. Buffer-version bytes are owned separately and deferred Rust reclamation stays bracketed through nested replies. Consequently memory growth, nested drains, and release callbacks cannot overwrite the rows. A missing executable, retired unavailable buffer version, or malformed frame rejects the record without issuing any of its draws.
+For synchronous BrowserHost replay, the adapter borrows the Wasm reply
+until the enclosing drain returns. The buffer-version resolver is a
+read-only export and does not allocate. The adapter preserves a paused
+reply before reentrant operations that can grow or replace Wasm memory,
+including across contexts sharing an instance. Hosts without the borrow
+contract still get an owned reply. Buffer-version bytes and texture
+uploads are owned separately. Deferred Rust reclamation stays bracketed
+through nested replies. A missing executable, unavailable buffer
+version, or malformed frame rejects the record before issuing its draws.
 
 `SemanticHost.drawRun` has the same ordering and resource semantics as the corresponding ordinary calls. An ordinary-only host sees row zero and each slab row in order. The browser host resolves the template once per compatible ready streak and copies its rows into bounded storage staging. Storage limits, pipeline readiness, and unsupported shapes can fall back to ordinary draws. An already encoded prefix is never replayed, and no code retains a borrowed slab in pending host state.
 
@@ -44,7 +52,7 @@ The anchor is a published ordinary, default-target, nonindexed
 GL validation and minimum addressable vertex count. An error, skipped
 draw, invalidation, ordinary replacement or run boundary ends the
 previous anchor. Kind 7 does not change the ordinary RFD8 references.
-The adapter owns the same reply copy and remembers the newest V bytes
+The adapter uses the same drain-local storage and remembers the newest V bytes
 even when the host cannot reuse the bound pass or covering prefix.
 An ordinary fallback extends the prefix with those bytes and identical
 F, textures, raster and geometry. No host ever needs to accept a repeat.
@@ -68,3 +76,40 @@ draw or execution barrier finalizes the accumulated prefix. A short
 or unavailable run executes its owned rows in order. This does not
 extend RFD8 reference lifetimes or the Rust producer's proof across
 drains.
+
+
+## Task 195 · Borrowed replay and fixed local inputs
+
+When `rf_batch_optional_capabilities() & 64` is nonzero and the state
+batch protocol is available, the client can write up to 512 KiB to the
+input slab and use the four fixed list records below. The advertised bit
+is a client capability query, independent of the reply reference mask.
+The producer accepts the new opcodes only in the state batch entry point.
+An older client can still write its original 128 KiB records to a new
+module. The new client keeps its 128 KiB limit and full-handle records
+when the capability is absent.
+
+| Opcode | WebGL setter | Payload after opcode | Total bytes |
+| --- | --- | --- | ---: |
+| 65 | uniform3fv | slot, generation, 3 binary32 words | 24 |
+| 66 | uniform4fv | slot, generation, 4 binary32 words | 28 |
+| 67 | uniformMatrix3fv | slot, generation, 9 binary32 words | 48 |
+| 68 | uniformMatrix4fv | slot, generation, 16 binary32 words | 76 |
+
+The selected core supplies the context ID. Slot and generation are
+required to reject stale locations. Two zero words encode a null
+location. Only the exact fixed lengths are compact, and false transpose
+is implicit. Foreign handles, non-fixed lengths and true transpose use
+the existing records and validation. Component words are consumed
+synchronously. Output grows as needed and the existing per-run row
+and payload bounds still apply.
+
+An ordinary draw can reuse the previous materialized host anchor only
+when raster/geometry reference bits and the decoded program, target,
+mode, textures and range prove an exact match. A host decline invokes
+the ordinary path and installs its new anchor. Non-ordinary records
+and drain boundaries invalidate that proof independently of the existing
+kind-7 range anchor. BrowserHost copies uniform bytes into the arena or
+pending-run storage before returning. Pass and pending-run anchors are
+cleared at borrowed replay exit, including on error. The cross-drain
+seed separately owns fragment bytes and carries no vertex view.

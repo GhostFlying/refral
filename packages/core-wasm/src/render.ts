@@ -1,7 +1,7 @@
-import { createRasterState, GL, isDrawMode, vertexComponentBytes } from '@refral/core-api';
+import { GL, isDrawMode, vertexComponentBytes } from '@refral/core-api';
 import { bindContextExport, createDirectCommands, noDirectCommand } from './direct.js';
 import {
-  createCommandBatch, Reader, compactFragmentUniforms, geometryReference, rasterReference, textureReference,
+  createCommandBatch, preserveBatchReply, Reader, compactFragmentUniforms, geometryReference, rasterReference, textureReference,
   drawReferenceMask, validatedDrawRuns, validatedRangeRepeats, resetDrawReferences, drawRunFrame, type BatchDrawReferences,
 } from './batch.js';
 import type {
@@ -31,6 +31,8 @@ const modules = new Map<string, Promise<WebAssembly.Module>>();
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const emptyUniforms: Uint8Array = Object.freeze(new Uint8Array(0));
+const emptyTextures: TextureBinding[] = [];
+Object.freeze(emptyTextures);
 const maxCachedBufferVersions = 512;
 const maxCachedBufferBytes = 32 * 1024 * 1024;
 
@@ -141,35 +143,31 @@ function utf16(bytes: Uint8Array): string {
   return result;
 }
 
-function readRaster(reader: Reader, width: number, height: number): RasterState {
-  const state = createRasterState(width, height);
-  state.viewport = [reader.i32(), reader.i32(), reader.i32(), reader.i32()];
-  state.scissor = [reader.i32(), reader.i32(), reader.i32(), reader.i32()];
-  state.scissorTest = reader.u32() !== 0;
+function readStencilFace(reader: Reader) {
+  return { func: reader.u32(), reference: reader.i32(), valueMask: reader.u32(), writeMask: reader.u32(),
+    fail: reader.u32(), depthFail: reader.u32(), pass: reader.u32() };
+}
+
+function readRaster(reader: Reader): RasterState {
+  const viewport: RasterState['viewport'] = [reader.i32(), reader.i32(), reader.i32(), reader.i32()];
+  const scissor: RasterState['scissor'] = [reader.i32(), reader.i32(), reader.i32(), reader.i32()];
+  const scissorTest = reader.u32() !== 0;
   const mask = reader.u32();
-  state.colorMask = [Boolean(mask & 1), Boolean(mask & 2), Boolean(mask & 4), Boolean(mask & 8)];
-  state.depthTest = reader.u32() !== 0;
-  state.depthMask = reader.u32() !== 0;
-  state.depthFunc = reader.u32();
-  state.depthRange = [reader.f32(), reader.f32()];
-  state.blend = reader.u32() !== 0;
-  state.blendColor = [reader.f32(), reader.f32(), reader.f32(), reader.f32()];
-  state.blendSrcRGB = reader.u32();
-  state.blendDstRGB = reader.u32();
-  state.blendSrcAlpha = reader.u32();
-  state.blendDstAlpha = reader.u32();
-  state.blendEquationRGB = reader.u32();
-  state.blendEquationAlpha = reader.u32();
-  state.cull = reader.u32() !== 0;
-  state.cullFace = reader.u32();
-  state.frontFace = reader.u32();
-  state.stencilTest = reader.u32() !== 0;
-  state.stencilClear = reader.i32();
-  const face = () => ({ func: reader.u32(), reference: reader.i32(), valueMask: reader.u32(), writeMask: reader.u32(),
-    fail: reader.u32(), depthFail: reader.u32(), pass: reader.u32() });
-  state.stencilFront = face();
-  state.stencilBack = face();
-  return state;
+  return {
+    viewport, scissor, scissorTest,
+    colorMask: [Boolean(mask & 1), Boolean(mask & 2), Boolean(mask & 4), Boolean(mask & 8)],
+    depthTest: reader.u32() !== 0, depthMask: reader.u32() !== 0, depthFunc: reader.u32(),
+    depthRange: [reader.f32(), reader.f32()],
+    blend: reader.u32() !== 0,
+    blendColor: [reader.f32(), reader.f32(), reader.f32(), reader.f32()],
+    blendSrcRGB: reader.u32(), blendDstRGB: reader.u32(),
+    blendSrcAlpha: reader.u32(), blendDstAlpha: reader.u32(),
+    blendEquationRGB: reader.u32(), blendEquationAlpha: reader.u32(),
+    cull: reader.u32() !== 0, cullFace: reader.u32(), frontFace: reader.u32(),
+    stencilTest: reader.u32() !== 0, stencilClear: reader.i32(),
+    stencilFront: readStencilFace(reader), stencilBack: readStencilFace(reader),
+    polygonOffsetFill: false, polygonOffsetFactor: 0, polygonOffsetUnits: 0, polygonOffsetClamp: 0, depthClamp: false,
+  };
 }
 
 /** Each prepared factory owns one lazy instance; all GL state stays in context-specific Rust storage. */
@@ -191,8 +189,14 @@ export function prepareRustDrawingCores(module: WebAssembly.Module) {
     const id = next++;
     const instance = raw ??= new WebAssembly.Instance(module, {}).exports;
     const select = instance.rf_select_context as (id: number) => void;
+    const memory = instance.memory as WebAssembly.Memory;
     const ensureSelected = () => {
-      if (active !== id) { select(id); active = id; }
+      if (active !== id) {
+        // Parking the previous Rust context can allocate in this instance.
+        preserveBatchReply(memory);
+        select(id);
+        active = id;
+      }
     };
     const bound: Record<string, WebAssembly.ExportValue> = {};
     for (const [name, entry] of Object.entries(instance)) {
@@ -286,6 +290,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     throw new Error('Rust readback protocol mismatch. Rebuild with pnpm rust:build.');
   if (abi.rf_dom_upload_protocol_version() !== 2)
     throw new Error('Rust DOM upload protocol mismatch. Rebuild with pnpm rust:build.');
+  preserveBatchReply(abi.memory);
   if (abi.rf_init(contextId, maxBufferBytes) !== 1)
     throw new Error('Rust drawing ABI initialization failed.');
 
@@ -303,11 +308,13 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     if (ids.length) executableEpoch++;
     services.compiler.release(ids);
   }
-  let batch = createCommandBatch(exports, memory, applyBatch, surface, contextId);
+  let batch = createCommandBatch(exports, memory, applyBatch, surface, contextId,
+    services.host.finishBorrowedDraws?.bind(services.host));
   // Keep only an identity token, not an owned reply arena. An outer reader can
   // decode its wire reference after a nested drain, but cannot reuse host staging.
   let lastFragmentToken: object | undefined;
   function drain(): void {
+    preserveBatchReply(abi.memory);
     lastFragmentToken = undefined;
     batch?.drain();
   }
@@ -324,8 +331,9 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
         return;
       case 6: {
         if (!(previous.supported & validatedDrawRuns)) throw new Error('Unnegotiated Rust draw run.');
-        const { template, extraCount, stride, extraRows } = drawRunFrame(reader);
-        const operation = decodeDraw(template, undefined, stride);
+        const { template, extraCount, stride, rowsAt } = drawRunFrame(reader);
+        const operation = decodeDraw(template, undefined, stride)!;
+        const extraRows = reader.window(rowsAt, extraCount * stride);
         resetDrawReferences(previous);
         lastFragmentToken = undefined;
         if (services.host.drawRun) services.host.drawRun(operation, extraRows, stride, extraCount);
@@ -347,17 +355,20 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
         if (!count || count > 0x7fff_ffff || vertexCount > 0x8000_0000 ||
             (reader.remaining !== 0 && reader.remaining !== anchor.vertexUniforms.byteLength))
           throw new Error('Invalid Rust range repeat.');
-        const vertex = reader.remaining ? reader.take(reader.remaining) : undefined;
+        const at = reader.position, length = reader.remaining;
+        reader.skip(length);
         reader.finish();
         const executable = previous.executable;
         if (executable && executable.epoch !== executableEpoch && services.compiler.executable(executable.id) !== anchor.program)
           throw new Error('Stale Rust range repeat executable.');
+        const vertex = length ? reader.window(at, length) : undefined;
         if (vertex) previous.rangeVertex = vertex;
         if (!services.host.drawRangeRepeat?.(anchor, first, count, vertex)) {
-          const fragmentUniformUnchanged = !!anchor.fragmentUniforms.byteLength &&
+          const fragmentUniforms = previous.fragmentUniforms ?? emptyUniforms;
+          const fragmentUniformUnchanged = !!fragmentUniforms.byteLength &&
             lastFragmentToken === previous.fragmentToken;
           lastFragmentToken = previous.fragmentToken;
-          const operation = { ...anchor, first, count, vertexCount, fragmentUniformUnchanged,
+          const operation = { ...anchor, first, count, vertexCount, fragmentUniforms, fragmentUniformUnchanged,
             vertexUniforms: previous.rangeVertex ?? anchor.vertexUniforms };
           previous.rangeAnchor = operation;
           services.host.draw(operation);
@@ -565,6 +576,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     if (expected !== undefined && (textureCount !== expected || textureCount > Math.floor(reader.remaining / 24)))
       throw new Error('Invalid Rust draw run texture count.');
 
+    if (!textureCount) return emptyTextures;
     const textures: TextureBinding[] = [];
     for (let index = 0; index < textureCount; index++) textures.push(textureBinding(reader));
     return textures;
@@ -695,8 +707,8 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     if (oversize) (geometry.oversize ??= new Map()).set(slot, version);
     return version;
   }
-  function readDrawRaster(reader: Reader, width: number, height: number, strict = false): RasterState {
-    const state = readRaster(reader, width, height);
+  function readDrawRaster(reader: Reader, strict = false): RasterState {
+    const state = readRaster(reader);
     const rasterFlags = reader.u32();
     if (strict && rasterFlags > 3) throw new Error('Invalid Rust draw run raster flags.');
     state.polygonOffsetFill = (rasterFlags & 1) !== 0;
@@ -758,15 +770,21 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
 
   function executeDraw(reader: Reader, previous?: BatchDrawReferences): void {
     const operation = decodeDraw(reader, previous);
-    if (previous && (previous.supported & validatedRangeRepeats)) {
-      previous.rangeAnchor = operation.target.isDefault && !operation.indices && operation.mode === GL.TRIANGLES &&
-        operation.count > 0 ? operation : undefined;
-      previous.rangeVertex = undefined;
+    if (operation) {
+      if (previous) {
+        previous.anchor = operation;
+        if (previous.supported & validatedRangeRepeats) {
+          previous.rangeAnchor = operation.target.isDefault && !operation.indices && operation.mode === GL.TRIANGLES &&
+            operation.count > 0 ? operation : undefined;
+          previous.rangeVertex = undefined;
+        }
+      }
+      services.host.draw(operation);
     }
-    services.host.draw(operation);
     schedule();
   }
-  function decodeDraw(reader: Reader, previous?: BatchDrawReferences, stride?: number): DrawOperation {
+  // Returns no operation when the host has already consumed an exact repeat.
+  function decodeDraw(reader: Reader, previous?: BatchDrawReferences, stride?: number): DrawOperation | undefined {
     const strict = stride !== undefined;
     const magic = reader.u32();
     const tag = reader.u32();
@@ -795,7 +813,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
       reader.skip(12 + 8);
       drawTarget = readTarget(reader, previous);
     }
-    const state = flags & rasterReference ? previous?.raster : readDrawRaster(reader, drawTarget.width, drawTarget.height, strict);
+    const state = flags & rasterReference ? previous?.raster : readDrawRaster(reader, strict);
     if (!state) throw new Error('Missing Rust batch raster reference.');
     const mode = reader.u32();
     if (!isDrawMode(mode)) throw new Error('Invalid Rust draw mode.');
@@ -804,34 +822,40 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     const count = reader.u32();
     const geometry = flags & geometryReference ? previous?.geometry : readDrawGeometry(reader, strict || previous !== undefined, strict);
     if (!geometry) throw new Error('Missing Rust batch geometry reference.');
-    const vertexUniforms = reader.bytes();
-    let fragmentUniforms = emptyUniforms;
+    const vertexSize = reader.u32(), vertexAt = reader.position;
+    reader.skip(vertexSize);
     const fragmentReference = !!(flags & compactFragmentUniforms);
+    let fragmentSize = 0, fragmentAt = 0;
     if (fragmentReference) {
       if (!previous?.fragmentUniforms || program.fragmentUniformBufferSize === 0 || cached?.id !== id)
         throw new Error('Missing Rust batch fragment uniform reference.');
-      fragmentUniforms = previous.fragmentUniforms;
-    } else if (strict) {
-      const fragment = reader.bytes();
-      const [x, y, width, height] = state.viewport;
-      const index = geometry.indices;
-      const indexBytes = index?.type === GL.UNSIGNED_BYTE ? 1 : index?.type === GL.UNSIGNED_SHORT ? 2 :
-        index?.type === GL.UNSIGNED_INT ? 4 : 0;
-      if (mode !== GL.TRIANGLES || !count || width <= 0 || height <= 0 ||
-          x >= drawTarget.width || y >= drawTarget.height || x + width <= 0 || y + height <= 0 ||
-          vertexUniforms.byteLength !== stride || stride !== Math.max(16, program.vertexUniformBufferSize) ||
-          fragment.byteLength !== Math.max(16, program.fragmentUniformBufferSize) ||
-          (index ? first !== 0 || !indexBytes || index.offset % indexBytes !== 0 ||
-            index.offset + count * indexBytes > index.data.byteLength : first + count !== vertexCount))
-        throw new Error('Invalid Rust draw run template.');
-      if (program.fragmentUniformBufferSize) fragmentUniforms = fragment;
-    } else if (program.fragmentUniformBufferSize === 0) reader.skipBytes();
-    else fragmentUniforms = reader.bytes();
+    } else {
+      const length = reader.u32();
+      fragmentAt = reader.position;
+      reader.skip(length);
+      if (program.fragmentUniformBufferSize) fragmentSize = length;
+      if (strict) {
+        const [x, y, width, height] = state.viewport;
+        const index = geometry.indices;
+        const indexBytes = index?.type === GL.UNSIGNED_BYTE ? 1 : index?.type === GL.UNSIGNED_SHORT ? 2 :
+          index?.type === GL.UNSIGNED_INT ? 4 : 0;
+        if (mode !== GL.TRIANGLES || !count || width <= 0 || height <= 0 ||
+            x >= drawTarget.width || y >= drawTarget.height || x + width <= 0 || y + height <= 0 ||
+            vertexSize !== stride || stride !== Math.max(16, program.vertexUniformBufferSize) ||
+            length !== Math.max(16, program.fragmentUniformBufferSize) ||
+            (index ? first !== 0 || !indexBytes || index.offset % indexBytes !== 0 ||
+              index.offset + count * indexBytes > index.data.byteLength : first + count !== vertexCount))
+          throw new Error('Invalid Rust draw run template.');
+      }
+    }
     if (strict) validateRunVertexInputs(geometry, program, vertexCount);
     const textures = flags & textureReference ? previous?.textures : readTextures(reader,
       strict ? program.samplers.reduce((count, sampler) => count + sampler.size, 0) : undefined);
     if (!textures) throw new Error('Missing Rust batch texture reference.');
     reader.finish();
+    const vertexUniforms = reader.window(vertexAt, vertexSize);
+    const fragmentUniforms = fragmentReference ? previous!.fragmentUniforms! :
+      fragmentSize ? reader.window(fragmentAt, fragmentSize) : emptyUniforms;
     const fragmentUniformUnchanged = fragmentReference && lastFragmentToken === previous?.fragmentToken;
     if (previous) {
       previous.fragmentUniforms = fragmentUniforms.byteLength ? fragmentUniforms : undefined;
@@ -841,6 +865,15 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     }
     lastFragmentToken = previous && fragmentUniforms.byteLength ? previous.fragmentToken ??= {} : undefined;
     previousOversize = geometry.oversize;
+    const anchor = previous?.anchor;
+    if (anchor && (flags & (rasterReference | geometryReference)) === (rasterReference | geometryReference) &&
+        anchor.program === program && anchor.mode === mode && anchor.target === drawTarget &&
+        anchor.textures === textures &&
+        anchor.first === first && anchor.count === count && anchor.vertexCount === vertexCount &&
+        services.host.drawRepeatUniforms?.(anchor, vertexUniforms, fragmentUniforms, fragmentUniformUnchanged, true)) {
+      if (previous!.rangeAnchor) previous!.rangeVertex = vertexUniforms;
+      return undefined;
+    }
     return {
       program,
       mode,
@@ -859,7 +892,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
   }
   function executeClear(reader: Reader): void {
     const clearTarget = readTarget(reader);
-    const state = readRaster(reader, clearTarget.width, clearTarget.height);
+    const state = readRaster(reader);
     const mask = reader.u32();
     const color = [reader.f32(), reader.f32(), reader.f32(), reader.f32()];
     const depth = reader.f32();
@@ -1107,6 +1140,7 @@ function drawingCoreFromExports(exports: WebAssembly.Exports, options: DrawingCo
     },
     isContextLost() { drain(); return abi.rf_is_context_lost() === 1; },
     dispose() {
+      preserveBatchReply(abi.memory);
       batch?.discard();
       batch = null;
       clearBufferVersions();

@@ -1257,6 +1257,11 @@ it('copies live V+F rows and rejects dirty fragment bytes in a V-only run', asyn
     expect(pending.data.slice(16, 32)).toEqual(new Uint8Array(16).fill(7));
     if (policy !== 'auto') expect(pending.data.slice(pending.fragmentStart + 16, pending.fragmentStart + 32))
       .toEqual(new Uint8Array(16).fill(8));
+    host.finishBorrowedDraws();
+    expect(host['pendingRun']).toBe(pending);
+    expect(pending.anchor).toBeUndefined();
+    expect(host['lastPassDraw']?.anchor ?? null).toBeNull();
+    expect(host.drawRepeatUniforms(first, vertex, fragment, true)).toBe(false);
     host.orderedDrawBarrier();
     expect(host.stats.twoStageRows).toBe(policy === 'auto' ? 0 : 2);
     await host.dispose();

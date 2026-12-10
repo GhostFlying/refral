@@ -46,6 +46,7 @@ function setup(
   dimensionLimit = 4096,
   attributes: ContextAttributes = { alpha: true, depth: true },
   prepared?: ReturnType<typeof prepareRustDrawingCores>,
+  finishBorrowedDraws?: () => void,
 ) {
   let nextId = 1;
   let linkSuccess = true;
@@ -124,6 +125,7 @@ function setup(
       events.push('clear');
     }),
     flush: vi.fn(), finish: vi.fn(),
+    ...finishBorrowedDraws && { finishBorrowedDraws },
     replaceStorage: vi.fn(),
     retireStorage: vi.fn(),
     retireDepth: vi.fn(),
@@ -2969,5 +2971,132 @@ it('rejects a corrupt kind-7 range before issuing it', ({ skip }) => {
     core.invoke('drawArrays', [GL.TRIANGLES, 1, 2]);
     expect(() => core.getError()).toThrow('Invalid Rust range repeat');
     expect(draws).toHaveLength(1);
+  } finally { core.dispose(); }
+});
+
+it('dispatches exact ordinary repeats, re-anchors on decline and cuts on non-draw records and drains', () => {
+  const { state, batches } = observeBatchDraws(() => setup());
+  const { core, host, draws, events } = state;
+  try {
+    const run = makeRunScene(state);
+    core.invoke('enableVertexArrayObjects', []);
+    const repeat = vi.fn<NonNullable<SemanticHost['drawRepeatUniforms']>>((_, v, f, clean, observed) => {
+      events.push('repeat');
+      expect(observed).toBe(true);
+      return firstFloat(v) !== 3 && (clean ? firstFloat(f) === 8 : firstFloat(f) === 9);
+    });
+    host.drawRepeatUniforms = repeat;
+    run.fragment(8);
+    run.draw(1); run.draw(2); run.draw(3);
+    run.fragment(9);
+    run.draw(4);
+    core.clear!(GL.COLOR_BUFFER_BIT);
+    run.draw(5);
+    expect(core.enqueueVertexArrayBind?.(null, accepted => expect(accepted).toBe(true))).toBe(true);
+    run.draw(6);
+    run.draw(7, 2); // Same geometry but a different range.
+    expect(core.getError()).toBe(GL.NO_ERROR);
+    run.draw(8, 2); // New reply has no host anchor.
+    expect(core.getError()).toBe(GL.NO_ERROR);
+    expect(batches.at(-2)!.kinds).toEqual([1, 1, 1, 1, 2, 1, 5, 1, 1]);
+    expect(events).toEqual(['draw', 'repeat', 'repeat', 'draw', 'repeat', 'clear', 'draw', 'draw', 'draw', 'draw']);
+    expect(draws.map(op => firstFloat(op.vertexUniforms))).toEqual([1, 3, 5, 6, 7, 8]);
+    expect(repeat.mock.calls.map(([anchor, v, f, clean]) =>
+      [firstFloat(anchor.vertexUniforms), firstFloat(v), firstFloat(f), clean]))
+      .toEqual([[1, 2, 8, true], [1, 3, 8, true], [3, 4, 9, false]]);
+  } finally { core.dispose(); }
+});
+
+it('borrows a real Wasm reply and rebases its fragment reference before a nested drain grows memory', () => {
+  let memory!: WebAssembly.Memory;
+  const finishBorrow = vi.fn();
+  const { state: borrowed } = observeBatchDraws(() => setup(1, 1024 * 1024, 4096,
+    { alpha: true, depth: true }, undefined, finishBorrow), { memory: value => { memory = value; } });
+  const { core, host } = borrowed;
+  const rows: number[][] = [];
+  try {
+    const run = makeRunScene(borrowed);
+    finishBorrow.mockClear();
+    vi.mocked(host.draw).mockImplementationOnce(op => {
+      expect(op.vertexUniforms.buffer).toBe(memory.buffer);
+      rows.push([firstFloat(op.vertexUniforms), firstFloat(op.fragmentUniforms)]);
+      // Entering the core first converts the paused reply to owned bytes.
+      core.getError();
+      memory.grow(1);
+      run.fragment(9);
+      run.draw(3);
+      expect(core.getError()).toBe(GL.NO_ERROR);
+    }).mockImplementationOnce(op => {
+      expect(op.vertexUniforms.buffer).toBe(memory.buffer);
+      rows.push([firstFloat(op.vertexUniforms), firstFloat(op.fragmentUniforms)]);
+    }).mockImplementationOnce(op => {
+      expect(op.vertexUniforms.buffer).not.toBe(memory.buffer);
+      rows.push([firstFloat(op.vertexUniforms), firstFloat(op.fragmentUniforms)]);
+    });
+    run.fragment(8);
+    run.draw(1); run.draw(2);
+    expect(core.getError()).toBe(GL.NO_ERROR);
+    expect(rows).toEqual([[1, 8], [3, 9], [2, 8]]);
+    expect(finishBorrow).toHaveBeenCalledTimes(2);
+  } finally { core.dispose(); }
+});
+
+it('preserves a borrowed reply when another context selects the shared Wasm instance', () => {
+  let memory!: WebAssembly.Memory;
+  const prepared = prepareRustDrawingCores(module);
+  const prototype = WebAssembly.Instance.prototype;
+  const getExports = Object.getOwnPropertyDescriptor(prototype, 'exports')!.get!;
+  const spy = vi.spyOn(prototype, 'exports', 'get').mockImplementationOnce(function (this: WebAssembly.Instance) {
+    const raw: WebAssembly.Exports = getExports.call(this);
+    memory = raw.memory as WebAssembly.Memory;
+    return raw;
+  });
+  const state = setup(1, 1024 * 1024, 4096, { alpha: true, depth: true }, prepared, () => {});
+  spy.mockRestore();
+  const other = setup(2, 1024 * 1024, 4096, { alpha: true, depth: true }, prepared);
+  const { core, host } = state;
+  try {
+    const run = makeRunScene(state);
+    const seen: number[] = [];
+    vi.mocked(host.draw).mockImplementation(op => {
+      if (!seen.length) {
+        expect(op.fragmentUniforms.buffer).toBe(memory.buffer);
+        // A capability query jumps straight to an ABI export without draining.
+        other.core.invoke('supportsDebugShaders', []);
+        memory.grow(1);
+      }
+      expect(op.fragmentUniforms.buffer).not.toBe(memory.buffer);
+      seen.push(firstFloat(op.vertexUniforms), firstFloat(op.fragmentUniforms));
+    });
+    run.fragment(8);
+    run.draw(1); run.fragment(9); run.draw(2);
+    expect(core.getError()).toBe(GL.NO_ERROR);
+    expect(seen).toEqual([1, 8, 2, 9]);
+  } finally {
+    core.dispose();
+    other.core.dispose();
+  }
+});
+
+it('keeps the latest accepted exact-repeat uniforms when a following range hook declines', ({ skip }) => {
+  if (!rangeCapable()) skip();
+  const { state, batches } = observeBatchDraws(() => setup(), { ranges: true });
+  const { core, host, draws } = state;
+  try {
+    const run = makeRunScene(state);
+    core.bufferData(GL.ARRAY_BUFFER, new Uint8Array(8 * 16), GL.STATIC_DRAW);
+    host.drawRepeatUniforms = vi.fn(() => true);
+    host.drawRangeRepeat = vi.fn(() => false);
+    run.fragment(8);
+    run.draw(1);
+    run.fragment(9);
+    run.draw(2);
+    core.drawArrays!(GL.TRIANGLES, 1, 3);
+    expect(core.getError()).toBe(GL.NO_ERROR);
+    expect(batches.at(-1)!.kinds).toEqual([1, 1, 7]);
+    expect(host.drawRepeatUniforms).toHaveBeenCalledOnce();
+    expect(host.drawRangeRepeat).toHaveBeenCalledExactlyOnceWith(draws[0], 1, 3, undefined);
+    expect(draws.map(op => [op.first, firstFloat(op.vertexUniforms), firstFloat(op.fragmentUniforms)]))
+      .toEqual([[0, 1, 8], [1, 2, 9]]);
   } finally { core.dispose(); }
 });

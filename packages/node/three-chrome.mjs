@@ -58,8 +58,13 @@ export async function runChromeThree(page, origin, version, scene, core, mode, s
       return pixels.toBase64();
     };
     const receipt = await sampleThree(gl, renderer, work, warmup, samples, audit,
-      () => hooks ? { ...hooks.stats, auditSlot0: window.uniformBindAudit.slot0,
-        auditSlot3: window.uniformBindAudit.slot3, ...window.webGpuIpc } : {}, finish, { pacing, pace, capture, paceAuditFrame: explicit });
+      () => {
+          if (!hooks) return {};
+          const batch = hooks.rustCommandBatchStats?.();
+          return { ...hooks.stats, batchDrains: batch?.batches ?? 0, batchInputBytes: batch?.inputBytes ?? 0,
+            batchOutputBytes: batch?.outputBytes ?? 0, auditSlot0: window.uniformBindAudit.slot0,
+            auditSlot3: window.uniformBindAudit.slot3, ...window.webGpuIpc };
+        }, finish, { pacing, pace, capture, paceAuditFrame: explicit });
     const debug = gl.getExtension('WEBGL_debug_renderer_info');
     return { ...receipt, selectedCore: hooks?.core ?? 'native', readyMs, glError: gl.getError(),
       adapter: hooks?.environment.adapter ?? gl.getParameter(debug?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER),

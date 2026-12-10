@@ -1992,6 +1992,13 @@ export class BrowserHost implements SemanticHost {
     if (pending.count === pending.capacity) this.flushDrawRun('capacity');
   }
 
+  finishBorrowedDraws(): void {
+    // Pass and pending-run anchors can hold a draw's Wasm-backed uniform
+    // views. Seed descriptors and all staged uniform bytes are already owned.
+    if (this.lastPassDraw) this.lastPassDraw.anchor = null;
+    if (this.pendingRun) delete this.pendingRun.anchor;
+  }
+
   drawRepeatUniforms(anchor: DrawOperation, vertex: Uint8Array, fragment: Uint8Array,
     fragmentUnchanged: boolean, surfaceObserved = false): boolean {
     if (this.disposed || this.deviceLost || !anchor.target.isDefault ||
@@ -2021,7 +2028,7 @@ export class BrowserHost implements SemanticHost {
             anchor.program.buildVertexRunVariant && this.allowsFragmentDrawRuns(anchor.program))))) return false;
     }
     // Live bytes cannot survive a potentially reentrant resize observation.
-    if (this.sizeObserver) {
+    if (this.sizeObserver && !(surfaceObserved && this.batchReplayDepth)) {
       if (this.observingCanvasSize || this.batchReplayDepth || this.replayingBeforeResize) return false;
       if (!surfaceObserved) {
         const token = this.canvasSizeToken;

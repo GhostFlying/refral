@@ -36,7 +36,8 @@ test('Rust command buffer preserves draw snapshots and synchronous query order',
       const right = new Uint8Array(4);
       gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, left);
       gl.readPixels(3, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, right);
-      for (let index = 0; index < 3_000; index++) gl.uniform4f(color, 0, 0, index % 2, 1);
+      // 48-byte scalar records cross the negotiated 512 KiB slab once.
+      for (let index = 0; index < 11_000; index++) gl.uniform4f(color, 0, 0, index % 2, 1);
       const overflowBatches = hooks.rustCommandBatchStats()!.batches;
       const lastUniform = [...gl.getUniform(program, color!) as Float32Array];
       gl.drawArrays(gl.TRIANGLES, 0, 6);

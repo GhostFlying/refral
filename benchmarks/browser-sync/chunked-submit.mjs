@@ -1,4 +1,4 @@
-// Run under tools/native-gpu-lock.py from the Task 194 worktree.
+// Run under tools/native-gpu-lock.py from the task worktree.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -9,10 +9,11 @@ import { aquariumRenderAssets, cubemapRenderAssets, hash } from '../../packages/
 
 const [mode, output, baseArg, ...rest] = process.argv.slice(2);
 const sweep = mode === 'sweep';
-assert(output && (sweep ? !baseArg : mode === 'campaign' && baseArg) && !rest.length,
-  'Usage: chunked-submit.mjs sweep OUT | campaign OUT BASE');
+const wasmReply = mode === 'wasm-reply';
+assert(output && (sweep ? !baseArg : (mode === 'campaign' || wasmReply) && baseArg) && !rest.length,
+  'Usage: chunked-submit.mjs sweep OUT | (campaign|wasm-reply) OUT BASE');
 const task = process.cwd(), base = baseArg && resolve(baseArg), out = resolve(output);
-const baseRef = '471bef4', chromeVersion = '158.0.8127.108';
+const baseRef = wasmReply ? '852cada' : '471bef4', chromeVersion = '158.0.8127.108';
 const read = path => JSON.parse(readFileSync(path, 'utf8'));
 const save = (name, data) => writeFileSync(resolve(out, name + '.json'), JSON.stringify(data, null, 2) + '\n');
 const run = (file, args) => execFileSync(file, args, { encoding: 'utf8' }).trim();
@@ -30,16 +31,28 @@ const lanes = sweep ? paces.flatMap(pacing => cores.flatMap(core => thresholds.m
   ...browserLanes('base'), ...browserLanes('task'),
   ...paces.map(pacing => ({ name: `webgl-${pacing}`, core: 'webgl', pacing })),
   { name: 'dawn-unpaced', core: 'dawn', pacing: 'unpaced' },
+  ...(wasmReply ? [{ name: 'dawn-raf', core: 'dawn', pacing: 'raf' }] : []),
 ];
+const sceneLanes = scene => wasmReply && scene === 'interactive-cubes'
+  ? [...lanes, ...['base', 'task'].flatMap(build => paces.map(pacing => ({
+    name: `${build}-rust-${pacing}-two-stage`, build, core: 'rust', pacing, policy: 'auto-two-stage',
+  })))] : lanes;
 const runtimeDiff = execFileSync('git', ['diff', 'HEAD', '--', 'packages', 'crates', 'native', ':!*.test.ts']);
 const files = ['artifacts/compiler/compiler.mjs', 'artifacts/compiler/compiler.wasm',
   'artifacts/core-wasm/refral_core.wasm', 'artifacts/node-dawn/refral.node', 'artifacts/node-dawn/refral-node.mjs'];
 const fingerprints = dir => Object.fromEntries(files.map(file => [file, hash(readFileSync(resolve(dir, file)))]));
 const taskHashes = fingerprints(task);
+let baseArtifacts;
 if (base) {
   assert(head(base).startsWith(baseRef));
   assert.equal(run('git', ['-C', base, 'status', '--porcelain']), '');
-  assert.deepEqual(fingerprints(base), taskHashes);
+  const baseHashes = fingerprints(base);
+  if (wasmReply) {
+    const wasm = 'artifacts/core-wasm/refral_core.wasm';
+    assert.notEqual(baseHashes[wasm], taskHashes[wasm]);
+    assert.deepEqual({ ...baseHashes, [wasm]: taskHashes[wasm] }, taskHashes);
+    baseArtifacts = baseHashes;
+  } else assert.deepEqual(baseHashes, taskHashes);
 }
 const cpu = run('sysctl', ['-n', 'machdep.cpu.brand_string']);
 assert.equal(cpu, 'Apple M6');
@@ -48,7 +61,8 @@ assert(!existsSync(resolve(out, 'environment.json')), 'Use a fresh output direct
 mkdirSync(out, { recursive: true });
 const chromium = process.env.CHROMIUM_SRC ?? resolve(process.env.HOME, 'WORKSPACE/chromium/src');
 save('environment', { startedAt: new Date().toISOString(), mode, base: base && head(base), head: head(task),
-  runtimeDiffSha256: hash(runtimeDiff), artifacts: taskHashes, scenarios: scenes, lanes, warmup, samples, rounds,
+  runtimeDiffSha256: hash(runtimeDiff), artifacts: taskHashes, baseArtifacts, scenarios: scenes,
+  lanes, extraInteractiveCubesLanes: sceneLanes('interactive-cubes').slice(lanes.length), warmup, samples, rounds,
   cpu, os: run('sw_vers', []), node: process.version, v8: process.versions.v8, rust: run('rustc', ['-Vv']),
   chromeVersion, chromeSha256: hash(readFileSync('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')),
   chromium: Object.fromEntries(['.', 'third_party/dawn', 'third_party/angle'].map(path => [path, head(resolve(chromium, path))])) });
@@ -60,22 +74,23 @@ for (const key of ['REFRAL_BROWSER_CHUNK_DRAWS', 'REFRAL_BROWSER_PACING', 'REFRA
 env.REFRAL_BROWSER_RUN_POLICY = 'auto';
 const clocks = ['cpu', 'completed'];
 function cell(scene, lane, phase, name) {
-  const { core, pacing, build, chunkDraws } = lane;
+  const { core, pacing, build, chunkDraws, policy = 'auto' } = lane;
   const browser = core !== 'dawn';
   const stem = resolve(out, name);
   const count = phase === 'audit' ? 0 : samples;
   const runner = resolve(task, browser ? 'packages/node/chrome-cell.mjs' : 'packages/node/node-cell.mjs');
   const args = [runner, scene, routes[core], ...(!browser ? ['auto'] : []),
-    phase, stem, String(warmup), String(count), ...(browser ? [`--pacing=${pacing}`] : [])];
+    phase, stem, String(warmup), String(count), ...(browser ? [`--pacing=${pacing}`] : pacing === 'raf' ? ['--node-timer'] : [])];
   execFileSync(process.execPath, args, { cwd: build === 'base' ? base : task, stdio: 'inherit',
-    env: chunkDraws === undefined ? env : { ...env, REFRAL_BROWSER_CHUNK_DRAWS: chunkDraws } });
+    env: { ...env, REFRAL_BROWSER_RUN_POLICY: policy,
+      ...(chunkDraws === undefined ? {} : { REFRAL_BROWSER_CHUNK_DRAWS: chunkDraws }) } });
   const row = read(stem + '.json');
   assert.equal(row.scene, scene);
   assert.equal(row.glError, 0);
   assert.equal(row.startupGlError ?? 0, 0);
   assert.deepEqual(row.errors, []);
   assert.equal(row.pacing, pacing);
-  assert.equal(row.runPolicy ?? row.policy, 'auto');
+  assert.equal(row.runPolicy ?? row.policy, policy);
   assert.equal(row.allowImplicitGradientDrawRuns, false);
   if (browser) {
     assert.equal(row.version, chromeVersion);
@@ -98,12 +113,14 @@ function cell(scene, lane, phase, name) {
 const auditKeys = ['draws', 'physicalDraws', 'ordinaryDraws', 'submits', 'chunkSubmits', 'submit', 'beginRenderPass',
   'createTexture', 'createView', 'createCubeView', 'swapchainView', 'createBindGroup', 'createStorageBindGroup',
   'writeBuffer', 'setViewport', 'setScissorRect', 'setBlendConstant', 'draw', 'drawIndexed', 'clearLoadColor',
-  'clearLoadDepth', 'clearLoadStencil', 'onSubmittedWorkDone', 'auditSlot0', 'auditSlot3'];
-const ipc = {}, pixels = [];
+  'clearLoadDepth', 'clearLoadStencil', 'onSubmittedWorkDone', 'auditSlot0', 'auditSlot3', 'batchDrains', 'batchInputBytes',
+  'batchOutputBytes', 'twoStageRows'];
+const ipc = {}, pixels = [], nativePixels = [];
 if (!sweep) for (const scene of scenes) {
-  const rows = Object.fromEntries(lanes.map(lane => [lane.name, cell(scene, lane, 'audit', `pixels/${scene}-${lane.name}`)]));
+  const active = sceneLanes(scene);
+  const rows = Object.fromEntries(active.map(lane => [lane.name, cell(scene, lane, 'audit', `pixels/${scene}-${lane.name}`)]));
   const intervals = { warmup: ['beforeWarmup', 'afterWarmup'], flush: ['before', 'afterFlush'], fence: ['before', 'afterFence'] };
-  ipc[scene] = Object.fromEntries(lanes.filter(lane => cores.includes(lane.core)).map(({ name }) => [name,
+  ipc[scene] = Object.fromEntries(active.filter(lane => cores.includes(lane.core)).map(({ name }) => [name,
     Object.fromEntries(Object.entries(intervals).map(([interval, [from, to]]) => [interval,
       Object.fromEntries(auditKeys.map(key => [key, (rows[name][to][key] ?? 0) - (rows[name][from][key] ?? 0)]))]))]));
   if (scene === 'cubemap') for (const row of Object.values(rows)) {
@@ -131,21 +148,35 @@ if (!sweep) for (const scene of scenes) {
     for (const key of ['revision', 'html', 'auditWork', 'ranges', 'views', 'setters', 'tick', 'randomState'])
       assert.deepEqual(a[key], b[key], key);
     assert.equal(bCalls.draws, frozen.externalDraws[scene] ?? b.auditWork[1]);
-    assert.equal(aCalls.physicalDraws, bCalls.physicalDraws);
-    assert(scene === 'aquarium-20k' ? bCalls.chunkSubmits > 0 : bCalls.chunkSubmits === 0);
-    assert.equal(bCalls.submits - aCalls.submits, bCalls.chunkSubmits);
-    assert.equal(bCalls.submit - aCalls.submit, bCalls.chunkSubmits);
-    assert.equal(bCalls.swapchainView, aCalls.swapchainView);
-    // Retirement behavior can vary with how many transient buffers a frame
-    // uses, but splitting must not increase fence calls.
-    assert(bCalls.onSubmittedWorkDone <= aCalls.onSubmittedWorkDone);
+    if (!wasmReply) {
+      assert.equal(aCalls.physicalDraws, bCalls.physicalDraws);
+      assert(scene === 'aquarium-20k' ? bCalls.chunkSubmits > 0 : bCalls.chunkSubmits === 0);
+      assert.equal(bCalls.submits - aCalls.submits, bCalls.chunkSubmits);
+      assert.equal(bCalls.submit - aCalls.submit, bCalls.chunkSubmits);
+      assert.equal(bCalls.swapchainView, aCalls.swapchainView);
+      // Retirement behavior can vary with how many transient buffers a frame
+      // uses, but splitting must not increase fence calls.
+      assert(bCalls.onSubmittedWorkDone <= aCalls.onSubmittedWorkDone);
+    }
     for (const kind of kinds) pixels.push({ scene, baseLane, taskLane, kind,
       ...compare(image(baseLane, kind), image(taskLane, kind)) });
   }
   for (const [a, b] of [['task-js-unpaced', 'task-rust-unpaced'],
-    ['task-js-unpaced', 'dawn-unpaced'], ['task-rust-unpaced', 'dawn-unpaced']]) {
+    ['task-js-unpaced', 'dawn-unpaced'], ['task-rust-unpaced', 'dawn-unpaced'],
+    ...(wasmReply ? [['task-js-raf', 'task-rust-raf'], ['task-js-raf', 'dawn-raf'], ['task-rust-raf', 'dawn-raf']] : []),
+    ...(wasmReply && scene === 'interactive-cubes' ? paces.flatMap(pace => [
+      [`base-rust-${pace}-two-stage`, `task-rust-${pace}-two-stage`],
+      [`task-rust-${pace}`, `task-rust-${pace}-two-stage`],
+    ]) : [])]) {
     for (const kind of kinds) pixels.push({ scene, baseLane: a, taskLane: b, kind,
       ...compare(image(a, kind), image(b, kind)) });
+  }
+  if (wasmReply) {
+    for (const pace of paces) for (const kind of kinds) {
+      nativePixels.push({ scene, pace, kind,
+        ...compare(image(`webgl-${pace}`, kind), image(`task-rust-${pace}`, kind)) });
+    }
+    save('native-webgl-pixel-comparison', nativePixels);
   }
   save('ipc-audit', ipc);
   save('pixel-comparison', pixels);
@@ -170,7 +201,7 @@ const rows = {};
 for (let round = 0; round < rounds; round++) {
   for (const [index, scene] of scenes.entries()) {
     const group = rows[scene] ??= {};
-    const order = sweep && round % 2 ? lanes.toReversed() : lanes;
+    const order = sweep && round % 2 ? lanes.toReversed() : sceneLanes(scene);
     for (let i = 0; i < order.length; i++) {
       const lane = order[(i + round + index) % order.length];
       (group[lane.name] ??= []).push(cell(scene, lane, 'measure', `frames/${round + 1}-${scene}-${lane.name}`));
@@ -191,3 +222,10 @@ if (!sweep) save('ratios', Object.fromEntries(scenes.map(scene => [scene, Object
     const group = timing[scene], before = group[`base-${core}-${pacing}`], after = group[name];
     return [name, Object.fromEntries(clocks.map(clock => [clock, after[clock].map((ms, i) => ms / before[clock][i])]))];
   }))])));
+
+if (wasmReply) save('wasm-js-ratios', Object.fromEntries(scenes.map(scene => [scene, Object.fromEntries(
+  ['base', 'task'].flatMap(build => paces.map(pacing => {
+    const group = timing[scene], js = group[`${build}-js-${pacing}`], wasm = group[`${build}-rust-${pacing}`];
+    return [`${build}-${pacing}`, Object.fromEntries(clocks.map(clock =>
+      [clock, wasm[clock].map((ms, i) => ms / js[clock][i])]))];
+  })))])));

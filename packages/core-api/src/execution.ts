@@ -248,6 +248,10 @@ export interface SemanticHost {
    * Undefined vertex bytes mean the preceding draw's V is still current. Consume supplied bytes
    * synchronously. False leaves the draw unissued, so the caller can submit a full operation. */
   drawRangeRepeat?(anchor: DrawOperation, first: number, count: number, vertex?: Uint8Array, surfaceObserved?: boolean): boolean;
+  /** Opt into synchronous borrowed draw bytes. Called at replay exit to drop
+   * retained draw anchors, including on failure. Each callback must consume
+   * its views before any code that can reenter the core. Staged bytes must be owned. */
+  finishBorrowedDraws?(): void;
   /** Close deferred execution before a mutation without a resource publication callback. */
   orderedDrawBarrier?(): void;
   /** Drop unencoded draws and suppress pending optional work on a lost context. */

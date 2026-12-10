@@ -3,12 +3,13 @@ use refral_core::{PlannedDraw, ResourceOperation, UniformInput, UniformSetter, U
 use UniformSetter::*;
 use UniformWidth::*;
 
-const INPUT_BYTES: usize = 128 * 1024;
+const INPUT_BYTES: usize = 512 * 1024;
 const INVALID_BATCH: u32 = u32::MAX;
 const DRAW_RUN: u32 = 6;
 const VALIDATED_DRAW_RUNS: u32 = 1 << 4;
 const RANGE_REPEAT: u32 = 7;
 const VALIDATED_RANGE_REPEATS: u32 = 1 << 5;
+const LOCAL_FIXED_FLOAT_LISTS: u32 = 1 << 6;
 const REFERENCE_MASK: u32 =
     RASTER_REFERENCE | GEOMETRY_REFERENCE | TEXTURE_REFERENCE | COMPACT_FRAGMENT_UNIFORMS;
 const MAX_RUN_ROWS: u32 = 4096;
@@ -20,6 +21,10 @@ const DRAW_ELEMENTS: u32 = 22;
 const FIRST_NUMERIC: u32 = 23;
 const UNIFORM_1F: u32 = 29;
 const UNIFORM_1F_LOCAL: u32 = 64;
+const UNIFORM_3FV_LOCAL: u32 = 65;
+const UNIFORM_4FV_LOCAL: u32 = 66;
+const UNIFORM_MATRIX_3FV_LOCAL: u32 = 67;
+const UNIFORM_MATRIX_4FV_LOCAL: u32 = 68;
 const UNIFORM_3FV: u32 = 10;
 const FIRST_STATE: u32 = 30;
 const STATE_BINDS: [(&str, ObjectKind); 2] = [
@@ -129,6 +134,17 @@ impl<'a> Input<'a> {
         Some(object(payload, kind))
     }
 
+    fn local_uniform(&mut self, core: &BufferCore) -> Option<Option<ObjectHandle>> {
+        let slot = self.u32()?;
+        let generation = self.u32()?;
+        Some((slot != 0 || generation != 0).then(|| ObjectHandle {
+            kind: ObjectKind::UniformLocation,
+            context_id: core.context_id(),
+            slot,
+            generation,
+        }))
+    }
+
     fn handle(&mut self, kind: ObjectKind) -> Option<Argument> {
         Some(self.object(kind)?.map_or(Argument::Null, Argument::Handle))
     }
@@ -153,7 +169,7 @@ pub extern "C" fn rf_batch_protocol_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn rf_batch_optional_capabilities() -> u32 {
-    VALIDATED_DRAW_RUNS | VALIDATED_RANGE_REPEATS
+    VALIDATED_DRAW_RUNS | VALIDATED_RANGE_REPEATS | LOCAL_FIXED_FLOAT_LISTS
 }
 
 #[no_mangle]
@@ -278,7 +294,10 @@ fn run(length: u32, width: u32, height: u32, supported: u32, state_opcodes: bool
                 }
                 continue;
             }
-            if opcode <= 18 || matches!(opcode, UNIFORM_1F | UNIFORM_1F_LOCAL) {
+            if opcode <= 18
+                || matches!(opcode, UNIFORM_1F | UNIFORM_1F_LOCAL)
+                || state_opcodes && (UNIFORM_3FV_LOCAL..=UNIFORM_MATRIX_4FV_LOCAL).contains(&opcode)
+            {
                 let errors = core.error_revision();
                 if uniform(core, &mut input, opcode).is_none() {
                     return INVALID_BATCH;
@@ -319,21 +338,27 @@ fn run(length: u32, width: u32, height: u32, supported: u32, state_opcodes: bool
 
 fn uniform(core: &mut BufferCore, input: &mut Input<'_>, opcode: u32) -> Option<()> {
     if opcode == UNIFORM_1F_LOCAL {
-        let slot = input.u32()?;
-        let generation = input.u32()?;
+        let location = input.local_uniform(core)?;
         let value = f32::from_bits(input.u32()?);
-        let location = (slot != 0 || generation != 0).then(|| ObjectHandle {
-            kind: ObjectKind::UniformLocation,
-            context_id: core.context_id(),
-            slot,
-            generation,
-        });
         core.set_uniform_typed(
             location,
             Float(One),
             false,
             UniformInput::Scalar([value.into(), 0.0, 0.0, 0.0]),
         );
+        return Some(());
+    }
+    let fixed_list = match opcode {
+        UNIFORM_3FV_LOCAL => Some((FloatList(Three), 3)),
+        UNIFORM_4FV_LOCAL => Some((FloatList(Four), 4)),
+        UNIFORM_MATRIX_3FV_LOCAL => Some((Matrix3, 9)),
+        UNIFORM_MATRIX_4FV_LOCAL => Some((Matrix4, 16)),
+        _ => None,
+    };
+    if let Some((setter, count)) = fixed_list {
+        let location = input.local_uniform(core)?;
+        let (words, _) = input.take(count * 4)?.as_chunks::<4>();
+        core.set_uniform_typed(location, setter, false, UniformInput::ListWords(words));
         return Some(());
     }
     if opcode == UNIFORM_1F {
@@ -938,6 +963,35 @@ mod tests {
         assert_eq!(&output[output.len() - 16..], &[3; 16]);
         assert!(run.reset);
         assert!(run.head.is_none() && run.open.is_none());
+    }
+
+    #[test]
+    fn local_fixed_lists_use_exact_framing_and_validate_generation() {
+        let mut core = BufferCore::new(18, 1024).unwrap();
+        for (opcode, width) in [
+            (UNIFORM_3FV_LOCAL, 3),
+            (UNIFORM_4FV_LOCAL, 4),
+            (UNIFORM_MATRIX_3FV_LOCAL, 9),
+            (UNIFORM_MATRIX_4FV_LOCAL, 16),
+        ] {
+            let mut payload = vec![0; 8 + width * 4];
+            for size in 0..payload.len() {
+                assert_eq!(
+                    uniform(&mut core, &mut Input(&payload[..size]), opcode),
+                    None
+                );
+            }
+            payload.extend_from_slice(&DRAW_ARRAYS.to_le_bytes());
+            let mut input = Input(&payload);
+            assert_eq!(uniform(&mut core, &mut input, opcode), Some(()));
+            assert_eq!(input.u32(), Some(DRAW_ARRAYS));
+            assert_eq!(core.get_error(), 0);
+            // A non-null handle with no matching slot or generation is rejected.
+            payload[0] = 1;
+            payload[4] = 1;
+            assert_eq!(uniform(&mut core, &mut Input(&payload), opcode), Some(()));
+            assert_eq!(core.get_error(), refral_core::INVALID_OPERATION);
+        }
     }
 
     #[test]

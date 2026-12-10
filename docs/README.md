@@ -51,6 +51,7 @@ Current direction is parallel JS/TypeScript and Rust/Wasm semantic cores sharing
 | [Browser unpaced throughput control](tasks/192-browser-unpaced-throughput.md) | Eight-scene Apple M6 comparison of rAF pacing, unpaced Chrome, and native Node controls |
 | [Storage-backed first instance and fast repeat staging](tasks/193-first-instance-and-vf-fastpath.md) | Three-backend Metal pixel gate, per-turn DOM discard check and paired pacing and policy measurements |
 | [Browser mid-frame chunked submission](tasks/194-browser-chunked-submit.md) | Apple M6 threshold sweep, default-buffer continuity, and paired eight-scene timing and call audit |
+| [Browser Wasm direct reply decoding](tasks/195-wasm-direct-reply-decoding.md) | Borrowed batch replies, ordinary repeat dispatch, and ABI7-compatible fixed uniform records |
 
 ADR 003 records the current [parallel-core direction](adr/003-parallel-cores.md). ADR 001 records the earlier [small-core experiment and initial JS implementation choice](adr/001-runtime-core.md). ADR 002 documents the [ANGLE Wasm compiler](adr/002-compiler.md).
 

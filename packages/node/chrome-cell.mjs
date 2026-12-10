@@ -46,7 +46,7 @@ try {
       createTexture: 0, createView: 0, createCubeView: 0, swapchainView: 0, createBindGroup: 0,
       createStorageBindGroup: 0, writeBuffer: 0, submit: 0, beginRenderPass: 0, setViewport: 0, setScissorRect: 0,
       setBlendConstant: 0, draw: 0, drawIndexed: 0, clearLoadColor: 0, clearLoadDepth: 0,
-      clearLoadStencil: 0, onSubmittedWorkDone: 0,
+      clearLoadStencil: 0, onSubmittedWorkDone: 0, copyTextureToTexture: 0,
     };
     function wrap(prototype, method, audit) {
       const original = prototype[method];
@@ -87,6 +87,7 @@ try {
       if (slot === 3) counts.slot3++;
     });
     count(GPUDevice.prototype, 'createTexture');
+    count(GPUCommandEncoder.prototype, 'copyTextureToTexture');
     count(GPUQueue.prototype, 'writeBuffer', 'submit', 'onSubmittedWorkDone');
     count(GPURenderPassEncoder.prototype, 'setViewport', 'setScissorRect', 'setBlendConstant', 'draw', 'drawIndexed');
   });

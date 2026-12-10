@@ -412,10 +412,10 @@ struct Image {
   size_t bytes = 0;
   bool initialized = false;
   View attachment_view;
+  uint32_t layer = 0, level = 0;
 };
-// The shared resource protocol owns each image independently. A canonical
-// image is a one-layer, one-level allocation, even when its logical key is a
-// cube face or a nonzero mip. Only sampled chains have physical layers/mips.
+// The resource protocol owns each image independently. Complete level-zero
+// renderable cubes can share a physical backing without sharing FBO state.
 struct Target {
   Image* color = nullptr;
   Image* auxiliary = nullptr;
@@ -533,7 +533,11 @@ struct Host::State {
   std::map<ImageKey, Image> images;
   std::map<RenderbufferKey, Image> renderbuffers;
   std::unordered_map<Image*, Target> offscreen_targets;
-  std::map<ImageStorageKey, ImageChain> image_chains;
+  // Keep a direct level-zero cube alongside a separately sampled mip chain.
+  std::map<std::pair<ImageStorageKey, bool>, ImageChain> image_chains;
+  // Promoted cubes have one Dawn ref per face and one for the sampled chain.
+  // Only the last owner sends the allocation through fenced retirement.
+  std::unordered_map<WGPUTexture, uint32_t> cube_owners;
   std::map<SamplerKey, Sampler> samplers;
   std::unordered_map<WGPUTexture, View> views_2d, views_cube;
   std::list<SampledGroup> sampled_groups;
@@ -757,12 +761,19 @@ struct Host::State {
     retiring_views.push_back(std::move(view));
     if (audit) stats.retired_views = outstanding_views + retiring_views.size();
   }
-  void RetireTexture(Texture texture, size_t bytes) {
-    if (!texture) return;
-    const auto key = texture.get();
+  void ForgetSampledTexture(WGPUTexture key) {
     if (auto view = views_2d.extract(key)) RetireView(std::move(view.mapped()));
     if (auto view = views_cube.extract(key)) RetireView(std::move(view.mapped()));
     DropSampledTexture(key);
+  }
+  void RetireTexture(Texture texture, size_t bytes) {
+    if (!texture) return;
+    const auto key = texture.get();
+    if (auto owner = cube_owners.find(key); owner != cube_owners.end()) {
+      if (--owner->second) return;
+      cube_owners.erase(owner);
+    }
+    ForgetSampledTexture(key);
     retiring_textures.push_back(std::move(texture));
     retiring_texture_bytes += bytes;
     if (audit) {
@@ -970,7 +981,8 @@ struct Host::State {
     if (!image.attachment_view) {
       auto d = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
       d.dimension = WGPUTextureViewDimension_2D;
-      d.baseArrayLayer = d.baseMipLevel = 0;
+      d.baseArrayLayer = image.layer;
+      d.baseMipLevel = image.level;
       d.arrayLayerCount = d.mipLevelCount = 1;
       image.attachment_view.reset(
           gpu.procs().textureCreateView(image.texture.get(), &d));
@@ -1120,8 +1132,7 @@ struct Host::State {
     return View(gpu.procs().textureCreateView(texture, &d));
   }
   void UploadTexture(Image& image, RfBytes rgba, uint32_t w,
-                     uint32_t h, uint32_t x = 0, uint32_t y = 0,
-                     uint32_t layer = 0) {
+                     uint32_t h, uint32_t x = 0, uint32_t y = 0) {
     if (!w || !h) return;
     const size_t row = size_t(w) * TexelBytes(image.format);
     if (!rgba.data || rgba.len != row * h)
@@ -1145,7 +1156,8 @@ struct Host::State {
     source.layout.rowsPerImage = h;
     auto dest = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
     dest.texture = image.texture.get();
-    dest.origin = {x, y, layer};
+    dest.mipLevel = image.level;
+    dest.origin = {x, y, image.layer};
     const WGPUExtent3D extent{w, h, 1};
     gpu.procs().commandEncoderCopyBufferToTexture(EncoderForWork(), &source,
                                                   &dest, &extent);
@@ -1154,12 +1166,17 @@ struct Host::State {
     RF_COUNT(copies, 1);
     RF_COUNT(texture_upload_bytes, rgba.len);
   }
-  void CopyImage(const Image& source, Image& dest, uint32_t level = 0,
-                 uint32_t layer = 0) {
+  void CopyImage(const Image& source, Image& dest) {
+    CopyImage(source, dest, dest.level, dest.layer);
+  }
+  void CopyImage(const Image& source, Image& dest, uint32_t level,
+                 uint32_t layer) {
     if (!source.width || !source.height) return;
     EndPass();
     auto from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
     from.texture = source.texture.get();
+    from.mipLevel = source.level;
+    from.origin = {0, 0, source.layer};
     auto to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
     to.texture = dest.texture.get();
     to.mipLevel = level;
@@ -1169,6 +1186,7 @@ struct Host::State {
                                                   &extent);
     dest.initialized = true;
     RF_COUNT(copies, 1);
+    RF_COUNT(texture_to_texture_copies, 1);
   }
   WGPURenderPipeline TexturePassPipeline(WGPUTextureFormat format, bool copy) {
     auto& pipelines = copy ? copy_pipelines : mip_pipelines;
@@ -1208,10 +1226,10 @@ struct Host::State {
                                                                  &desc)))
         .first->second.get();
   }
-  Pass TexturePass(const View& view, bool preserve, double alpha = 0.0) {
+  Pass TexturePass(WGPUTextureView view, bool preserve, double alpha = 0.0) {
     EndPass();
     auto color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-    color.view = view.get();
+    color.view = view;
     color.loadOp = preserve ? WGPULoadOp_Load : WGPULoadOp_Clear;
     color.storeOp = WGPUStoreOp_Store;
     color.clearValue.a = alpha;
@@ -1222,14 +1240,12 @@ struct Host::State {
     return Pass(gpu.procs().commandEncoderBeginRenderPass(EncoderForWork(),
                                                          &desc));
   }
-  void GenerateMip(const Image& source, Image& dest) {
+  void GenerateMip(Image& source, Image& dest) {
     auto pipeline = TexturePassPipeline(dest.format, false);
-    auto source_view = MakeView(source.texture.get());
-    auto dest_view = MakeView(dest.texture.get());
     auto entry = WGPU_BIND_GROUP_ENTRY_INIT;
-    entry.textureView = source_view.get();
+    entry.textureView = AttachmentView(source);
     auto group = MakeGroup(mip_group_layout.get(), {&entry, 1});
-    auto pass = TexturePass(dest_view, false);
+    auto pass = TexturePass(AttachmentView(dest), false);
     gpu.procs().renderPassEncoderSetPipeline(pass.get(), pipeline);
     gpu.procs().renderPassEncoderSetBindGroup(pass.get(), 0, group.get(), 0,
                                              nullptr);
@@ -1255,9 +1271,9 @@ struct Host::State {
       EnsureTarget(op.source);
       if (!current.color->initialized) BeginPass();
     }
-    auto dest_view = MakeView(dest.texture.get());
     const bool opaque = op.format == 0x1907 || op.format == 0x1909;
-    auto pass = TexturePass(dest_view, preserve, opaque ? 1.0 : 0.0);
+    auto pass = TexturePass(AttachmentView(dest), preserve && dest.initialized,
+                            opaque ? 1.0 : 0.0);
     if (intersects) {
       auto pipeline = TexturePassPipeline(dest.format, true);
       const int64_t x = op.x + left - op.source_x;
@@ -1292,11 +1308,14 @@ struct Host::State {
         ++it;
         continue;
       }
-      auto& image = it->second.image;
-      RetireTexture(std::move(image.texture), image.bytes);
+      DropChain(it->second, it->first.second);
       RF_COUNT(sampled_chain_evictions, 1);
       it = image_chains.erase(it);
     }
+  }
+  void DropChain(ImageChain& chain, bool direct) {
+    if (direct) ForgetSampledTexture(chain.image.texture.get());
+    RetireTexture(std::move(chain.image.texture), chain.image.bytes);
   }
   void InvalidateChainsFor(const ImageKey& previous) {
     for (auto& [key, chain] : image_chains) {
@@ -1305,9 +1324,16 @@ struct Host::State {
               chain.versions.end())
         continue;
       chain.dirty = true;
-      InvalidateSampledTexture(chain.image.texture.get());
+      if (!key.second) InvalidateSampledTexture(chain.image.texture.get());
       RF_COUNT(sampled_chain_invalidations, 1);
     }
+  }
+  void AdvanceImage(std::map<ImageKey, Image>::iterator existing,
+                    const ImageKey& version) {
+    // The image keeps its address, attachment view, and FBO lifetime.
+    auto image = images.extract(existing);
+    image.key() = version;
+    images.insert(std::move(image));
   }
   void DropImage(std::map<ImageKey, Image>::iterator it) {
     DropChainsFor(it->first);
@@ -1345,6 +1371,15 @@ struct Host::State {
         return RF_OK;
       }
       case RF_UPDATE_TEXTURE: {
+        auto existing = images.find(previous);
+        if (existing != images.end() && SameStorage(previous, version) &&
+            cube_owners.contains(existing->second.texture.get())) {
+          InvalidateChainsFor(previous);
+          UploadTexture(existing->second, op.data, op.width, op.height, op.x,
+                        op.y);
+          AdvanceImage(existing, version);
+          return RF_OK;
+        }
         const auto& parent = images.at(previous);
         auto image = MakeImage(parent.width, parent.height, parent.format);
         CopyImage(parent, image);
@@ -1353,7 +1388,7 @@ struct Host::State {
         return RF_OK;
       }
       case RF_GENERATE_TEXTURE_MIP: {
-        const auto& source = images.at(previous);
+        auto& source = images.at(previous);
         auto image =
             MakeImage(op.texture_width, op.texture_height, source.format);
         GenerateMip(source, image);
@@ -1361,6 +1396,14 @@ struct Host::State {
         return RF_OK;
       }
       case RF_COPY_TEXTURE: {
+        auto existing = images.find(previous);
+        if (existing != images.end() && SameStorage(previous, version) &&
+            cube_owners.contains(existing->second.texture.get())) {
+          InvalidateChainsFor(previous);
+          CopyFramebuffer(op, existing->second, true);
+          AdvanceImage(existing, version);
+          return RF_OK;
+        }
         const Image* parent =
             op.previous.texture.kind ? &images.at(previous) : nullptr;
         auto image = MakeImage(op.texture_width, op.texture_height,
@@ -1377,12 +1420,9 @@ struct Host::State {
             !SameStorage(previous, version))
           return RF_INVALID_ABI;
         InvalidateChainsFor(previous);
-        InvalidateSampledTexture(existing->second.texture.get());
-        // A node transfer preserves the Image's address, attachment view and
-        // current pass. A later sampled chain is encoded after this pass.
-        auto image = images.extract(existing);
-        image.key() = version;
-        images.insert(std::move(image));
+        if (!cube_owners.contains(existing->second.texture.get()))
+          InvalidateSampledTexture(existing->second.texture.get());
+        AdvanceImage(existing, version);
         RF_COUNT(offscreen_writes, 1);
         return RF_OK;
       }
@@ -1434,25 +1474,50 @@ struct Host::State {
       if (!black.texture) {
         black = MakeImage(1, 1, WGPUTextureFormat_RGBA8Unorm, sample.layers);
         constexpr std::array<uint8_t, 4> rgba{0, 0, 0, 255};
-        for (uint32_t layer = 0; layer < sample.layers; ++layer)
-          UploadTexture(black, {rgba.data(), rgba.size()}, 1, 1, 0, 0, layer);
+        for (uint32_t layer = 0; layer < sample.layers; ++layer) {
+          black.layer = layer;
+          UploadTexture(black, {rgba.data(), rgba.size()}, 1, 1);
+        }
+        black.layer = 0;
       }
       return black;
     }
     const auto& first_key = sample.images.front();
     const auto& first = images.at(first_key);
     if (sample.layers == 1 && sample.levels == 1) return first;
-    const auto key = StorageKey(first_key);
+    const bool direct = sample.layers == 6 && sample.levels == 1 &&
+                        first.width == first.height && first.width != 0 &&
+                        (first.format == WGPUTextureFormat_RGBA8Unorm ||
+                         first.format == WGPUTextureFormat_RGBA8UnormSrgb);
+    const auto key = std::pair(StorageKey(first_key), direct);
     const auto cached = image_chains.find(key);
     const auto copy = [&](Image& to, size_t i) {
       const auto level = uint32_t(i / sample.layers);
       const auto layer = uint32_t(i % sample.layers);
-      const auto& image = images.at(sample.images[i]);
+      auto& image = images.at(sample.images[i]);
       if (image.width != std::max(1u, first.width >> level) ||
           image.height != std::max(1u, first.height >> level) ||
           image.format != first.format)
         throw std::runtime_error("invalid native sampled texture dimensions");
+      if (image.texture.get() == to.texture.get() && image.layer == layer &&
+          image.level == level)
+        return;
       CopyImage(image, to, level, layer);
+      if (direct) {
+        const auto backing = to.texture.get();
+        auto owner = cube_owners.try_emplace(backing, 1).first;
+        gpu.procs().textureAddRef(backing);
+        ++owner->second;
+        if (image.attachment_view) {
+          RetireView(std::move(image.attachment_view));
+          RF_COUNT(attachment_view_evictions, 1);
+        }
+        RetireTexture(std::move(image.texture), image.bytes);
+        image.texture.reset(backing);
+        image.bytes = to.bytes;
+        image.layer = layer;
+        image.level = level;
+      }
     };
     if (cached != image_chains.end()) {
       auto& chain = cached->second;
@@ -1472,7 +1537,7 @@ struct Host::State {
         RF_COUNT(sampled_chain_refreshes, 1);
         return chain.image;
       }
-      RetireTexture(std::move(chain.image.texture), chain.image.bytes);
+      DropChain(chain, direct);
       image_chains.erase(cached);
       RF_COUNT(sampled_chain_evictions, 1);
     }
@@ -3166,7 +3231,8 @@ struct Host::State {
     auto source = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
     source.texture = current.color->texture.get();
     // The shared ANGLE WGSL renders GL y=0 into Dawn row zero.
-    source.origin = {r.x, r.y, 0};
+    source.mipLevel = current.color->level;
+    source.origin = {r.x, r.y, current.color->layer};
     auto dest = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
     dest.buffer = staging.get();
     dest.layout.bytesPerRow = pitch;

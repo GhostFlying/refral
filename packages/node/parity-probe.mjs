@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { getNodeTestingHooks, NodeCanvas, NodeImageData, prepareNodeContextFactory } from './index.mjs';
+import { exerciseDirectCubemap } from '../../tests/fixtures/direct-cubemap.ts';
 
 const output = resolve(process.argv[2] ?? 'artifacts/node-dawn/task-179/parity.json');
 const extensions = ['EXT_blend_minmax', 'EXT_depth_clamp', 'EXT_frag_depth', 'EXT_polygon_offset_clamp',
@@ -122,6 +123,18 @@ async function implicitGradientRuns() {
 
 try {
   result.phases.push(await implicitGradientRuns());
+  const cubeGl = new NodeCanvas(factory, 4, 4).getContext('webgl');
+  const cubeHooks = getNodeTestingHooks(cubeGl);
+  try {
+    const counts = exerciseDirectCubemap(cubeGl, () => cubeHooks.stats.texture_to_texture_copies);
+    cubeGl.finish();
+    assert.deepEqual(counts, { first: 6, warm: 0 });
+    assert.deepEqual(cubeHooks.errors, []);
+    assert.deepEqual(retired(cubeHooks.stats), [0, 0, 0]);
+    result.phases.push({ name: 'direct cubemap face slices', ...counts, pass: true });
+  } finally {
+    await cubeHooks.dispose();
+  }
   // Check the signed addon callbacks separately from the public WebGL
   // receiver and value-list conversions.
   const raw = addon.create({ width: 1, height: 1, alpha: true, depth: false, stencil: false,

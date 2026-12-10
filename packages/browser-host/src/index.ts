@@ -157,13 +157,36 @@ interface RetainedSurface {
 }
 
 
+interface TextureSlice {
+  texture: GPUTexture;
+  layer: number;
+  mipLevel: number;
+}
+
+function textureSlice(texture: GPUTexture, layer = 0, mipLevel = 0): TextureSlice {
+  return { texture, layer, mipLevel };
+}
+
+function copySlice({ texture, layer, mipLevel }: TextureSlice, x = 0, y = 0): GPUTexelCopyTextureInfo {
+  return { texture, mipLevel, origin: { x, y, z: layer } };
+}
+
 interface Target {
   presentationGroup?: GPUBindGroup;
-  color: GPUTexture;
-  depth: GPUTexture | null;
+  color: TextureSlice;
+  depth: TextureSlice | null;
   width: number;
   height: number;
   opaque: boolean;
+}
+
+interface SampledImage {
+  texture: GPUTexture;
+  layers: 1 | 6;
+  imagesRef: readonly TextureStorage[];
+  sources: TextureStorage[];
+  versions: (TextureVersion | null | undefined)[];
+  writeEpoch: number;
 }
 
 interface PreparedVertexLayout {
@@ -482,7 +505,7 @@ function stencilFace(face: StencilFaceState): GPUStencilFaceState {
 }
 
 function targetHasStencil(target: Target): boolean {
-  return target.depth?.format === 'stencil8' || target.depth?.format === 'depth24plus-stencil8';
+  return target.depth?.texture.format === 'stencil8' || target.depth?.texture.format === 'depth24plus-stencil8';
 }
 
 const clearStencilFace: GPUStencilFaceState = { compare: 'always', passOp: 'replace' };
@@ -602,17 +625,19 @@ export class BrowserHost implements SemanticHost {
   };
   private defaultTarget: Target | null = null;
   private defaultDirty = false;
-  private readonly attachmentViews = new WeakMap<GPUTexture, GPUTextureView>();
-  private textureCache = new WeakMap<TextureStorage, GPUTexture>();
+  private readonly attachmentViews = new WeakMap<TextureSlice, GPUTextureView>();
+  private readonly presentationViews = new WeakMap<GPUTexture, GPUTextureView>();
+  private readonly textureCache = new WeakMap<TextureStorage, TextureSlice>();
   // Ordered host operations bracket all changes to canonical image content and backing.
   private textureWriteEpoch = 0;
-  private sampledImageCache = new Map<TextureStorage, {
-    texture: GPUTexture; layers: 1 | 6; imagesRef: readonly TextureStorage[];
-    sources: TextureStorage[]; versions: (TextureVersion | null | undefined)[]; writeEpoch: number;
-  }>();
-  private depthCache = new Map<string, GPUTexture>();
-  private targetCache = new WeakMap<GPUTexture, Target>();
-  private initialized = new WeakSet<GPUTexture>();
+  private readonly sampledImageCache = new Map<TextureStorage, SampledImage>();
+  // Keep the level-zero backing even when a mip-filtered draw assembles a
+  // separate full chain. Count the sampled entry and each aliased face owner.
+  private readonly directCubeCache = new Map<TextureStorage, SampledImage>();
+  private readonly cubeOwners = new WeakMap<GPUTexture, number>();
+  private depthCache = new Map<string, TextureSlice>();
+  private targetCache = new WeakMap<TextureSlice, Target>();
+  private initialized = new WeakSet<TextureSlice>();
   private transientBuffers = new Set<GPUBuffer>();
   private retiredTextures = new Set<GPUTexture>();
   private readonly retiringTextures = new WeakSet<GPUTexture>();
@@ -870,12 +895,12 @@ export class BrowserHost implements SemanticHost {
     this.stats.uploadedBytes += data.byteLength;
   }
 
-  private uploadTexture(texture: GPUTexture, data: Uint8Array, width: number, height: number,
-    x = 0, y = 0, layer = 0): void {
+  private uploadTexture(slice: TextureSlice, data: Uint8Array, width: number, height: number,
+    x = 0, y = 0): void {
     if (!width || !height) return;
     this.textureWriteEpoch++;
     this.endPass();
-    const rowBytes = width * (texture.format === "rgba32float" ? 16 : 4);
+    const rowBytes = width * (slice.texture.format === "rgba32float" ? 16 : 4);
     const bytesPerRow = aligned(rowBytes, 256);
     const staging = new Uint8Array(bytesPerRow * height);
     for (let row = 0; row < height; row++) {
@@ -883,38 +908,42 @@ export class BrowserHost implements SemanticHost {
     }
     const buffer = this.createBuffer(staging, GPUBufferUsage.COPY_SRC, true);
     this.getEncoder().copyBufferToTexture({ buffer, bytesPerRow },
-      { texture, origin: { x, y, z: layer } }, { width, height });
+      copySlice(slice, x, y), { width, height });
     this.stats.copies++;
-    this.initialized.add(texture);
+    this.initialized.add(slice);
   }
 
-  private materializeTexture(storage: TextureStorage): GPUTexture {
-    let texture = this.textureCache.get(storage);
-    if (texture) return texture;
+  private copyTexture(source: TextureSlice, destination: TextureSlice, width: number, height: number): void {
+    this.endPass();
+    this.getEncoder().copyTextureToTexture(copySlice(source), copySlice(destination),
+      { width, height, depthOrArrayLayers: 1 });
+    this.stats.copies++;
+  }
+
+  private materializeTexture(storage: TextureStorage): TextureSlice {
+    const cached = this.textureCache.get(storage);
+    if (cached) return cached;
     this.textureWriteEpoch++;
-    texture = this.createTexture(storage.width, storage.height, storage.texelFormat ?? "rgba8unorm");
-    this.textureCache.set(storage, texture);
+    const slice = textureSlice(this.createTexture(storage.width, storage.height, storage.texelFormat ?? "rgba8unorm"));
+    this.textureCache.set(storage, slice);
     if (storage.parent) {
       const parent = this.materializeTexture(storage.parent);
-      this.endPass();
-      this.getEncoder().copyTextureToTexture({ texture: parent }, { texture },
-        { width: storage.width, height: storage.height });
-      this.initialized.add(texture);
-      this.stats.copies++;
+      this.copyTexture(parent, slice, storage.width, storage.height);
+      this.initialized.add(slice);
     }
-    if (storage.mipSource) this.downsampleTexture(this.materializeTexture(storage.mipSource), texture);
-    if (storage.data) this.uploadTexture(texture, storage.data, storage.width, storage.height);
+    if (storage.mipSource) this.downsampleTexture(this.materializeTexture(storage.mipSource), slice);
+    if (storage.data) this.uploadTexture(slice, storage.data, storage.width, storage.height);
     if (storage.update) {
       const update = storage.update;
-      this.uploadTexture(texture, update.data, update.width, update.height, update.x, update.y);
+      this.uploadTexture(slice, update.data, update.width, update.height, update.x, update.y);
     }
     if (storage.copy && storage.width && storage.height) {
-      this.copyFramebufferTexture(storage.copy, texture, !!storage.parent);
+      this.copyFramebufferTexture(storage.copy, slice, !!storage.parent);
     }
-    return texture;
+    return slice;
   }
 
-  private copyFramebufferTexture(copy: TextureCopy, destination: GPUTexture, preserve: boolean): void {
+  private copyFramebufferTexture(copy: TextureCopy, destination: TextureSlice, preserve: boolean): void {
     const sourceX = Math.max(0, copy.sourceX);
     const sourceY = Math.max(0, copy.sourceY);
     const width = Math.min(copy.source.width, copy.sourceX + copy.width) - sourceX;
@@ -927,7 +956,7 @@ export class BrowserHost implements SemanticHost {
     if (source && !this.initialized.has(source.color)) this.beginPass({ ...source, depth: null });
     this.endPass();
     const pass = this.getEncoder().beginRenderPass({ colorAttachments: [{
-      view: destination.createView(), loadOp: preserve ? 'load' : 'clear', storeOp: 'store',
+      view: this.attachmentView(destination), loadOp: preserve && this.initialized.has(destination) ? 'load' : 'clear', storeOp: 'store',
       clearValue: { r: 0, g: 0, b: 0, a: opaque ? 1 : 0 },
     }] });
     if (source) {
@@ -937,7 +966,7 @@ export class BrowserHost implements SemanticHost {
       const parameters = new Int32Array([sourceX - x, sourceY - y, copy.format, copy.type]);
       const buffer = this.createBuffer(new Uint8Array(parameters.buffer), GPUBufferUsage.UNIFORM, true);
       const group = this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
-        { binding: 0, resource: source.color.createView() }, { binding: 1, resource: { buffer } },
+        { binding: 0, resource: this.attachmentView(source.color) }, { binding: 1, resource: { buffer } },
       ] });
       pass.setPipeline(pipeline);
       pass.setScissorRect(x, y, width, height);
@@ -985,10 +1014,11 @@ export class BrowserHost implements SemanticHost {
     return this.textureCopyPipeline;
   }
 
-  private downsampleTexture(source: GPUTexture, destination: GPUTexture): void {
+  private downsampleTexture(source: TextureSlice, destination: TextureSlice): void {
     this.textureWriteEpoch++;
     this.endPass();
-    let pipeline = this.mipPipelines.get(destination.format);
+    const format = destination.texture.format;
+    let pipeline = this.mipPipelines.get(format);
     if (!pipeline) {
       const module = this.device.createShaderModule({ code: `
         @group(0) @binding(0) var source : texture_2d<f32>;
@@ -1009,16 +1039,16 @@ export class BrowserHost implements SemanticHost {
       ] });
       pipeline = this.device.createRenderPipeline({ layout: this.device.createPipelineLayout({ bindGroupLayouts: [sourceLayout] }),
         vertex: { module, entryPoint: 'vertex' },
-        fragment: { module, entryPoint: 'fragment', targets: [{ format: destination.format }] },
+        fragment: { module, entryPoint: 'fragment', targets: [{ format }] },
       });
-      this.mipPipelines.set(destination.format, pipeline);
+      this.mipPipelines.set(format, pipeline);
       this.stats.pipelines++;
     }
     const group = this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0),
-      entries: [{ binding: 0, resource: source.createView() }],
+      entries: [{ binding: 0, resource: this.attachmentView(source) }],
     });
     const pass = this.getEncoder().beginRenderPass({ colorAttachments: [{
-      view: destination.createView(), loadOp: 'clear', storeOp: 'store',
+      view: this.attachmentView(destination), loadOp: 'clear', storeOp: 'store',
     }] });
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, group);
@@ -1036,16 +1066,18 @@ export class BrowserHost implements SemanticHost {
       || (layers === 6 && first.width !== first.height)) {
       throw new Error('Invalid sampled texture image chain.');
     }
-    let cached = this.sampledImageCache.get(first);
     const format = first.texelFormat ?? 'rgba8unorm';
+    const direct = layers === 6 && levels === 1 && (format === 'rgba8unorm' || format === 'rgba8unorm-srgb');
+    const cache = direct ? this.directCubeCache : this.sampledImageCache;
+    let cached = cache.get(first);
     if (cached && cached.layers === layers && cached.texture.mipLevelCount === levels &&
         cached.texture.width === first.width && cached.texture.height === first.height && cached.texture.format === format) {
       if (cached.imagesRef === images && cached.writeEpoch === this.textureWriteEpoch) return cached.texture;
     } else {
-      if (cached) this.retireTexture(cached.texture);
+      if (cached) this.dropSampledImage(cached, direct);
       cached = { texture: this.createTexture(first.width, first.height, format, layers, levels),
         layers, imagesRef: images, sources: [], versions: [], writeEpoch: -1 };
-      this.sampledImageCache.set(first, cached);
+      cache.set(first, cached);
     }
 
     const { texture, sources, versions } = cached;
@@ -1053,22 +1085,27 @@ export class BrowserHost implements SemanticHost {
       const image = images[index]!;
       if (image === sources[index] && image.reference === versions[index]) continue;
       const mipLevel = Math.floor(index / layers);
+      const layer = index % layers;
       if (image.width !== Math.max(1, first.width >> mipLevel) ||
           image.height !== Math.max(1, first.height >> mipLevel) || (image.texelFormat ?? 'rgba8unorm') !== format) {
         throw new Error('Invalid sampled texture image dimensions or format.');
       }
       const source = this.materializeTexture(image);
-      // Earlier sampling passes have already encoded their reads. Copy only
-      // changed images after the producing pass and before the next reader.
-      this.endPass();
-      this.getEncoder().copyTextureToTexture({ texture: source },
-        { texture, mipLevel, origin: { x: 0, y: 0, z: index % layers } },
-        { width: source.width, height: source.height, depthOrArrayLayers: 1 });
-      this.stats.copies++;
+      if (source.texture !== texture || source.layer !== layer || source.mipLevel !== mipLevel) {
+        // A copy is ordered between the producer and its next reader. A face
+        // already rendered in place needs neither a copy nor a pass boundary.
+        const destination = textureSlice(texture, layer, mipLevel);
+        this.copyTexture(source, destination, image.width, image.height);
+        if (direct) {
+          this.cubeOwners.set(texture, (this.cubeOwners.get(texture) ?? 1) + 1);
+          this.textureCache.set(image, destination);
+          if (this.initialized.has(source)) this.initialized.add(destination);
+          this.releaseImageTexture(source.texture);
+        }
+      }
       sources[index] = image;
       versions[index] = image.reference;
     }
-    this.initialized.add(texture);
     cached.imagesRef = images;
     cached.writeEpoch = this.textureWriteEpoch;
     return texture;
@@ -1225,13 +1262,13 @@ export class BrowserHost implements SemanticHost {
         this.offscreenDiscard?.forget();
         if (this.defaultTarget) {
           this.textureWriteEpoch++;
-          this.retireTexture(this.defaultTarget.color);
-          if (this.defaultTarget.depth) this.retireTexture(this.defaultTarget.depth);
+          this.retireTexture(this.defaultTarget.color.texture);
+          if (this.defaultTarget.depth) this.retireTexture(this.defaultTarget.depth.texture);
         }
         const depthFormat = this.hasStencil ? (this.hasDepth ? "depth24plus-stencil8" : "stencil8") : "depth24plus";
         this.defaultTarget = {
-          color: this.createTexture(snapshot.width, snapshot.height, "rgba8unorm"),
-          depth: this.hasDepth || this.hasStencil ? this.createTexture(snapshot.width, snapshot.height, depthFormat) : null,
+          color: textureSlice(this.createTexture(snapshot.width, snapshot.height, "rgba8unorm")),
+          depth: this.hasDepth || this.hasStencil ? textureSlice(this.createTexture(snapshot.width, snapshot.height, depthFormat)) : null,
           width: snapshot.width, height: snapshot.height,
           opaque: !this.alpha,
         };
@@ -1239,14 +1276,14 @@ export class BrowserHost implements SemanticHost {
       return this.defaultTarget;
     }
     const color = this.materializeTexture(snapshot.color!);
-    let depth: GPUTexture | null = null;
+    let depth: TextureSlice | null = null;
     if (snapshot.depth) {
       const key = `${snapshot.depth.id}:${snapshot.depthGeneration}`;
       depth = this.depthCache.get(key) ?? null;
       if (!depth) {
         const format = snapshot.depthFormat === GL.DEPTH_STENCIL ? "depth24plus-stencil8"
           : snapshot.depthFormat === GL.STENCIL_INDEX8 ? "stencil8" : "depth24plus";
-        depth = this.createTexture(snapshot.width, snapshot.height, format);
+        depth = textureSlice(this.createTexture(snapshot.width, snapshot.height, format));
         this.depthCache.set(key, depth);
       }
     }
@@ -1259,11 +1296,13 @@ export class BrowserHost implements SemanticHost {
     return target;
   }
 
-  private attachmentView(texture: GPUTexture): GPUTextureView {
-    let view = this.attachmentViews.get(texture);
+  private attachmentView(slice: TextureSlice): GPUTextureView {
+    let view = this.attachmentViews.get(slice);
     if (!view) {
-      view = texture.createView();
-      this.attachmentViews.set(texture, view);
+      const { texture, layer, mipLevel } = slice;
+      view = texture.createView({ dimension: '2d', baseArrayLayer: layer, arrayLayerCount: 1,
+        baseMipLevel: mipLevel, mipLevelCount: 1 });
+      this.attachmentViews.set(slice, view);
     }
     return view;
   }
@@ -1279,7 +1318,7 @@ export class BrowserHost implements SemanticHost {
         storeOp: "store", clearValue: color ?? { r: 0, g: 0, b: 0, a: target.opaque ? 1 : 0 } }],
     };
     if (target.depth) {
-      const format = target.depth.format;
+      const format = target.depth.texture.format;
       const loadOp = this.initialized.has(target.depth) ? "load" : "clear";
       descriptor.depthStencilAttachment = {
         view: this.attachmentView(target.depth),
@@ -1326,12 +1365,25 @@ export class BrowserHost implements SemanticHost {
     this.flushDrawRun('texture');
     this.lastPassDraw = null;
     this.textureWriteEpoch++;
+    const backing = previous && this.textureCache.get(previous);
+    const updateInPlace = backing && this.cubeOwners.has(backing.texture) && next.parent === previous;
+    if (updateInPlace) {
+      // Same logical image, new content version. Use the encoder so uploads
+      // and copies cannot overtake work sampling or rendering this slice.
+      this.textureCache.delete(previous!);
+      this.textureCache.set(next, backing);
+      if (next.update) {
+        const { data, width, height, x, y } = next.update;
+        this.uploadTexture(backing, data, width, height, x, y);
+      }
+      if (next.copy) this.copyFramebufferTexture(next.copy, backing, true);
+    }
     if (next.mipSource) {
       this.materializeTexture(next);
       delete next.mipSource;
     }
     if (next.parent || next.copy) {
-      this.materializeTexture(next);
+      if (!updateInPlace) this.materializeTexture(next);
       // The new GPU image now owns the content dependency through the encoded copy.
       // Drop the CPU history so repeated sub-image uploads have bounded metadata.
       delete next.parent;
@@ -1339,19 +1391,25 @@ export class BrowserHost implements SemanticHost {
       delete next.copy;
     }
     if (previous) {
-      // A canonical image replacement isn't deletion of the sampled chain.
-      // Move a level-zero key and invalidate only the replaced subresource.
-      const first = this.sampledImageCache.get(previous);
-      for (const sampled of this.sampledImageCache.values()) {
-        const index = sampled.sources.indexOf(previous);
-        if (index !== -1) {
-          sampled.sources[index] = next;
-          sampled.versions[index] = null;
+      for (const cache of [this.directCubeCache, this.sampledImageCache]) {
+        for (const [first, sampled] of cache) {
+          const index = sampled.sources.indexOf(previous);
+          if (index === -1) continue;
+          if (!updateInPlace && cache === this.directCubeCache) {
+            cache.delete(first);
+            this.dropSampledImage(sampled, true);
+          } else {
+            // A separately assembled chain can refresh just the changed
+            // image. In-place edits also keep the promoted cube intact.
+            sampled.sources[index] = next;
+            sampled.versions[index] = null;
+          }
         }
-      }
-      if (first) {
-        this.sampledImageCache.delete(previous);
-        this.sampledImageCache.set(next, first);
+        const first = cache.get(previous);
+        if (first) {
+          cache.delete(previous);
+          cache.set(next, first);
+        }
       }
       this.retireCanonicalTexture(previous);
     }
@@ -1361,31 +1419,49 @@ export class BrowserHost implements SemanticHost {
     this.flushDrawRun('texture-retire');
     this.lastPassDraw = null;
     this.textureWriteEpoch++;
-    for (const [first, sampled] of this.sampledImageCache) {
-      if (sampled.sources.includes(storage)) {
-        this.sampledImageCache.delete(first);
-        this.retireTexture(sampled.texture);
+    for (const cache of [this.directCubeCache, this.sampledImageCache]) {
+      for (const [first, sampled] of cache) {
+        if (sampled.sources.includes(storage)) {
+          cache.delete(first);
+          this.dropSampledImage(sampled, cache === this.directCubeCache);
+        }
       }
     }
     this.retireCanonicalTexture(storage);
   }
 
   private retireCanonicalTexture(storage: TextureStorage): void {
-    const texture = this.textureCache.get(storage);
-    if (!texture) return;
+    const slice = this.textureCache.get(storage);
+    if (!slice) return;
     this.textureCache.delete(storage);
-    this.retireTexture(texture);
+    if (this.passTarget?.color === slice) this.endPass();
+    this.releaseImageTexture(slice.texture);
+  }
+
+  private dropSampledImage({ texture }: SampledImage, direct: boolean): void {
+    if (direct) this.forgetSampledTexture(texture);
+    this.releaseImageTexture(texture);
+  }
+
+  private releaseImageTexture(texture: GPUTexture): void {
+    const owners = this.cubeOwners.get(texture);
+    if (owners !== undefined && owners > 1) {
+      this.cubeOwners.set(texture, owners - 1);
+    } else {
+      this.cubeOwners.delete(texture);
+      this.retireTexture(texture);
+    }
   }
 
   retireDepth(id: number, generation: number): void {
     this.flushDrawRun('depth-retire');
     const key = `${id}:${generation}`;
-    const texture = this.depthCache.get(key);
-    if (texture) {
+    const slice = this.depthCache.get(key);
+    if (slice) {
       this.lastPassDraw = null;
       this.textureWriteEpoch++;
       this.depthCache.delete(key);
-      this.retireTexture(texture);
+      this.retireTexture(slice.texture);
     }
   }
 
@@ -1628,7 +1704,7 @@ export class BrowserHost implements SemanticHost {
         const images = binding.mipImages ?? binding.cubeFaces;
         const texture = images ? this.materializeSampledImages(images, cube ? 6 : 1)
           : cube ? this.getBlackCubeTexture()
-            : binding.storage ? this.materializeTexture(binding.storage) : this.getBlackTexture();
+            : binding.storage ? this.materializeTexture(binding.storage).texture : this.getBlackTexture();
         const sampler = this.sampler(binding.parameters);
         if (!textures.length) {
           if (previous?.textures[i] === texture && previous.samplers[i] === sampler) continue;
@@ -1699,13 +1775,17 @@ export class BrowserHost implements SemanticHost {
   private retireTexture(texture: GPUTexture): void {
     if (!this.textures.has(texture) || this.retiringTextures.has(texture)) return;
     this.retiringTextures.add(texture);
+    this.forgetSampledTexture(texture);
+    if (this.deviceLost) this.destroyTexture(texture);
+    else this.retiredTextures.add(texture);
+  }
+
+  private forgetSampledTexture(texture: GPUTexture): void {
     this.sampledViews2D.delete(texture);
     this.sampledViewsCube.delete(texture);
     for (const entry of this.sampledGroupCache) {
       if (entry.textures.includes(texture)) this.dropSampledGroup(entry);
     }
-    if (this.deviceLost) this.destroyTexture(texture);
-    else this.retiredTextures.add(texture);
   }
 
   private destroyTexture(texture: GPUTexture): void {
@@ -1736,7 +1816,7 @@ export class BrowserHost implements SemanticHost {
   private getBlackTexture(): GPUTexture {
     if (!this.blackTexture) {
       this.blackTexture = this.createTexture(1, 1, "rgba8unorm");
-      this.uploadTexture(this.blackTexture, new Uint8Array([0, 0, 0, 255]), 1, 1);
+      this.uploadTexture(textureSlice(this.blackTexture), new Uint8Array([0, 0, 0, 255]), 1, 1);
     }
     return this.blackTexture;
   }
@@ -1745,7 +1825,7 @@ export class BrowserHost implements SemanticHost {
     if (!this.blackCubeTexture) {
       this.blackCubeTexture = this.createTexture(1, 1, 'rgba8unorm', 6);
       const black = new Uint8Array([0, 0, 0, 255]);
-      for (let face = 0; face < 6; face++) this.uploadTexture(this.blackCubeTexture, black, 1, 1, 0, 0, face);
+      for (let face = 0; face < 6; face++) this.uploadTexture(textureSlice(this.blackCubeTexture, face), black, 1, 1);
     }
     return this.blackCubeTexture;
   }
@@ -2501,7 +2581,7 @@ export class BrowserHost implements SemanticHost {
       ? (strip ? 'line-strip' : 'line-list') : (strip ? 'triangle-strip' : 'triangle-list');
     const indexFormat = wideIndices || indices?.type === GL.UNSIGNED_INT ? 'uint32' : 'uint16';
     const stripIndexFormat = strip && indices ? indexFormat : undefined;
-    const biasEnabled = state.polygonOffsetFill && !line && !!target.depth && target.depth.format !== "stencil8";
+    const biasEnabled = state.polygonOffsetFill && !line && !!target.depth && target.depth.texture.format !== "stencil8";
     // WebGPU takes a signed integer constant bias and a finite GLfloat slope.
     const units = state.polygonOffsetUnits || 0;
     const depthBias = biasEnabled ? Math.max(-2147483648, Math.min(2147483647,
@@ -2514,7 +2594,7 @@ export class BrowserHost implements SemanticHost {
     const resources = this.programResources(program, operation.textures);
     const stencilEnabled = state.stencilTest && targetHasStencil(target);
     const layout = prepareVertexLayout(resources, operation.attributes, points);
-    const colorFormat = target.color.format, depthFormat = target.depth?.format;
+    const colorFormat = target.color.texture.format, depthFormat = target.depth?.texture.format;
     const last = resources.lastPipeline;
     let selection: PipelineSelection | undefined;
     if (last && last.layout === layout && matchesPipeline(last, state, mode, stripIndexFormat,
@@ -2540,14 +2620,14 @@ export class BrowserHost implements SemanticHost {
         const descriptor: GPURenderPipelineDescriptor = { layout: resources.layout,
           vertex: { module: resources.vertex, entryPoint: points ? "refralPointMain" : program.vertexEntryPoint, buffers: layout.buffers },
           fragment: { module: resources.fragment, entryPoint: points ? "refralPointMain" : program.fragmentEntryPoint,
-            targets: [{ format: target.color.format,
+            targets: [{ format: target.color.texture.format,
               writeMask: colorWriteMask(state.colorMask) & (target.opaque ? 7 : 15), blend }] },
           primitive: { topology, stripIndexFormat, unclippedDepth: state.depthClamp,
             frontFace: points || state.frontFace !== GL.CCW ? "ccw" : "cw",
             cullMode: line || !state.cull ? "none" : state.cullFace === GL.FRONT ? "front" : "back" },
-          depthStencil: target.depth ? { format: target.depth.format,
+          depthStencil: target.depth ? { format: target.depth.texture.format,
             ...stencil,
-            ...(target.depth.format === "stencil8" ? {} : {
+            ...(target.depth.texture.format === "stencil8" ? {} : {
               depthBias, depthBiasSlopeScale, depthBiasClamp,
               depthWriteEnabled: state.depthTest && state.depthMask,
               depthCompare: state.depthTest ? compareFunction(state.depthFunc) : "always",
@@ -2771,7 +2851,7 @@ export class BrowserHost implements SemanticHost {
     // A resize barrier can replay prior draws while resolving the target.
     this.lastPassDraw = null;
     this.residentGeometry = null;
-    const writesDepth = depthEnabled && !!target.depth && target.depth.format !== "stencil8";
+    const writesDepth = depthEnabled && !!target.depth && target.depth.texture.format !== "stencil8";
     const stencilWriteMask = targetHasStencil(target) ? stencilBits : 0;
     const channels = target.opaque ? 7 : 15;
     const writeMask = colorBits & channels;
@@ -2784,17 +2864,17 @@ export class BrowserHost implements SemanticHost {
         stencilWriteMask ? state.stencilClear & 0xff : undefined);
       return;
     }
-    const key = `${target.color.format}:${target.depth?.format}:${writesDepth}:${writeMask}:${stencilWriteMask}`;
+    const key = `${target.color.texture.format}:${target.depth?.texture.format}:${writesDepth}:${writeMask}:${stencilWriteMask}`;
     const clearResources = this.clearResources ??= this.createClearResources();
     let pipeline = this.clearPipelines.get(key);
     if (!pipeline) {
       const { layout, module } = clearResources;
       pipeline = this.device.createRenderPipeline({ layout, vertex: { module, entryPoint: "vs" },
-        fragment: { module, entryPoint: "fs", targets: [{ format: target.color.format, writeMask }] },
+        fragment: { module, entryPoint: "fs", targets: [{ format: target.color.texture.format, writeMask }] },
         primitive: { topology: "triangle-list" },
-        depthStencil: target.depth ? { format: target.depth.format,
+        depthStencil: target.depth ? { format: target.depth.texture.format,
           ...(stencilWriteMask ? { stencilFront: clearStencilFace, stencilBack: clearStencilFace, stencilWriteMask } : {}),
-          ...(target.depth.format === "stencil8" ? {} : { depthWriteEnabled: writesDepth, depthCompare: "always" }),
+          ...(target.depth.texture.format === "stencil8" ? {} : { depthWriteEnabled: writesDepth, depthCompare: "always" }),
         } : undefined,
       });
       this.clearPipelines.set(key, pipeline);
@@ -2888,8 +2968,10 @@ export class BrowserHost implements SemanticHost {
       this.lastPresentedTexture = presentationTexture;
       this.lastPresentationTime = (this.canvas as HTMLCanvasElement).ownerDocument.timeline.currentTime;
     }
+    let view = this.presentationViews.get(presentationTexture);
+    if (!view) this.presentationViews.set(presentationTexture, view = presentationTexture.createView());
     const pass = this.getEncoder().beginRenderPass({ colorAttachments: [{
-      view: this.attachmentView(presentationTexture), loadOp: "clear", storeOp: "store",
+      view, loadOp: "clear", storeOp: "store",
       clearValue: { r: 0, g: 0, b: 0, a: this.alpha ? 0 : 1 },
     }] });
     pass.setPipeline(this.presentationPipeline);
@@ -3087,8 +3169,9 @@ export class BrowserHost implements SemanticHost {
     this.beginPass(target);
     this.endPass();
     this.canvasReadback ??= new CanvasReadback(this.device, this.stats, this.completion);
-    const data = this.canvasReadback.capture(target.color, region.width, region.height,
-      () => this.getEncoder(), () => this.flush(), region.x, region.y);
+    const { texture, layer, mipLevel } = target.color;
+    const data = this.canvasReadback.capture(texture, region.width, region.height,
+      () => this.getEncoder(), () => this.flush(), region.x, region.y, layer, mipLevel);
     return { width: region.width, height: region.height, data };
   }
 
@@ -3108,7 +3191,7 @@ export class BrowserHost implements SemanticHost {
     const bytesPerRow = aligned(target.width * 4, 256);
     const buffer = this.device.createBuffer({ size: Math.max(256, bytesPerRow * target.height),
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-    this.getEncoder().copyTextureToBuffer({ texture: target.color }, { buffer, bytesPerRow },
+    this.getEncoder().copyTextureToBuffer(copySlice(target.color), { buffer, bytesPerRow },
       { width: target.width, height: target.height });
     this.stats.copies++;
     this.flush();
@@ -3164,6 +3247,7 @@ export class BrowserHost implements SemanticHost {
     this.clearResources = undefined;
     this.clearPipelines.clear();
     this.sampledImageCache.clear();
+    this.directCubeCache.clear();
     this.depthCache.clear();
     this.defaultTarget = this.blackTexture = this.blackCubeTexture = this.lastPresentedTexture = null;
     this.resetPassBindings();

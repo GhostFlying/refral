@@ -10,10 +10,11 @@ import { aquariumRenderAssets, cubemapRenderAssets, hash } from '../../packages/
 const [mode, output, baseArg, ...rest] = process.argv.slice(2);
 const sweep = mode === 'sweep';
 const wasmReply = mode === 'wasm-reply';
-assert(output && (sweep ? !baseArg : (mode === 'campaign' || wasmReply) && baseArg) && !rest.length,
-  'Usage: chunked-submit.mjs sweep OUT | (campaign|wasm-reply) OUT BASE');
+const cubeSlices = mode === 'cube-slices';
+assert(output && (sweep ? !baseArg : (mode === 'campaign' || wasmReply || cubeSlices) && baseArg) && !rest.length,
+  'Usage: chunked-submit.mjs sweep OUT | (campaign|wasm-reply|cube-slices) OUT BASE');
 const task = process.cwd(), base = baseArg && resolve(baseArg), out = resolve(output);
-const baseRef = wasmReply ? '852cada' : '471bef4', chromeVersion = '158.0.8127.108';
+const baseRef = cubeSlices ? '2de0f4b' : wasmReply ? '852cada' : '471bef4', chromeVersion = '158.0.8127.108';
 const read = path => JSON.parse(readFileSync(path, 'utf8'));
 const save = (name, data) => writeFileSync(resolve(out, name + '.json'), JSON.stringify(data, null, 2) + '\n');
 const run = (file, args) => execFileSync(file, args, { encoding: 'utf8' }).trim();
@@ -22,7 +23,8 @@ const frozen = read('benchmarks/browser-baseline-v1.json');
 const { rounds, warmup, samples } = sweep ? { rounds: 2, warmup: 15, samples: 45 } : frozen;
 const scenes = sweep ? ['aquarium-20k'] : [...Object.keys(frozen.externalDraws), ...frozen.three];
 const thresholds = ['off', '2048', '4096', '5000'];
-const routes = { js: 'chrome-refral-js', rust: 'chrome-refral-rust-wasm', webgl: 'chrome-webgl', dawn: 'rust-dawn' };
+const routes = { js: 'chrome-refral-js', rust: 'chrome-refral-rust-wasm', webgl: 'chrome-webgl',
+  dawn: 'rust-dawn', angle: 'angle-metal' };
 const cores = ['js', 'rust'], paces = ['raf', 'unpaced'];
 const browserLanes = (build, chunkDraws) => cores.flatMap(core => paces.map(pacing =>
   ({ name: `${build}-${core}-${pacing}`, build, core, pacing, chunkDraws })));
@@ -30,14 +32,19 @@ const lanes = sweep ? paces.flatMap(pacing => cores.flatMap(core => thresholds.m
   ({ name: `${chunkDraws}-${core}-${pacing}`, build: 'task', core, pacing, chunkDraws })))) : [
   ...browserLanes('base'), ...browserLanes('task'),
   ...paces.map(pacing => ({ name: `webgl-${pacing}`, core: 'webgl', pacing })),
-  { name: 'dawn-unpaced', core: 'dawn', pacing: 'unpaced' },
+  ...(cubeSlices ? [
+    { name: 'base-dawn-unpaced', build: 'base', core: 'dawn', pacing: 'unpaced' },
+    { name: 'dawn-unpaced', build: 'task', core: 'dawn', pacing: 'unpaced' },
+    { name: 'angle-unpaced', core: 'angle', pacing: 'unpaced' },
+  ] : [{ name: 'dawn-unpaced', core: 'dawn', pacing: 'unpaced' }]),
   ...(wasmReply ? [{ name: 'dawn-raf', core: 'dawn', pacing: 'raf' }] : []),
 ];
 const sceneLanes = scene => wasmReply && scene === 'interactive-cubes'
   ? [...lanes, ...['base', 'task'].flatMap(build => paces.map(pacing => ({
     name: `${build}-rust-${pacing}-two-stage`, build, core: 'rust', pacing, policy: 'auto-two-stage',
   })))] : lanes;
-const runtimeDiff = execFileSync('git', ['diff', 'HEAD', '--', 'packages', 'crates', 'native', ':!*.test.ts']);
+const runtimeDiff = execFileSync('git', ['diff', cubeSlices ? baseRef : 'HEAD',
+  '--', 'packages', 'crates', 'native', ':!*.test.ts']);
 const files = ['artifacts/compiler/compiler.mjs', 'artifacts/compiler/compiler.wasm',
   'artifacts/core-wasm/refral_core.wasm', 'artifacts/node-dawn/refral.node', 'artifacts/node-dawn/refral-node.mjs'];
 const fingerprints = dir => Object.fromEntries(files.map(file => [file, hash(readFileSync(resolve(dir, file)))]));
@@ -52,6 +59,11 @@ if (base) {
     assert.notEqual(baseHashes[wasm], taskHashes[wasm]);
     assert.deepEqual({ ...baseHashes, [wasm]: taskHashes[wasm] }, taskHashes);
     baseArtifacts = baseHashes;
+  } else if (cubeSlices) {
+    const shared = files.slice(0, 3);
+    for (const file of shared) assert.equal(baseHashes[file], taskHashes[file]);
+    assert.notEqual(baseHashes['artifacts/node-dawn/refral.node'], taskHashes['artifacts/node-dawn/refral.node']);
+    baseArtifacts = baseHashes;
   } else assert.deepEqual(baseHashes, taskHashes);
 }
 const cpu = run('sysctl', ['-n', 'machdep.cpu.brand_string']);
@@ -63,6 +75,8 @@ const chromium = process.env.CHROMIUM_SRC ?? resolve(process.env.HOME, 'WORKSPAC
 save('environment', { startedAt: new Date().toISOString(), mode, base: base && head(base), head: head(task),
   runtimeDiffSha256: hash(runtimeDiff), artifacts: taskHashes, baseArtifacts, scenarios: scenes,
   lanes, extraInteractiveCubesLanes: sceneLanes('interactive-cubes').slice(lanes.length), warmup, samples, rounds,
+  ...(cubeSlices ? { angleArtifacts: Object.fromEntries(['angle.node', 'libprobe_angle.dylib'].map(file =>
+    [file, hash(readFileSync(resolve(task, 'artifacts/node-dawn', file)))])) } : {}),
   cpu, os: run('sw_vers', []), node: process.version, v8: process.versions.v8, rust: run('rustc', ['-Vv']),
   chromeVersion, chromeSha256: hash(readFileSync('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')),
   chromium: Object.fromEntries(['.', 'third_party/dawn', 'third_party/angle'].map(path => [path, head(resolve(chromium, path))])) });
@@ -75,7 +89,7 @@ env.REFRAL_BROWSER_RUN_POLICY = 'auto';
 const clocks = ['cpu', 'completed'];
 function cell(scene, lane, phase, name) {
   const { core, pacing, build, chunkDraws, policy = 'auto' } = lane;
-  const browser = core !== 'dawn';
+  const browser = core !== 'dawn' && core !== 'angle';
   const stem = resolve(out, name);
   const count = phase === 'audit' ? 0 : samples;
   const runner = resolve(task, browser ? 'packages/node/chrome-cell.mjs' : 'packages/node/node-cell.mjs');
@@ -114,7 +128,7 @@ const auditKeys = ['draws', 'physicalDraws', 'ordinaryDraws', 'submits', 'chunkS
   'createTexture', 'createView', 'createCubeView', 'swapchainView', 'createBindGroup', 'createStorageBindGroup',
   'writeBuffer', 'setViewport', 'setScissorRect', 'setBlendConstant', 'draw', 'drawIndexed', 'clearLoadColor',
   'clearLoadDepth', 'clearLoadStencil', 'onSubmittedWorkDone', 'auditSlot0', 'auditSlot3', 'batchDrains', 'batchInputBytes',
-  'batchOutputBytes', 'twoStageRows'];
+  'batchOutputBytes', 'twoStageRows', 'copies', 'copyTextureToTexture'];
 const ipc = {}, pixels = [], nativePixels = [];
 if (!sweep) for (const scene of scenes) {
   const active = sceneLanes(scene);
@@ -126,6 +140,20 @@ if (!sweep) for (const scene of scenes) {
   if (scene === 'cubemap') for (const row of Object.values(rows)) {
     assert.deepEqual(row.cubeFaces.map(face => face.name).sort(), [...faceNames].sort());
     assert(row.cubeFaces.every(face => face.glError === 0));
+  }
+  if (cubeSlices && scene === 'cubemap') {
+    for (const core of cores) for (const pace of paces) {
+      const before = ipc[scene][`base-${core}-${pace}`].flush;
+      const after = ipc[scene][`task-${core}-${pace}`].flush;
+      assert.deepEqual([before.copies, before.copyTextureToTexture], [6, 6]);
+      assert.deepEqual([after.copies, after.copyTextureToTexture, after.createTexture,
+        after.createCubeView, after.createView - after.swapchainView, after.createBindGroup], [0, 0, 0, 0, 0, 0]);
+    }
+    const before = rows['base-dawn-unpaced'].stats, after = rows['dawn-unpaced'].stats;
+    assert.equal(before.copies, 6);
+    assert.deepEqual([after.copies, after.texture_to_texture_copies, after.texture_allocations, after.texture_views,
+      after.sampled_group_allocations], [0, 0, 0, 0, 0]);
+    save('cubemap-copy-audit', { browser: ipc[scene], dawn: { before, after } });
   }
   const kinds = ['raw', ...(scene === 'cubemap' ? faceNames.map(name => 'face-' + name) : [])];
   const images = new Map();
@@ -148,7 +176,10 @@ if (!sweep) for (const scene of scenes) {
     for (const key of ['revision', 'html', 'auditWork', 'ranges', 'views', 'setters', 'tick', 'randomState'])
       assert.deepEqual(a[key], b[key], key);
     assert.equal(bCalls.draws, frozen.externalDraws[scene] ?? b.auditWork[1]);
-    if (!wasmReply) {
+    if (cubeSlices) {
+      for (const key of ['physicalDraws', 'chunkSubmits', 'submits', 'submit', 'swapchainView'])
+        assert.equal(bCalls[key], aCalls[key], key);
+    } else if (!wasmReply) {
       assert.equal(aCalls.physicalDraws, bCalls.physicalDraws);
       assert(scene === 'aquarium-20k' ? bCalls.chunkSubmits > 0 : bCalls.chunkSubmits === 0);
       assert.equal(bCalls.submits - aCalls.submits, bCalls.chunkSubmits);
@@ -163,6 +194,8 @@ if (!sweep) for (const scene of scenes) {
   }
   for (const [a, b] of [['task-js-unpaced', 'task-rust-unpaced'],
     ['task-js-unpaced', 'dawn-unpaced'], ['task-rust-unpaced', 'dawn-unpaced'],
+    ...(cubeSlices ? [['base-dawn-unpaced', 'dawn-unpaced'], ['task-js-raf', 'task-rust-raf'],
+      ['task-js-raf', 'dawn-unpaced'], ['task-rust-raf', 'dawn-unpaced']] : []),
     ...(wasmReply ? [['task-js-raf', 'task-rust-raf'], ['task-js-raf', 'dawn-raf'], ['task-rust-raf', 'dawn-raf']] : []),
     ...(wasmReply && scene === 'interactive-cubes' ? paces.flatMap(pace => [
       [`base-rust-${pace}-two-stage`, `task-rust-${pace}-two-stage`],

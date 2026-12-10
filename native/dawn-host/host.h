@@ -113,6 +113,7 @@ struct Executable {
   X(range_prefix_misses)                      \
   X(clean_repeats)                            \
   X(copies)                                   \
+  X(texture_to_texture_copies)                 \
   X(framebuffer_copy_ops)                     \
   X(fences)                                   \
   X(retired_views)                            \

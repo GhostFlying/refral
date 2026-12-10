@@ -4,7 +4,8 @@ import { PNG } from 'pngjs';
 import { assertOpaqueRgba, hash, threePin } from './fixture.mjs';
 
 export async function runChromeThree(page, origin, version, scene, core, mode, stem, warmup, samples, input,
-  combinedUniforms = false, runPolicy = 'auto', allowImplicitGradientDrawRuns = false, pacing = 'raf', explicit = false) {
+  combinedUniforms = false, runPolicy = 'auto', allowImplicitGradientDrawRuns = false, pacing = 'raf', explicit = false,
+  chunkDrawThreshold) {
   const { rawWidth: width, rawHeight: height } = input;
   const audit = mode === 'audit';
   const pageErrors = [], messages = [], assetResponses = new Map();
@@ -20,7 +21,7 @@ export async function runChromeThree(page, origin, version, scene, core, mode, s
   await page.setViewportSize({ width, height });
   await page.goto(origin + '/tests/fixtures/runner.html');
   const result = await page.evaluate(async ({ scene, core, width, height, warmup, samples, audit, combinedUniforms,
-    runPolicy, allowImplicitGradientDrawRuns, pacing, explicit }) => {
+    runPolicy, allowImplicitGradientDrawRuns, pacing, explicit, chunkDrawThreshold }) => {
     const { createFrozenThreeWork, createThreeRenderer, threeAttributes } = await import('/benchmarks/three-frozen.ts');
     const { createBrowserPacer } = await import('/packages/node/src/pacing.ts');
     const { sampleThree } = await import('/packages/node/three-sampling.mjs');
@@ -32,6 +33,10 @@ export async function runChromeThree(page, origin, version, scene, core, mode, s
     if (combinedUniforms || runPolicy === 'ordinary') {
       const { drawRunTesting } = await import('/packages/browser-host/src/draw-runs.ts');
       drawRunTesting.set(canvas, { combinedUniforms, mode: runPolicy === 'ordinary' ? 'ordinary' : undefined });
+    }
+    if (core !== 'native' && chunkDrawThreshold !== undefined) {
+      const { chunkDrawTesting } = await import('/packages/browser-host/src/draw-runs.ts');
+      chunkDrawTesting.set(canvas, chunkDrawThreshold);
     }
     const started = performance.now();
     const { gl, hooks } = await createThreeContext(canvas, core, { width, height }, runPolicy, allowImplicitGradientDrawRuns);
@@ -59,7 +64,8 @@ export async function runChromeThree(page, origin, version, scene, core, mode, s
     return { ...receipt, selectedCore: hooks?.core ?? 'native', readyMs, glError: gl.getError(),
       adapter: hooks?.environment.adapter ?? gl.getParameter(debug?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER),
       extensions: gl.getSupportedExtensions(), attributes: gl.getContextAttributes(), errors: hooks?.errors.slice() ?? [] };
-  }, { scene, core, width, height, warmup, samples, audit, combinedUniforms, runPolicy, allowImplicitGradientDrawRuns, pacing, explicit });
+  }, { scene, core, width, height, warmup, samples, audit, combinedUniforms, runPolicy, allowImplicitGradientDrawRuns,
+    pacing, explicit, chunkDrawThreshold });
   assert.equal(result.selectedCore, core);
   const assets = Object.fromEntries(await Promise.all([...assetResponses].map(async ([name, response]) => {
     assert(response.ok(), `Could not load frozen ${name}`);

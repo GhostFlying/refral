@@ -36,6 +36,7 @@ export interface DrawRunTestOptions {
 }
 
 export const drawRunTesting = new WeakMap<HTMLCanvasElement | OffscreenCanvas, DrawRunTestOptions>();
+export const chunkDrawTesting = new WeakMap<HTMLCanvasElement | OffscreenCanvas, number>();
 
 /** Issue and pop synchronously. No scope is left open across unrelated device work. */
 export async function scopedOptional<T>(device: GPUDevice, issue: () => T | Promise<T>): Promise<T | null> {
@@ -199,7 +200,12 @@ export class DrawRunStorage {
       for (const page of this.pages.splice(used)) this.retire(page.buffer);
       if (!used) this.data = undefined;
     }
-    for (const page of this.pages) page.used = 0;
+    this.rewind();
+  }
+
+  /** Release submitted ranges without aging the frame-level working set. */
+  rewind(): void {
+    for (let i = 0; i <= this.current && i < this.pages.length; i++) this.pages[i]!.used = 0;
     this.current = 0;
   }
 

@@ -14,6 +14,10 @@ const warmup = Number(w), samples = Number(n);
 const audit = mode === 'audit';
 const { pacing, explicit } = parseBrowserPacing(flags, process.env.REFRAL_BROWSER_PACING);
 const combinedUniforms = process.env.REFRAL_BROWSER_COMBINED_UNIFORMS === '1';
+const chunkDrawSetting = process.env.REFRAL_BROWSER_CHUNK_DRAWS;
+const chunkDrawThreshold = chunkDrawSetting === undefined ? undefined : chunkDrawSetting === 'off' ? Infinity : Number(chunkDrawSetting);
+assert(chunkDrawThreshold === undefined || chunkDrawSetting === 'off' ||
+  (Number.isSafeInteger(chunkDrawThreshold) && chunkDrawThreshold > 0), 'Expected off or a positive chunk draw threshold');
 const runPolicy = process.env.REFRAL_BROWSER_RUN_POLICY ?? 'auto';
 const input = source(scene);
 const core = route === 'chrome-webgl' ? 'native' : route === 'chrome-refral-js' ? 'js' : 'rust';
@@ -40,7 +44,7 @@ try {
     const counts = window.uniformBindAudit = { slot0: 0, slot3: 0 };
     const ipc = window.webGpuIpc = {
       createTexture: 0, createView: 0, createCubeView: 0, swapchainView: 0, createBindGroup: 0,
-      createStorageBindGroup: 0, writeBuffer: 0, setViewport: 0, setScissorRect: 0,
+      createStorageBindGroup: 0, writeBuffer: 0, submit: 0, beginRenderPass: 0, setViewport: 0, setScissorRect: 0,
       setBlendConstant: 0, draw: 0, drawIndexed: 0, clearLoadColor: 0, clearLoadDepth: 0,
       clearLoadStencil: 0, onSubmittedWorkDone: 0,
     };
@@ -73,6 +77,7 @@ try {
       if (storageLayouts.has(descriptor.layout)) ipc.createStorageBindGroup++;
     });
     wrap(GPUCommandEncoder.prototype, 'beginRenderPass', (_encoder, [descriptor]) => {
+      ipc.beginRenderPass++;
       for (const attachment of descriptor.colorAttachments) if (attachment?.loadOp === 'clear') ipc.clearLoadColor++;
       if (descriptor.depthStencilAttachment?.depthLoadOp === 'clear') ipc.clearLoadDepth++;
       if (descriptor.depthStencilAttachment?.stencilLoadOp === 'clear') ipc.clearLoadStencil++;
@@ -82,13 +87,13 @@ try {
       if (slot === 3) counts.slot3++;
     });
     count(GPUDevice.prototype, 'createTexture');
-    count(GPUQueue.prototype, 'writeBuffer', 'onSubmittedWorkDone');
+    count(GPUQueue.prototype, 'writeBuffer', 'submit', 'onSubmittedWorkDone');
     count(GPURenderPassEncoder.prototype, 'setViewport', 'setScissorRect', 'setBlendConstant', 'draw', 'drawIndexed');
   });
   if (input.three) {
     const { runChromeThree } = await import('./three-chrome.mjs');
     await runChromeThree(page, origin, version, scene, core, mode, stem, warmup, samples, input,
-      combinedUniforms, runPolicy, allowImplicitGradientDrawRuns, pacing, explicit);
+      combinedUniforms, runPolicy, allowImplicitGradientDrawRuns, pacing, explicit, chunkDrawThreshold);
   } else await runExternal(page, version);
 } finally {
   await browser?.close();
@@ -124,7 +129,7 @@ async function runExternal(page, version) {
   });
   await page.goto(url.href);
   await page.evaluate(async ({ core, input, seed, epoch, tickDuration, audit, combinedUniforms, runPolicy,
-    allowImplicitGradientDrawRuns, pacing, explicit }) => {
+    allowImplicitGradientDrawRuns, pacing, explicit, chunkDrawThreshold }) => {
     const { createBrowserPacer, frameTiming } = await import('/packages/node/src/pacing.ts');
     const api = await import('/packages/webgl/src/index.ts');
     const cubeProbe = input.cubemap ? await import('/packages/node/cubemap-audit.mjs') : null;
@@ -133,6 +138,8 @@ async function runExternal(page, version) {
     // Also support ordinary diagnostics on historical builds without runPolicy.
     const testing = combinedUniforms || runPolicy === 'ordinary'
       ? (await import('/packages/browser-host/src/draw-runs.ts')).drawRunTesting : null;
+    const chunkTesting = core !== 'native' && chunkDrawThreshold !== undefined
+      ? (await import('/packages/browser-host/src/draw-runs.ts')).chunkDrawTesting : null;
     const original = HTMLCanvasElement.prototype.getContext;
     const contexts = new Map();
     let cube;
@@ -142,6 +149,7 @@ async function runExternal(page, version) {
       if (!contexts.has(this)) {
         const requested = { ...attributes, antialias: false };
         testing?.set(this, { combinedUniforms, mode: runPolicy === 'ordinary' ? 'ordinary' : undefined });
+        chunkTesting?.set(this, chunkDrawThreshold);
         const gl = factory ? factory(this, requested) : original.call(this, kind, requested);
         contexts.set(this, gl);
         if (gl && audit && cubeProbe) cube = cubeProbe.installCubeAudit(gl);
@@ -263,7 +271,7 @@ async function runExternal(page, version) {
     };
   }, { core, input: { canvasId: input.canvasId, aquarium: input.aquarium, cubemap: input.cubemap,
     indexed: input.indexed }, seed, epoch, tickDuration, audit, combinedUniforms, runPolicy,
-    allowImplicitGradientDrawRuns, pacing, explicit });
+    allowImplicitGradientDrawRuns, pacing, explicit, chunkDrawThreshold });
   await page.evaluate(html => { document.open(); document.write(html); document.close(); }, input.html);
   await page.waitForFunction(() => window.nativeScene.ready(), undefined, { polling: 50, timeout: 45000 });
   await page.waitForLoadState('networkidle');

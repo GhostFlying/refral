@@ -33,7 +33,7 @@ Rust contexts automatically use the ABI7 batch v1 command buffer when present. J
 
 ## Initial execution
 
-Use a single owner thread. Batch default and offscreen framebuffer work until the microtask checkpoint or an explicit `flush`. Native DOM consumers in the same call stack can observe an older or empty canvas bitmap before submission. GL-owned read paths submit their ordered copies when needed. Per-task staging and cache retirement still run at those checkpoints. Uniform and resource updates preserve the values observed by earlier draws. GPU work holds resource references through submission.
+Use a single owner thread. Batch default and offscreen framebuffer work until the microtask checkpoint or an explicit `flush`. Dense default-framebuffer workloads can submit command chunks earlier without publishing the canvas or fencing retirement. Native DOM consumers in the same call stack can observe an older or empty canvas bitmap before publication. GL-owned read paths submit their ordered copies when needed. Per-task staging and cache retirement still run at those checkpoints. Uniform and resource updates preserve the values observed by earlier draws. GPU work holds resource references through submission.
 
 ## Node native execution
 

@@ -7,7 +7,7 @@ import { GeometryCache, VertexPrefixPlanner } from './geometry-cache.js';
 import type { VertexPrefix } from './geometry-cache.js';
 import { UniformArena } from './uniform-arena.js';
 import { ClearParameters } from './clear-parameters.js';
-import { DrawRunStorage, drawRunCutoff, drawRunTesting, drawRunWindowDraws, scopedOptional, selectRunMode, supportsRunInterface } from './draw-runs.js';
+import { chunkDrawTesting, DrawRunStorage, drawRunCutoff, drawRunTesting, drawRunWindowDraws, scopedOptional, selectRunMode, supportsRunInterface } from './draw-runs.js';
 import { splitFragmentUniforms } from './ordinary-uniforms.js';
 import type { DrawRunMode, DrawRunTestOptions } from './draw-runs.js';
 import { samplerKey } from './sampler-key.js';
@@ -95,6 +95,7 @@ export interface HostStats {
   draws: number;
   passes: number;
   submits: number;
+  chunkSubmits: number;
   copies: number;
   uploadedBytes: number;
   pipelines: number;
@@ -333,6 +334,7 @@ function sameFragment(seed: DrawOperation, next: DrawOperation): boolean {
 const emptyRunUniforms = new Uint8Array(0);
 const runMissLimit = 8;
 const initialRunBackoff = 128;
+const chunkDrawThreshold = 2048;
 const maxRunBackoff = 1024;
 
 interface PipelineSelection {
@@ -545,7 +547,7 @@ const abandonedHosts = new FinalizationRegistry<{
 export class BrowserHost implements SemanticHost {
   readonly stats: HostStats & CanvasResizeStats & DrawRunStats = {
     draws: 0, physicalDraws: 0, ordinaryDraws: 0, fusedDraws: 0, fusedRuns: 0, firstInstanceDraws: 0, twoStageRows: 0, runStorageBytes: 0,
-    runFallbacks: 0, passes: 0, submits: 0, copies: 0, uploadedBytes: 0,
+    runFallbacks: 0, passes: 0, submits: 0, chunkSubmits: 0, copies: 0, uploadedBytes: 0,
     slot0Binds: 0, slot3Binds: 0, rangeRepeats: 0, cleanRangeRepeats: 0, rangePrefixMisses: 0,
     pipelines: 0, bindGroups: 0, allocatedBufferBytes: 0, allocatedTextureBytes: 0,
     peakAllocatedBufferBytes: 0, peakAllocatedTextureBytes: 0,
@@ -557,6 +559,9 @@ export class BrowserHost implements SemanticHost {
   readonly surface: DrawingSurface;
   private readonly completion: QueueCompletion;
   private encoder: GPUCommandEncoder | null = null;
+  private readonly chunkDrawThreshold: number;
+  private chunkPhysicalDraws = 0;
+  private frameHasChunks = false;
   private pass: GPURenderPassEncoder | null = null;
   private passTarget: Target | null = null;
   private lastPassDraw: PassDraw | null = null;
@@ -706,6 +711,7 @@ export class BrowserHost implements SemanticHost {
       ? OffscreenDiscard.create(device, format, alpha ? 'premultiplied' : 'opaque', this.stats, this.completion) : null;
     this.limits = device.limits;
     this.runOptions = drawRunTesting.get(canvas);
+    this.chunkDrawThreshold = chunkDrawTesting.get(canvas) ?? chunkDrawThreshold;
     this.runPolicy = runPolicy === 'ordinary' || this.runOptions?.mode === 'ordinary' ? 'ordinary'
       : this.runOptions?.twoStage ? 'auto-two-stage' : runPolicy;
     this.runWindow = this.runOptions?.mode === 'ready';
@@ -1861,6 +1867,8 @@ export class BrowserHost implements SemanticHost {
     this.pendingRangeCount = 0;
     this.stats.physicalDraws++;
     this.stats.ordinaryDraws++;
+    // Defer the threshold check to a clean draw boundary, never a barrier.
+    if (this.passTarget === this.defaultTarget) this.chunkPhysicalDraws++;
   }
 
   private stageRange(first: number, count: number): void {
@@ -1900,6 +1908,7 @@ export class BrowserHost implements SemanticHost {
     }
     this.stats.physicalDraws += count;
     this.stats.ordinaryDraws += count;
+    if (target === this.defaultTarget) this.chunkPhysicalDraws += count;
   }
 
   private emitDrawRun(seed: RunSeed, variant: ReadyRun, data: Uint8Array, start: number, count: number,
@@ -2041,12 +2050,7 @@ export class BrowserHost implements SemanticHost {
         anchor.count > 0 && anchor.count % 3 === 0 && geometry.capacityVertices >= anchor.vertexCount + 3) {
       this.stageRange(anchor.first, anchor.count);
     } else pass.draw(anchor.count, 1, anchor.first);
-    this.stats.draws++;
-    if (!this.pendingRangeCount) {
-      this.stats.physicalDraws++;
-      this.stats.ordinaryDraws++;
-    }
-    if (anchor.target.isDefault) this.defaultDirty = true;
+    this.finishOrdinaryDraw(anchor.target.isDefault, this.pendingRangeCount ? 0 : 1);
   }
 
   draw(operation: DrawOperation, surfaceObserved = false): void {
@@ -2102,7 +2106,8 @@ export class BrowserHost implements SemanticHost {
     previous.count = count;
     previous.vertexCount = end;
     this.advanceResidentPrefix(end);
-    if (!vertex && count % 3 === 0) {
+    const deferred = !vertex && count % 3 === 0;
+    if (deferred) {
       if (this.pendingRangeCount && first === this.pendingRangeFirst + this.pendingRangeCount) {
         this.pendingRangeCount += count;
       } else {
@@ -2112,12 +2117,9 @@ export class BrowserHost implements SemanticHost {
     } else {
       this.flushRange();
       pass.draw(count, 1, first, 0);
-      this.stats.physicalDraws++;
-      this.stats.ordinaryDraws++;
     }
     this.stats.rangeRepeats++;
-    this.stats.draws++;
-    this.defaultDirty = true;
+    this.finishOrdinaryDraw(anchor.target.isDefault, deferred ? 0 : 1);
     return true;
   }
 
@@ -2433,12 +2435,7 @@ export class BrowserHost implements SemanticHost {
       previous.vertexCount = operation.vertexCount;
       previous.anchor = operation;
       previous.fragmentMatchesAnchor = true;
-      this.stats.draws++;
-      if (!this.pendingRangeCount) {
-        this.stats.physicalDraws++;
-        this.stats.ordinaryDraws++;
-      }
-      if (operation.target.isDefault) this.defaultDirty = true;
+      this.finishOrdinaryDraw(operation.target.isDefault, this.pendingRangeCount ? 0 : 1);
       return;
     }
     this.lastPassDraw = null;
@@ -2449,16 +2446,17 @@ export class BrowserHost implements SemanticHost {
     this.bindDrawState(pass, state, target, pipeline, draw);
     this.bindOrdinaryUniforms(pass, resources, operation.vertexUniforms, fragment, operation.fragmentUniformUnchanged);
     let firstIndex = 0;
+    let physicalDraws = 1;
     if (points) {
       pass.draw(4, operation.count, 0, indices ? 0 : operation.first);
     } else if (needsIndexExpansion) {
       bindings.indexBuffer = null;
+      physicalDraws = 0;
       for (const batch of primitiveIndexBatches(mode, operation.first, operation.count, indices)) {
         const buffer = this.createBuffer(new Uint8Array(batch.buffer), GPUBufferUsage.INDEX, true);
         pass.setIndexBuffer(buffer, 'uint32');
         pass.drawIndexed(batch.length);
-        this.stats.physicalDraws++;
-        this.stats.ordinaryDraws++;
+        physicalDraws++;
       }
     } else if (indexBuffer && indices) {
       const size = elementIndexBytes(indices.type);
@@ -2473,13 +2471,18 @@ export class BrowserHost implements SemanticHost {
         first: operation.first, vertexCount: operation.vertexCount, bindings: draw, resources,
         textures: resources.sampledElements.length ? operation.textures : null, textureWriteEpoch: this.textureWriteEpoch };
     }
-    if (!needsIndexExpansion && !this.pendingRangeCount) {
-      this.stats.physicalDraws++;
-      this.stats.ordinaryDraws++;
-    }
     if (seedRun) this.seedDrawRun(operation, target, pass, resources, draw);
+    this.finishOrdinaryDraw(operation.target.isDefault, this.pendingRangeCount ? 0 : physicalDraws);
+  }
+
+  private finishOrdinaryDraw(isDefault: boolean, physicalDraws: number): void {
     this.stats.draws++;
-    if (operation.target.isDefault) this.defaultDirty = true;
+    this.stats.physicalDraws += physicalDraws;
+    this.stats.ordinaryDraws += physicalDraws;
+    if (isDefault) {
+      this.defaultDirty = true;
+      if ((this.chunkPhysicalDraws += physicalDraws) >= this.chunkDrawThreshold) this.submitChunk();
+    }
   }
 
   private prepareDraw(operation: DrawOperation, target: Target, points: boolean, strip: boolean,
@@ -2904,22 +2907,46 @@ export class BrowserHost implements SemanticHost {
 
 
 
+  private submitCommands(): boolean {
+    if (!this.encoder) return false;
+    const upload = (buffer: GPUBuffer, data: Uint8Array<ArrayBuffer>, bytes: number) => {
+      this.device.queue.writeBuffer(buffer, 0, data, 0, bytes);
+      this.completion.markIssued();
+      this.stats.uploadedBytes += bytes;
+    };
+    this.uniforms.upload(upload, buffer => { this.transientBuffers.add(buffer); });
+    this.clearResources?.parameters.upload(upload);
+    this.runStorage.upload(upload);
+    this.device.queue.submit([this.encoder.finish()]);
+    this.completion.markIssued();
+    this.encoder = null;
+    this.clearResources?.parameters.submitted(buffer => { this.transientBuffers.add(buffer); });
+    this.stats.submits++;
+    return true;
+  }
+
+  private submitChunk(): void {
+    if (!this.passTarget || this.passTarget !== this.defaultTarget || this.pendingRun || this.deviceLost) return;
+    // A split stores the default attachments without publishing the canvas.
+    // The next encoder loads those same attachments and can reuse the arena
+    // ranges because its writes follow this submit on the same queue.
+    this.endPass();
+    if (this.submitCommands()) {
+      this.runStorage.rewind();
+      this.stats.chunkSubmits++;
+      this.frameHasChunks = true;
+    }
+    this.chunkPhysicalDraws = 0;
+  }
+
   private submitEncoded(): void {
     this.endPass();
+    this.chunkPhysicalDraws = 0;
     const presented = this.present();
-    if (this.encoder) {
-      const upload = (buffer: GPUBuffer, data: Uint8Array<ArrayBuffer>, bytes: number) => {
-        this.device.queue.writeBuffer(buffer, 0, data, 0, bytes);
-        this.completion.markIssued();
-        this.stats.uploadedBytes += bytes;
-      };
-      this.uniforms.upload(upload, buffer => { this.transientBuffers.add(buffer); });
-      this.clearResources?.parameters.upload(upload);
-      this.runStorage.upload(upload);
-      this.device.queue.submit([this.encoder.finish()]);
-      this.completion.markIssued();
-      this.encoder = null;
-      this.clearResources?.parameters.submitted(buffer => { this.transientBuffers.add(buffer); });
+    // A frame can end exactly on a split without a presentation pass (e.g.
+    // if the requested canvas size exceeds the swapchain limit).
+    if (this.submitCommands() || this.frameHasChunks) {
+      this.frameHasChunks = false;
       this.runStorage.submitted();
       // Keep sub-threshold windows out of prediction entirely. After proving
       // a busy window, require a same-key streak before requesting a variant.
@@ -2929,7 +2956,6 @@ export class BrowserHost implements SemanticHost {
       this.runMisses = this.runBackoff = 0;
       this.nextRunBackoff = initialRunBackoff;
       this.submittedDraws = draws;
-      this.stats.submits++;
     }
     this.fenceRetirements();
     if (presented && this.retained) {
@@ -2991,6 +3017,8 @@ export class BrowserHost implements SemanticHost {
 
   private releaseLostRetirements(): void {
     this.deviceLost = true;
+    this.chunkPhysicalDraws = 0;
+    this.frameHasChunks = false;
     this.discardDrawRun();
     this.releaseRetirements(this.retirementId);
     for (const buffer of this.transientBuffers) this.destroyBuffer(buffer);

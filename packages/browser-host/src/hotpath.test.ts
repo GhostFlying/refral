@@ -3,7 +3,7 @@ import { ExecutionResources, GL, createRasterState } from '@refral/core-api';
 import type { AttributeSnapshot, DrawOperation, DrawRunPolicy, LinkedProgram, TargetSnapshot, TextureParameters, TextureStorage,
   TextureVersion } from '@refral/core-api';
 import { BrowserHost } from './index.js';
-import { drawRunTesting } from './draw-runs.js';
+import { chunkDrawTesting, drawRunTesting } from './draw-runs.js';
 import type { DrawRunTestOptions } from './draw-runs.js';
 
 const parameters: TextureParameters = { minFilter: GL.NEAREST, magFilter: GL.NEAREST,
@@ -81,9 +81,9 @@ function fixture(float32Filterable = true, canvas: object = { width: 4, height: 
   const context = { configure: vi.fn(), unconfigure: vi.fn(), getCurrentTexture: vi.fn(() =>
     texture({ size: { width: 4, height: 4 }, format: 'bgra8unorm', usage: 16 })) };
   const MockHost = BrowserHost as unknown as new (...args: unknown[]) => BrowserHost;
-  const createHost = (surface = canvas, ownsDevice = true, alpha = true, depth = false, stencil = false) =>
+  const createHost = (surface = canvas, ownsDevice = true, alpha = true, depth = false, stencil = false, retained: object | null = null) =>
     new MockHost(surface, device, context, 'bgra8unorm',
-      { info: {}, features: new Set() }, alpha, depth, stencil, true, null, ownsDevice, undefined, runPolicy,
+      { info: {}, features: new Set() }, alpha, depth, stencil, true, retained, ownsDevice, undefined, runPolicy,
       allowImplicitGradientDrawRuns, separateImplicitGradientDrawRuns);
   const host = createHost();
   return { host, createHost, loss, device, pass, encoder, context, createBindGroup, hasFeature };
@@ -93,6 +93,277 @@ function attribute(bufferVersion = 'v1', vertices = 64): AttributeSnapshot {
   return { location: 0, shaderType: GL.FLOAT, type: GL.FLOAT, size: 1, offset: 0, stride: 0,
     normalized: false, data: new Uint8Array(vertices * 4), bufferVersion, constant: [0, 0, 0, 1] };
 }
+
+function chunkCanvas(threshold: number) {
+  const canvas = { width: 4, height: 4 };
+  chunkDrawTesting.set(canvas as OffscreenCanvas, threshold);
+  return canvas;
+}
+
+function chunkDraw(): DrawOperation {
+  return { ...pairedOperation(), attributes: [attribute()], indices: {
+    bufferVersion: 'chunk-indices', data: Uint8Array.of(0, 1, 2), type: GL.UNSIGNED_BYTE, offset: 0,
+  } };
+}
+
+it('splits without publishing, aging run prediction, or fencing retired resources', async () => {
+  vi.stubGlobal('MutationObserver', class {
+    observe() {}
+    takeRecords() { return []; }
+    disconnect() {}
+  });
+  const canvas = Object.assign(chunkCanvas(2), { ownerDocument: { timeline: { currentTime: 1 } } });
+  const { createHost, context, device, pass, encoder } = fixture(true, canvas, { windowDraws: 3 });
+  const host = createHost(canvas, true, true, true, true);
+  const present = vi.spyOn(host as unknown as { present: typeof host['present'] }, 'present');
+  const op = chunkDraw();
+  const presentation = context.getCurrentTexture() as unknown as GPUTexture;
+  context.getCurrentTexture.mockClear();
+  host['lastPresentedTexture'] = presentation;
+  host['domDiscardCheckedThisTurn'] = true;
+  host['lastPresentationTime'] = 7;
+  const retire = host['allocateBuffer'](16, GPUBufferUsage.UNIFORM);
+  host['transientBuffers'].add(retire);
+
+  host.draw(op);
+  host['runWindow'] = true;
+  host['runMisses'] = 4;
+  host['runBackoff'] = 8;
+  host['nextRunBackoff'] = 512;
+  host.draw(op);
+  expect(host.stats).toMatchObject({ draws: 2, physicalDraws: 2, submits: 1, chunkSubmits: 1 });
+  expect(host['defaultDirty']).toBe(true);
+  expect([host['lastPresentedTexture'], host['domDiscardCheckedThisTurn'], host['lastPresentationTime']])
+    .toEqual([presentation, true, 7]);
+  expect([host['runWindow'], host['submittedDraws'], host['runMisses'], host['runBackoff'], host['nextRunBackoff']])
+    .toEqual([true, 0, 4, 7, 512]);
+  expect([host['encoder'], host['pass'], host['passTarget'], host['lastPassDraw'], host['runSeed'], host['runLayoutActive']])
+    .toEqual([null, null, null, null, undefined, false]);
+  expect(host['chunkPhysicalDraws']).toBe(0);
+  expect(present).not.toHaveBeenCalled();
+  expect(context.getCurrentTexture).not.toHaveBeenCalled();
+  expect(device.queue.onSubmittedWorkDone).not.toHaveBeenCalled();
+  expect(retire.destroy).not.toHaveBeenCalled();
+  expect(host['completion'].isIdle).toBe(false);
+  expect(pass.end.mock.invocationCallOrder[0]).toBeLessThan(encoder.finish.mock.invocationCallOrder[0]!);
+
+  host.draw(op);
+  const [initial, resumed] = encoder.beginRenderPass.mock.calls.map(([desc]) => desc);
+  const [firstColor] = Array.from(initial!.colorAttachments);
+  expect(firstColor).toMatchObject({ loadOp: 'clear', storeOp: 'store' });
+  expect(Array.from(resumed!.colorAttachments)).toMatchObject([{ view: firstColor!.view, loadOp: 'load', storeOp: 'store' }]);
+  expect(resumed!.depthStencilAttachment).toMatchObject({ view: initial!.depthStencilAttachment!.view,
+    depthLoadOp: 'load', depthStoreOp: 'store', stencilLoadOp: 'load', stencilStoreOp: 'store' });
+  host.flush();
+  expect(host.stats).toMatchObject({ draws: 3, submits: 2, chunkSubmits: 1 });
+  expect([host['runWindow'], host['submittedDraws'], host['runMisses'], host['runBackoff'], host['nextRunBackoff']])
+    .toEqual([true, 3, 0, 0, 128]);
+  expect(host['chunkPhysicalDraws']).toBe(0);
+  expect(present).toHaveBeenCalledOnce();
+  expect(device.queue.onSubmittedWorkDone).toHaveBeenCalledOnce();
+  await host['completion'].observe();
+  expect(retire.destroy).toHaveBeenCalledOnce();
+  await host.dispose();
+});
+
+it.each([false, true])('rewinds V and F uploads on a repeat split (combined uniforms: %s)', combinedUniforms => {
+  const { host, device, pass } = fixture(true, chunkCanvas(2), { combinedUniforms }, 'ordinary');
+  const op = chunkDraw();
+  op.program = { ...op.program, fragmentWGSL: angleFragmentDeclaration };
+  const v = (n: number) => new Uint8Array(16).fill(n);
+  const writes: { buffer: GPUBuffer; submit: number; bytes: Uint8Array }[] = [];
+  device.queue.writeBuffer.mockImplementation((buffer, _offset, bytes: Uint8Array, start, size) => {
+    writes.push({ buffer, submit: device.queue.submit.mock.calls.length, bytes: bytes.slice(start, start + size) });
+  });
+  host.draw({ ...op, vertexUniforms: v(1), fragmentUniforms: v(3) });
+  // Establish an anchor with a nonzero F offset. The repeat triggers a split.
+  host.flush();
+  writes.length = 0;
+  op.vertexUniforms.fill(2);
+  op.fragmentUniforms.fill(7);
+  host.draw(op);
+  expect(host.drawRepeatUniforms(op, v(4), v(9), false)).toBe(true);
+  expect(host.stats.chunkSubmits).toBe(1);
+  expect(host.drawRepeatUniforms(op, v(5), v(9), true)).toBe(false);
+  pass.setBindGroup.mockClear();
+  host.draw({ ...op, vertexUniforms: v(5), fragmentUniforms: v(9), fragmentUniformUnchanged: true });
+  const uniformBinds = pass.setBindGroup.mock.calls.filter(([slot]) => slot === 0 || slot === 3);
+  expect(uniformBinds.map(([slot, , offsets]) => [slot, Array.from(offsets!)]))
+    .toEqual(combinedUniforms ? [[0, [0, 0]]] : [[0, [0]], [3, [0]]]);
+  host.flush();
+  const [firstV, firstF, secondV, secondF] = writes;
+  expect(writes.map(({ bytes, submit }) => [bytes.length, bytes[0], submit]))
+    .toEqual([[272, 2, 1], [272, 7, 1], [16, 5, 2], [16, 9, 2]]);
+  expect(firstV!.bytes[256]).toBe(4);
+  expect(firstF!.bytes[256]).toBe(9);
+  expect(secondV!.buffer).toBe(firstV!.buffer);
+  expect(secondF!.buffer).toBe(firstF!.buffer);
+});
+
+it('rebinds a transport slab after each split without dropping or keeping borrowed rows', () => {
+  const { host, pass, device } = fixture(true, chunkCanvas(2), undefined, 'ordinary');
+  const op = chunkDraw();
+  op.vertexUniforms.fill(1);
+  op.fragmentUniforms.fill(7);
+  const extra = new Uint8Array(64);
+  for (let i = 0; i < 4; i++) extra.fill(i + 2, i * 16, (i + 1) * 16);
+  const uploads: [number, number, number | undefined][] = [];
+  device.queue.writeBuffer.mockImplementation((_buffer, _offset, data: Uint8Array, _start, bytes) => {
+    if (bytes !== undefined) uploads.push([device.queue.submit.mock.calls.length, data[0]!, bytes > 256 ? data[256] : undefined]);
+  });
+  host.drawRun(op, extra, 16, 4);
+  expect(host['lastPassDraw']?.anchor?.vertexUniforms.byteLength).toBe(0);
+  expect(pass.drawIndexed).toHaveBeenCalledTimes(5);
+  expect(host.stats).toMatchObject({ draws: 5, physicalDraws: 5, chunkSubmits: 2, submits: 2 });
+  extra.fill(255);
+  host.flush();
+  expect(uploads).toEqual([[0, 1, 2], [0, 7, undefined], [1, 3, 4], [1, 7, undefined], [2, 5, undefined], [2, 7, undefined]]);
+});
+
+it('uploads once and rewinds all run pages without aging or evicting the pool', async () => {
+  const { host, device } = fixture(true, chunkCanvas(1), { pageBytes: 256 });
+  const runs = host['runStorage'];
+  runs.grow();
+  await vi.waitFor(() => expect(runs['pages']).toHaveLength(1));
+  runs.grow();
+  await vi.waitFor(() => expect(runs['pages']).toHaveLength(2));
+  runs['idle'] = 15;
+  const [first, second] = runs['pages'];
+  const row = new Uint8Array(16);
+  expect(runs.stage(row.fill(7), 0, 16)).toBe(first!.buffer);
+  expect(runs.available(16, 2)).toBe(16);
+  expect(runs.stage(row.fill(9), 0, 16)).toBe(second!.buffer);
+  const writes: [GPUBuffer, number, number][] = [];
+  device.queue.writeBuffer.mockImplementation((buffer, _offset, data: Uint8Array, _start, bytes) => {
+    if (buffer === first!.buffer || buffer === second!.buffer)
+      writes.push([buffer, data[0]!, bytes]);
+  });
+  const submitted = vi.spyOn(runs, 'submitted');
+  host.draw(chunkDraw());
+  expect(writes).toEqual([[first!.buffer, 7, 16], [second!.buffer, 9, 16]]);
+  expect(submitted).not.toHaveBeenCalled();
+  expect(runs['idle']).toBe(15);
+  expect(runs['current']).toBe(0);
+  expect(runs['pages']).toEqual([first, second]);
+  expect(runs['pages'].map(page => page.used)).toEqual([0, 0]);
+  expect(runs.stage(row.fill(11), 0, 16)).toBe(first!.buffer);
+  expect(runs.vertexOffset).toBe(0);
+  host.flush();
+  expect(submitted).toHaveBeenCalledOnce();
+  expect(writes.at(-1)).toEqual([first!.buffer, 11, 16]);
+  await host.dispose();
+});
+
+it('waits for a clean ordinary draw after short run replay crosses the threshold', async () => {
+  const ready = deferred<string>();
+  const { host, device, pass } = fixture(true, chunkCanvas(3), { mode: 'ready', cutoff: 2, pipeline: ready.resolve });
+  const op = chunkDraw();
+  host.draw(op); host.draw(op);
+  expect(await ready.promise).toBe('ready');
+  host.draw(op);
+  expect(host['pendingRun']?.count).toBe(1);
+  host.orderedDrawBarrier();
+  expect(pass.drawIndexed).toHaveBeenCalledTimes(3);
+  expect(device.queue.submit).not.toHaveBeenCalled();
+  const next = { ...op, program: program(), fragmentUniforms: new Uint8Array(0) };
+  host.draw(next);
+  expect(device.queue.submit).toHaveBeenCalledOnce();
+  expect(pass.drawIndexed).toHaveBeenCalledTimes(4);
+  expect(host['pendingRun']).toBeUndefined();
+  await host.dispose();
+});
+
+it('does not split below threshold, on offscreen draws, or on the short tail of a new frame', async () => {
+  const { host, device, loss } = fixture(true, chunkCanvas(3));
+  const fbo = operation(storage()), op = chunkDraw();
+  for (let i = 0; i < 6; i++) host.draw(fbo);
+  host.draw(op); host.draw(op);
+  expect(host['chunkPhysicalDraws']).toBe(2);
+  expect(host.stats).toMatchObject({ physicalDraws: 8, submits: 0, chunkSubmits: 0 });
+  host.flush();
+  host.draw(op); host.draw(op);
+  expect(host.stats).toMatchObject({ submits: 1, chunkSubmits: 0 });
+  loss.resolve();
+  await loss.promise;
+  expect(host['chunkPhysicalDraws']).toBe(0);
+  await host.dispose();
+  expect(device.queue.submit).toHaveBeenCalledTimes(2);
+  expect(host['chunkPhysicalDraws']).toBe(0);
+});
+
+it('closes a run-discovery window that ends on a chunk without a presentation encoder', () => {
+  const canvas = chunkCanvas(2);
+  canvas.width = 1025; // The device can draw, but cannot configure this swapchain.
+  const { host, device } = fixture(true, canvas, { windowDraws: 2 });
+  const op = chunkDraw();
+  op.target = { ...op.target, width: host.surface.width };
+  host.draw(op); host.draw(op);
+  expect(host['encoder']).toBeNull();
+  expect(host['submittedDraws']).toBe(0);
+  expect(host['runWindow']).toBe(false);
+  host.flush();
+  expect(host['submittedDraws']).toBe(2);
+  expect(host['runWindow']).toBe(true);
+  expect(device.queue.submit).toHaveBeenCalledOnce();
+  expect(host['frameHasChunks']).toBe(false);
+});
+
+it('publishes to the offscreen discard tracker only at a normal flush', () => {
+  const { host, context } = fixture(true, chunkCanvas(1));
+  const tracker = { published: vi.fn(), discarded: vi.fn(() => false), forget: vi.fn() };
+  Object.defineProperty(host, 'offscreenDiscard', { value: tracker });
+  host.draw(chunkDraw());
+  expect(host.stats).toMatchObject({ submits: 1, chunkSubmits: 1 });
+  expect(tracker.published).not.toHaveBeenCalled();
+  expect(context.getCurrentTexture).not.toHaveBeenCalled();
+  host.flush();
+  expect(tracker.published).toHaveBeenCalledOnce();
+  expect(context.getCurrentTexture).toHaveBeenCalledOnce();
+});
+
+it('orders masked clear parameter reuse and synchronous readback without a mid-frame bitmap transfer', () => {
+  const canvas = chunkCanvas(2);
+  const { createHost, context, pass, device } = fixture(true, canvas);
+  const bitmap = {};
+  const producer = { width: 4, height: 4, transferToImageBitmap: vi.fn(() => bitmap) };
+  const destination = { transferFromImageBitmap: vi.fn() };
+  const host = createHost(canvas, true, true, true, true, { producer, destination });
+  const getImageData = vi.fn(() => ({ data: Uint8ClampedArray.of(17, 34, 51, 255, 68, 0, 0, 255) }));
+  const drawImage = vi.fn();
+  // Give the actual CanvasReadback transport a distinct, opaque surface.
+  const readbackContext = { ...context, getCurrentTexture: vi.fn(context.getCurrentTexture.getMockImplementation()) };
+  vi.stubGlobal('OffscreenCanvas', class {
+    getContext(kind: string) { return kind === 'webgpu' ? readbackContext : { drawImage, getImageData }; }
+  });
+  vi.stubGlobal('navigator', { userAgent: 'host unit test', gpu: { getPreferredCanvasFormat: () => 'bgra8unorm' } });
+  const op = chunkDraw();
+  const masked: DrawOperation['state'] = { ...op.state, colorMask: [true, false, true, false] };
+  const writes: { buffer: GPUBuffer; red: number; submit: number }[] = [];
+  device.queue.writeBuffer.mockImplementation((buffer, _offset, data: Uint8Array, start, size) => {
+    if (size === 32) writes.push({ buffer, red: new Float32Array(data.buffer, start, 1)[0]!,
+      submit: device.queue.submit.mock.calls.length });
+  });
+  host.draw(op);
+  host.clear(op.target, masked, GL.COLOR_BUFFER_BIT, [0.25, 0.5, 1, 1], 1);
+  host.draw(op);
+  expect(host.stats).toMatchObject({ draws: 2, chunkSubmits: 1, submits: 1 });
+  expect(writes).toEqual([{ buffer: expect.anything(), red: 0.25, submit: 0 }]);
+  expect(pass.drawIndexed.mock.invocationCallOrder[0]).toBeLessThan(pass.draw.mock.invocationCallOrder[0]!);
+  expect(pass.draw.mock.invocationCallOrder[0]).toBeLessThan(pass.drawIndexed.mock.invocationCallOrder[1]!);
+  expect(producer.transferToImageBitmap).not.toHaveBeenCalled();
+  expect(destination.transferFromImageBitmap).not.toHaveBeenCalled();
+  host.clear(op.target, masked, GL.COLOR_BUFFER_BIT, [0.75, 0.5, 1, 1], 1);
+  host.draw(op);
+  const pixels = host.captureCanvas(op.target, { x: 1, y: 2, width: 1, height: 1 });
+  expect(pixels).toEqual({ width: 1, height: 1, data: Uint8Array.of(17, 34, 51, 68) });
+  expect(writes[1]).toEqual({ buffer: writes[0]!.buffer, red: 0.75, submit: 1 });
+  expect(host.stats).toMatchObject({ draws: 3, chunkSubmits: 1, submits: 2 });
+  expect(host['chunkPhysicalDraws']).toBe(0);
+  expect(device.queue.submit.mock.invocationCallOrder[1]).toBeLessThan(drawImage.mock.invocationCallOrder[0]!);
+  expect(drawImage.mock.invocationCallOrder[0]).toBeLessThan(getImageData.mock.invocationCallOrder[0]!);
+  expect(producer.transferToImageBitmap).toHaveBeenCalledOnce();
+  expect(destination.transferFromImageBitmap).toHaveBeenCalledExactlyOnceWith(bitmap);
+});
 
 it('hits packed capacity without cache access and advances contiguous growth through both hit paths', () => {
   const { host, pass } = fixture();

@@ -24,6 +24,7 @@ const operation = (color: TextureStorage | null = null): DrawOperation => ({
 
 beforeEach(() => {
   vi.stubGlobal('GPUBufferUsage', { UNIFORM: 64, STORAGE: 128, VERTEX: 32, INDEX: 16, COPY_DST: 8, COPY_SRC: 4 });
+  vi.stubGlobal('GPUMapMode', { READ: 1 });
   vi.stubGlobal('GPUTextureUsage', { RENDER_ATTACHMENT: 16 });
   vi.stubGlobal('GPUShaderStage', { VERTEX: 1, FRAGMENT: 2 });
   vi.stubGlobal('navigator', { userAgent: 'host unit test' });
@@ -48,11 +49,14 @@ function fixture(float32Filterable = true, canvas: object = { width: 4, height: 
   };
   const encoder = {
     beginRenderPass: vi.fn((_descriptor: GPURenderPassDescriptor) => pass),
-    copyTextureToTexture: vi.fn((_source: GPUTexelCopyTextureInfo, _destination: GPUTexelCopyTextureInfo, _size: GPUExtent3D) => {}), copyBufferToTexture: vi.fn(), finish: vi.fn(),
+    copyTextureToTexture: vi.fn((_source: GPUTexelCopyTextureInfo, _destination: GPUTexelCopyTextureInfo, _size: GPUExtent3D) => {}),
+    copyBufferToTexture: vi.fn((_source: GPUTexelCopyBufferInfo, _destination: GPUTexelCopyTextureInfo, _size: GPUExtent3D) => {}),
+    copyTextureToBuffer: vi.fn((_source: GPUTexelCopyTextureInfo, _destination: GPUTexelCopyBufferInfo, _size: GPUExtent3D) => {}),
+    finish: vi.fn(),
   };
   const texture = (descriptor: GPUTextureDescriptor) => ({
     ...descriptor.size, format: descriptor.format, mipLevelCount: descriptor.mipLevelCount,
-    createView: vi.fn(() => ({})), destroy: vi.fn(),
+    createView: vi.fn((view?: GPUTextureViewDescriptor) => ({ view })), destroy: vi.fn(),
   });
   const createBindGroup = vi.fn((descriptor: GPUBindGroupDescriptor) => ({ descriptor }));
   const features = new Set(float32Filterable ? ['float32-filterable'] : []);
@@ -70,7 +74,9 @@ function fixture(float32Filterable = true, canvas: object = { width: 4, height: 
     queue: { writeBuffer: vi.fn(), submit: vi.fn(), onSubmittedWorkDone: vi.fn(async () => {}) },
     addEventListener: vi.fn(), removeEventListener: vi.fn(), destroy: vi.fn(),
     createTexture: vi.fn(texture), createCommandEncoder: vi.fn(() => encoder),
-    createBuffer: vi.fn(({ size }: GPUBufferDescriptor) => ({ size, destroy: vi.fn() })),
+    createBuffer: vi.fn(({ size }: GPUBufferDescriptor): { size: number; destroy: ReturnType<typeof vi.fn>;
+      mapAsync?: () => Promise<void>; getMappedRange?: () => ArrayBuffer } => ({ size, destroy: vi.fn(),
+      mapAsync: async () => {}, getMappedRange: () => new ArrayBuffer(size) })),
     createBindGroup, createBindGroupLayout: vi.fn((descriptor: GPUBindGroupLayoutDescriptor) => ({ descriptor })),
     createPipelineLayout: vi.fn((descriptor: GPUPipelineLayoutDescriptor) => ({ descriptor })),
     createShaderModule: vi.fn((_descriptor: GPUShaderModuleDescriptor) => ({ getCompilationInfo: vi.fn(async () => ({ messages: [] })) })),
@@ -788,16 +794,19 @@ it('evicts aggregate and canonical backing on retirement and destroys both after
   const { host } = fixture();
   const images = Array.from({ length: 6 }, () => storage());
   const aggregate = host['materializeSampledImages'](images, 6);
-  const oldFace = host['materializeTexture'](images[5]!);
+  const sibling = host['materializeTexture'](images[0]!).texture;
+  expect(sibling).toBe(aggregate);
   host.retireStorage(images[5]!);
-  expect(host['sampledImageCache'].size).toBe(0);
+  expect(host['directCubeCache'].size).toBe(0);
   expect(aggregate.destroy).not.toHaveBeenCalled();
+  host.flush();
+  await host['completion'].observe();
+  expect(sibling.destroy).not.toHaveBeenCalled();
   const replacement = [...images.slice(0, -1), storage()];
   expect(host['materializeSampledImages'](replacement, 6)).not.toBe(aggregate);
   host.flush();
   await host['completion'].observe();
   expect(aggregate.destroy).toHaveBeenCalledOnce();
-  expect(oldFace.destroy).toHaveBeenCalledOnce();
 });
 
 it('reuses sampled groups by layout and resolved bindings, retaining matched slots on a miss', () => {
@@ -1562,7 +1571,7 @@ it('keeps rejected retirements owned through retry, device loss and disposal', a
     .mockReturnValueOnce(two.promise).mockReturnValueOnce(three.promise);
   const original = storage();
   host.draw(operation(original));
-  const a = host['materializeTexture'](original);
+  const a = host['materializeTexture'](original).texture;
   host.retireStorage(original);
   host.flush();
   one.reject(new Error('no fence proof'));
@@ -1575,7 +1584,7 @@ it('keeps rejected retirements owned through retry, device loss and disposal', a
 
   const replacement = storage(8);
   host.draw(operation(replacement));
-  const b = host['materializeTexture'](replacement);
+  const b = host['materializeTexture'](replacement).texture;
   host.retireStorage(replacement);
   host.flush();
   three.reject(new Error('device loss pending'));
@@ -1638,7 +1647,7 @@ it('bounds sampled tuple LRU across relinks and keeps view, dimension, order and
   const reversed = group([bindings[1]!, bindings[0]!]);
   expect(reversed).not.toBe(first);
   expect(group()).toBe(first);
-  const concrete = host['materializeTexture'](image);
+  const concrete = host['materializeTexture'](image).texture;
   expect(concrete.createView).toHaveBeenCalledExactlyOnceWith({ dimension: '2d' });
   const cubeExecutable = program([{ name: 'cube', type: GL.SAMPLER_CUBE, size: 1, samplerBinding: 0, textureBinding: 1 }]);
   const cube = [{ storage: null, dimension: 'cube' as const, parameters }];
@@ -1687,7 +1696,7 @@ it('reuses sampled groups across RTT writes in place but invalidates replacement
   const written = { ...version, contentVersion: 2 };
   registry.apply({ kind: 'write-texture', previous: version, version: written });
   expect(sampled(written)).toBe(first);
-  const oldTexture = host['materializeTexture'](image);
+  const oldTexture = host['materializeTexture'](image).texture;
   const updated = { ...version, contentVersion: 3 };
   registry.apply({ kind: 'update-texture', previous: written, version: updated, x: 1, y: 1,
     width: 1, height: 1, data: new Uint8Array([5, 9, 10, 255]) });
@@ -2181,7 +2190,7 @@ it('declines a wider prefix, reuses covered ranges, and stages only dirty V', ()
   expect(host.drawRangeRepeat(expanded, 1, 3)).toBe(false);
 });
 
-it('refreshes only written cube layers with no warm texture, view, or group allocations', async () => {
+it('promotes six cube faces once and renders warm frames without copies or new bindings', async () => {
   const { host, device, encoder, pass } = fixture();
   const resources = new ExecutionResources(1, host);
   const handle = { kind: 'texture', contextId: 1, slot: 1, generation: 1 } as const;
@@ -2194,60 +2203,49 @@ it('refreshes only written cube layers with no warm texture, view, or group allo
   const op = { ...operation(), attributes: [attribute()],
     program: program([{ name: 'sky', type: GL.SAMPLER_CUBE, size: 1, samplerBinding: 0, textureBinding: 1 }]),
     textures: [{ storage: null, dimension: 'cube' as const, cubeFaces: images, parameters }] };
-  const face = operation(images[4]);
-  host.draw(face); host.draw(op); host.flush();
-  const aggregate = host['sampledImageCache'].get(images[0]!)!.texture;
-  const backing = host['textureCache'].get(images[4]!)!;
-  const views = vi.mocked(aggregate.createView).mock.calls.length + vi.mocked(backing.createView).mock.calls.length;
+  const faces = images.map(image => operation(image));
+  faces.forEach(face => host.draw(face));
+  const standalone = images.map(image => host['materializeTexture'](image).texture);
+  host.draw(op);
+  const aggregate = host['directCubeCache'].get(images[0]!)!.texture;
+  expect(encoder.copyTextureToTexture.mock.calls.map(([from, to]) => [from.texture, to.texture, to.origin]))
+    .toEqual(standalone.map((texture, z) => [texture, aggregate, { x: 0, y: 0, z }]));
+  for (const texture of standalone) expect(texture.destroy).not.toHaveBeenCalled();
+  host.flush();
+  await host['completion'].observe();
+  for (const texture of standalone) expect(texture.destroy).toHaveBeenCalledOnce();
+
+  const sampled = host['lastSampledGroup'];
+  faces.forEach(face => host.draw(face)); // First use of the six aliased attachment views.
+  host.draw(op); host.flush();
+  const views = vi.mocked(aggregate.createView).mock.calls.length;
+  const copies = host.stats.copies;
   device.createTexture.mockClear();
   device.createBindGroup.mockClear();
   encoder.copyTextureToTexture.mockClear();
+  const sameView = ([desc]: [GPURenderPassDescriptor]) => Array.from(desc.colorAttachments)[0]!.view;
   for (let frame = 0; frame < 3; frame++) {
-    host.draw(face);
-    const previous = versions[4]!;
-    const version = versions[4] = { ...previous, contentVersion: previous.contentVersion + 1 };
-    resources.apply({ kind: 'write-texture', previous, version });
-    host.draw(op);
-    const last = encoder.copyTextureToTexture.mock.invocationCallOrder.at(-1)!;
-    expect(pass.end.mock.invocationCallOrder.at(-1)).toBeLessThan(last);
-    expect(encoder.beginRenderPass.mock.invocationCallOrder.at(-1)).toBeGreaterThan(last);
-    expect(encoder.copyTextureToTexture.mock.lastCall).toEqual([
-      { texture: backing }, { texture: aggregate, mipLevel: 0, origin: { x: 0, y: 0, z: 4 } },
-      { width: 4, height: 4, depthOrArrayLayers: 1 },
-    ]);
-    host.flush();
+    encoder.beginRenderPass.mockClear();
+    for (const [i, face] of faces.entries()) {
+      host.draw(face);
+      const previous = versions[i]!;
+      const version = versions[i] = { ...previous, contentVersion: previous.contentVersion + 1 };
+      resources.apply({ kind: 'write-texture', previous, version });
+    }
+    expect(new Set(encoder.beginRenderPass.mock.calls.map(sameView)).size).toBe(6);
+    const ended = pass.end.mock.calls.length;
+    expect(host['materializeSampledImages'](images, 6)).toBe(aggregate);
+    expect(pass.end.mock.calls.length).toBe(ended);
+    host.draw(op); host.flush();
+    expect(host['lastSampledGroup']).toBe(sampled);
   }
-  expect(encoder.copyTextureToTexture).toHaveBeenCalledTimes(3);
+  expect(encoder.copyTextureToTexture).not.toHaveBeenCalled();
+  expect(host.stats.copies).toBe(copies);
   expect(device.createTexture).not.toHaveBeenCalled();
   expect(device.createBindGroup).not.toHaveBeenCalled();
-  expect(vi.mocked(aggregate.createView).mock.calls.length + vi.mocked(backing.createView).mock.calls.length).toBe(views);
+  expect(vi.mocked(aggregate.createView).mock.calls.length).toBe(views);
   expect(aggregate.destroy).not.toHaveBeenCalled();
-});
-
-it.each([
-  { width: 4, format: 'rgba8unorm', levels: 1, replace: false },
-  { width: 8, format: 'rgba8unorm', levels: 1, replace: true },
-  { width: 4, format: 'rgba32float', levels: 1, replace: true },
-  { width: 4, format: 'rgba8unorm', levels: 2, replace: true },
-] as const)('keys cube storage by actual format, extent and level count (%o)', async ({ width, format, levels, replace }) => {
-  const { host, device } = fixture();
-  const images = Array.from({ length: 6 }, () => storage());
-  const first = host['materializeSampledImages'](images, 6);
-  const next = Array.from({ length: 6 * levels }, (_, index): TextureStorage => ({
-    ...storage(index < 6 ? width : width / 2), ...(format === 'rgba8unorm' ? {} : { texelFormat: format }),
-  }));
-  for (let i = 0; i < 6; i++) host.replaceStorage(images[i]!, next[i]!);
-  const current = host['materializeSampledImages'](next, 6);
-  expect(current !== first).toBe(replace);
-  expect(current).toMatchObject({ width, height: width, format, mipLevelCount: levels });
-  expect(first.destroy).not.toHaveBeenCalled();
-  const fence = deferred<void>();
-  device.queue.onSubmittedWorkDone.mockReturnValueOnce(fence.promise);
-  host.flush();
-  expect(first.destroy).not.toHaveBeenCalled();
-  fence.resolve();
-  await host.waitForSubmittedWork();
-  expect(first.destroy).toHaveBeenCalledTimes(Number(replace));
+  await host.dispose();
 });
 
 it('shadows new offscreen pass defaults and reuses warmed offscreen draw state', () => {
@@ -2373,4 +2371,107 @@ it('emits a queued triangle prefix before a new primitive mode or a clear', () =
   expect(host.drawRangeRepeat(op, 3, 3)).toBe(true);
   host.clear(op.target, op.state, GL.COLOR_BUFFER_BIT, [0, 0, 0, 1], 1);
   expect(pass.draw.mock.calls).toEqual([[6, 1, 0, 0], [3]]);
+});
+
+it('tracks initialized state and readback origins independently for six promoted slices', async () => {
+  const { host, encoder } = fixture();
+  const faces = Array.from({ length: 6 }, () => storage());
+  const color = operation(faces[0]);
+  host.clear(color.target, color.state, GL.COLOR_BUFFER_BIT, [1, 0, 0, 1], 1);
+  const cube = host['materializeSampledImages'](faces, 6);
+  encoder.beginRenderPass.mockClear();
+  for (const [layer, face] of faces.entries()) {
+    await host.capture(target(face));
+    expect(encoder.copyTextureToBuffer.mock.lastCall![0])
+      .toEqual({ texture: cube, mipLevel: 0, origin: { x: 0, y: 0, z: layer } });
+  }
+  expect(encoder.beginRenderPass.mock.calls.map(([d]) => Array.from(d.colorAttachments)[0]!.loadOp))
+    .toEqual(['load', 'clear', 'clear', 'clear', 'clear', 'clear']);
+  expect(vi.mocked(cube.createView).mock.calls.map(([d]) => d)).toEqual(faces.map((_, baseArrayLayer) =>
+    ({ dimension: '2d', baseArrayLayer, arrayLayerCount: 1, baseMipLevel: 0, mipLevelCount: 1 })));
+  await host.dispose();
+});
+
+it('uses explicitly sliced views for an in-place cube copy and mip generation', async () => {
+  const { host, encoder, device } = fixture();
+  const faces = Array.from({ length: 6 }, () => storage());
+  const sample = () => host['materializeSampledImages'](faces, 6);
+  const cube = sample();
+  const update = { ...storage(), parent: faces[3]!, update: { x: 1, y: 1, width: 1, height: 1, data: new Uint8Array(4) } };
+  host.replaceStorage(faces[3]!, update);
+  faces[3] = update;
+  expect(encoder.copyBufferToTexture.mock.lastCall![1])
+    .toEqual({ texture: cube, mipLevel: 0, origin: { x: 1, y: 1, z: 3 } });
+  const destination = { ...storage(), parent: faces[5]!, copy: {
+    source: target(faces[3]), x: 0, y: 0, sourceX: 1, sourceY: 1, width: 1, height: 1,
+    format: GL.RGBA, type: GL.UNSIGNED_BYTE,
+  } };
+  host.replaceStorage(faces[5]!, destination);
+  faces[5] = destination;
+  const view = (layer: number) => ({ view: { dimension: '2d', baseArrayLayer: layer, arrayLayerCount: 1,
+    baseMipLevel: 0, mipLevelCount: 1 } });
+  expect(Array.from(device.createBindGroup.mock.lastCall![0].entries)[0]!.resource).toEqual(view(3));
+  expect(Array.from(encoder.beginRenderPass.mock.lastCall![0].colorAttachments)[0]!.view).toEqual(view(5));
+  expect(sample()).toBe(cube);
+  expect(encoder.copyTextureToTexture).toHaveBeenCalledTimes(6);
+
+  const mips = faces.map(mipSource => {
+    const mip = { ...storage(2), mipSource };
+    host.replaceStorage(null, mip);
+    expect(Array.from(device.createBindGroup.mock.lastCall![0].entries)[0]!.resource)
+      .toEqual(view(faces.indexOf(mipSource)));
+    return mip;
+  });
+  const full = host['materializeSampledImages']([...faces, ...mips], 6);
+  expect(full).not.toBe(cube);
+  expect(full.mipLevelCount).toBe(2);
+  expect(encoder.copyTextureToTexture.mock.calls.slice(6, 12).map(([from, to]) =>
+    [from.texture, from.origin, to.texture, to.mipLevel])).toEqual(faces.map((_, z) =>
+    [cube, { x: 0, y: 0, z }, full, 0]));
+  expect(host['resolveTarget'](target(mips[0])).color.texture).not.toBe(cube);
+  expect(sample()).toBe(cube);
+  expect(encoder.copyTextureToTexture).toHaveBeenCalledTimes(18);
+
+  const replacement = storage(2);
+  host.replaceStorage(faces[0]!, replacement);
+  host.flush();
+  await host['completion'].observe();
+  expect(host['directCubeCache'].size).toBe(0);
+  expect(cube.destroy).not.toHaveBeenCalled();
+  expect(host['materializeTexture'](faces[5]!).texture).toBe(cube);
+  expect(host['materializeTexture'](replacement).texture).not.toBe(cube);
+  for (const face of faces.slice(1)) host.retireStorage(face);
+  expect(cube.destroy).not.toHaveBeenCalled();
+  host.flush();
+  await host['completion'].observe();
+  expect(cube.destroy).toHaveBeenCalledOnce();
+});
+
+it.each(['rgba8unorm', 'rgba8unorm-srgb'] as const)('keys CanvasReadback bindings by %s texture, layer and mip', async texelFormat => {
+  const { host, device, context } = fixture();
+  const cpu = { drawImage: vi.fn(), getImageData: () => ({ data: Uint8ClampedArray.of(9, 10, 11, 255, 12, 0, 0, 255) }) };
+  vi.stubGlobal('OffscreenCanvas', class {
+    constructor(public width: number, public height: number) {}
+    getContext(type: string) { return type === 'webgpu' ? context : cpu; }
+  });
+  vi.stubGlobal('navigator', { userAgent: 'host unit test', gpu: { getPreferredCanvasFormat: () => 'bgra8unorm' } });
+  const faces: TextureStorage[] = Array.from({ length: 6 }, () =>
+    texelFormat === 'rgba8unorm-srgb' ? { ...storage(), texelFormat } : storage());
+  const cube = host['materializeSampledImages'](faces, 6);
+  for (const face of [...faces, ...faces]) {
+    expect(host.captureCanvas(target(face), { x: 1, y: 2, width: 1, height: 1 }).data)
+      .toEqual(Uint8Array.of(9, 10, 11, 12));
+  }
+  const readViews = () => vi.mocked(cube.createView).mock.calls.map(([d]) => d).filter(d => d?.format);
+  expect(readViews()).toEqual(faces.map((_, baseArrayLayer) => ({
+    format: 'rgba8unorm', dimension: '2d', baseArrayLayer, arrayLayerCount: 1, baseMipLevel: 0, mipLevelCount: 1,
+  })));
+  const readback = host['canvasReadback']!;
+  const multi = host['createTexture'](4, 4, texelFormat, 6, 2);
+  const groups = device.createBindGroup.mock.calls.length;
+  for (const level of [0, 1, 1, 0])
+    readback.capture(multi, 1, 1, () => host['getEncoder'](), () => host.flush(), 0, 0, 4, level);
+  expect(device.createBindGroup.mock.calls.length - groups).toBe(2);
+  expect(vi.mocked(multi.createView).mock.calls.map(([d]) => [d?.baseArrayLayer, d?.baseMipLevel])).toEqual([[4, 0], [4, 1]]);
+  await host.dispose();
 });

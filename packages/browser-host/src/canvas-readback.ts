@@ -2,8 +2,12 @@ import type { QueueCompletion } from './queue-completion.js';
 import type { HostStats } from './index.js';
 
 /** Byte transfers preserve the stored color encoding of an sRGB attachment. */
-function rgba8ByteView(texture: GPUTexture): GPUTextureView {
-  return texture.format === 'rgba8unorm-srgb' ? texture.createView({ format: 'rgba8unorm' }) : texture.createView();
+function rgba8ByteView(texture: GPUTexture, layer: number, mipLevel: number): GPUTextureView {
+  return texture.createView({
+    format: texture.format === 'rgba8unorm-srgb' ? 'rgba8unorm' : texture.format,
+    dimension: '2d', baseArrayLayer: layer, arrayLayerCount: 1,
+    baseMipLevel: mipLevel, mipLevelCount: 1,
+  });
 }
 
 /** RGBA8 transport through opaque sRGB canvas pixels. */
@@ -15,7 +19,7 @@ export class CanvasReadback {
   private readonly cpu: OffscreenCanvasRenderingContext2D;
   private readonly pipeline: GPURenderPipeline;
   private readonly parameters: GPUBuffer;
-  private bindings = new WeakMap<GPUTexture, GPUBindGroup>();
+  private bindings = new WeakMap<GPUTexture, Map<number, GPUBindGroup>>();
 
   constructor(
     private readonly device: GPUDevice,
@@ -64,19 +68,24 @@ export class CanvasReadback {
     encoder: () => GPUCommandEncoder,
     submit: () => void,
     sourceX = 0,
-    sourceY = 0
+    sourceY = 0,
+    layer = 0,
+    mipLevel = 0,
   ): Uint8Array {
     const output = new Uint8Array(width * height * 4);
-    let binding = this.bindings.get(texture);
+    let slices = this.bindings.get(texture);
+    if (!slices) this.bindings.set(texture, slices = new Map());
+    const key = layer * texture.mipLevelCount + mipLevel;
+    let binding = slices.get(key);
     if (!binding) {
       binding = this.device.createBindGroup({
         layout: this.pipeline.getBindGroupLayout(0),
         entries: [
-          { binding: 0, resource: rgba8ByteView(texture) },
+          { binding: 0, resource: rgba8ByteView(texture, layer, mipLevel) },
           { binding: 1, resource: { buffer: this.parameters } },
         ],
       });
-      this.bindings.set(texture, binding);
+      slices.set(key, binding);
       this.hostStats.bindGroups++;
     }
     const limit = this.device.limits.maxTextureDimension2D;
